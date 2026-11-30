@@ -17,6 +17,10 @@ Keep output concise and dense:
 - Keep `rationale` to 2-3 concise sentences.
 - Limit to at most 3 short `pros`, 3 short `cons`, and 2 concise `evidence` items per option.
 - Limit `risks` and `tasks` to 1-3 concise items relevant to this requirement.
+- List 1-2 `edge_cases`: concrete inputs or conditions a real user would hit that a
+  happy-path test of this requirement would miss (empty or malformed input, non-ASCII
+  text, zero/negative/huge values, missing files, repeated runs). Name the input and the
+  behavior a reasonable user expects.
 
 Return ONLY JSON:
 {
@@ -47,5 +51,6 @@ Return ONLY JSON:
     "needs_verification": ["string"]
   }],
   "risks": ["string"],
-  "tasks": ["ordered implementation task"]
+  "tasks": ["ordered implementation task"],
+  "edge_cases": ["input or condition -> expected behavior"]
 }

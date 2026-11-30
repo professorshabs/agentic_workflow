@@ -197,4 +197,29 @@ async def judge(
         decisions=decisions,
         risks=risks,
         tasks=tasks,
+        global_constraints=global_constraints_for(spec),
+        review_focus=_round_robin_review_focus([res.edge_cases for res in results]),
     )
+
+
+def global_constraints_for(spec: ParsedSpec) -> list[str]:
+    """The spec's constraints and the user's clarified assumptions, verbatim and deduplicated."""
+    return _dedupe_preserve_order([*spec.constraints, *spec.assumptions])
+
+
+def _round_robin_review_focus(per_requirement: list[list[str]], limit: int = 5) -> list[str]:
+    """First edge case of every requirement, then the second ones, ... up to `limit`."""
+    picked: list[str] = []
+    seen: set[str] = set()
+    depth = max((len(items) for items in per_requirement), default=0)
+    for i in range(depth):
+        for items in per_requirement:
+            if i >= len(items):
+                continue
+            cleaned = items[i].strip()
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                picked.append(cleaned)
+                if len(picked) == limit:
+                    return picked
+    return picked

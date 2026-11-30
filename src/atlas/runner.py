@@ -17,8 +17,10 @@ from atlas.pipeline.build import (
     build_app,
     build_app_workspace,
     fix_app,
+    fixer_escalation_available,
     fixer_model_for_round,
     materialize_files,
+    patch_lacks_evidence,
     supervise_app,
 )
 from atlas.pipeline.clarify import (
@@ -28,15 +30,18 @@ from atlas.pipeline.clarify import (
     collect_clarifying_questions,
 )
 from atlas.pipeline.e2e import generate_e2e_tests, sanitize_e2e_suite_files
+from atlas.pipeline.fixloop import FailureTracker, ProductRepo
 from atlas.pipeline.judge import judge
 from atlas.pipeline.parse import parse_spec
 from atlas.pipeline.render import render_plan, render_run_report
 from atlas.pipeline.research import research
+from atlas.pipeline.run_ledger import RunLedger
 from atlas.pipeline.util import role_target_label
 from atlas.pipeline.verify import (
     check_e2e_tests,
     check_product_contract,
     check_requirement_coverage,
+    check_test_hygiene,
     e2e_file_hashes,
     normalize_rel_path,
     verify_app,
@@ -173,6 +178,53 @@ def _flow_description(
         "supervisor_enabled": supervisor_enabled,
         "supervisor_reviewers": reviewers,
     }
+
+
+def _record_decisions(
+    run_ledger: RunLedger,
+    manifest: dict[str, Any],
+    clarifications: ClarificationReport | None,
+    plan: Plan | None,
+    review: Review | None,
+) -> None:
+    """Write the decisions this run made on the user's behalf into the run ledger."""
+    if clarifications is not None:
+        unanswered = [i for i in clarifications.items if not i.answer.strip()]
+        if unanswered:
+            run_ledger.ruling(
+                f"built without answers to {len(unanswered)} clarifying question(s)",
+                "no terminal to ask and no answer in --answers",
+                "the builder guessed; check: "
+                + "; ".join(i.question for i in unanswered[:3]),
+            )
+    if plan is not None:
+        for decision in plan.decisions:
+            if decision.confidence != "high":
+                run_ledger.ruling(
+                    f"{decision.requirement_id} uses {decision.pick}",
+                    decision.rationale,
+                    f"{decision.confidence} confidence; alternatives: "
+                    + ", ".join(o.name for o in decision.options if o.name != decision.pick),
+                )
+    if manifest.get("build_offloaded_to"):
+        run_ledger.ruling(
+            f"build handed to {manifest['build_offloaded_to']} "
+            f"({manifest.get('build_offload_harness', 'harness')})",
+            "the local model could not finish the build",
+            "uses subscription/API quota instead of the local model",
+        )
+    if review is not None:
+        for minor in review.deferred_minors:
+            run_ledger.minor(minor)
+        for item in review.declined_to_judge:
+            run_ledger.note(f"Reviewer set aside: {item}")
+
+
+def _failing_check_count(verification_round: VerificationRound) -> int:
+    """Failing checks, not counting the supervisor's review (graded separately)."""
+    return sum(
+        1 for c in verification_round.checks if not c.passed and c.name != "supervisor-review"
+    )
 
 
 def _publish_e2e(e2e_suite: E2ETestSuite) -> None:
@@ -687,6 +739,7 @@ async def run_build(
     out.mkdir(parents=True, exist_ok=False)
 
     (out / "spec.md").write_text(raw_spec + "\n", encoding="utf-8")
+    run_ledger = RunLedger(out / "ledger.md", run_id=run_id, spec_path=str(spec_path))
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
@@ -745,6 +798,7 @@ async def run_build(
     written_files: list[str] = []
     tracked_files: set[str] = set()
     error_text: str | None = None
+    open_failures: list[dict[str, Any]] = []
 
     try:
         use_e2e = (
@@ -1278,9 +1332,27 @@ async def run_build(
             max_fix_rounds if max_fix_rounds is not None else active_router.max_fix_rounds
         )
 
+        product_repo = (
+            ProductRepo.open_or_init(app_dir) if active_router.product_history else None
+        )
+        last_good_sha: str | None = None
+        if product_repo is not None:
+            last_good_sha = product_repo.commit(
+                f"build: product for {spec_path.name} [run {run_id}]"
+            )
+            manifest["product_history"] = {
+                "path": str(app_dir),
+                "base": last_good_sha,
+                "head": last_good_sha,
+                "reverted_rounds": [],
+            }
+            logger.info("[history] Product history at %s (build commit %s)", app_dir,
+                        (last_good_sha or "?")[:7])
+
         functional_ids = [r.id for r in spec.requirements if r.kind == "functional"]
         check_coverage = active_router.require_requirement_tests and bool(functional_ids)
         check_contract = active_router.require_product_contract
+        check_hygiene = active_router.test_hygiene_check
         e2e_paths = [f.path for f in e2e_suite.files] if e2e_suite is not None else []
         e2e_expected_hashes = (
             e2e_file_hashes(e2e_suite.files) if e2e_suite is not None else {}
@@ -1301,6 +1373,11 @@ async def run_build(
                 found_checks = [*found_checks, check_requirement_coverage(app_dir, functional_ids)]
             if check_contract:
                 found_checks = [*found_checks, check_product_contract(app_dir)]
+            if check_hygiene:
+                found_checks = [
+                    *found_checks,
+                    check_test_hygiene(app_dir, exclude=sorted(e2e_norm_set)),
+                ]
             if e2e_suite is not None:
                 found_checks = [
                     *found_checks,
@@ -1329,6 +1406,14 @@ async def run_build(
         _log_verification_round(current_round, time.monotonic() - verify_started)
 
         previous_diagnoses: list[str] = []
+        tracker = FailureTracker(
+            sorted(e2e_norm_set), stuck_after=active_router.stuck_after_rounds
+        )
+        tracker.record(current_round)
+        last_good_round = current_round
+        escalated = False
+        last_chance_used = False
+        review_sha: str | None = None
         supervisor_enabled = bool(active_router.backend_for("supervisor").get("enabled", False))
         while fix_attempt <= rounds_limit:
             if current_round.passed and supervisor_enabled:
@@ -1339,10 +1424,24 @@ async def run_build(
                 )
                 logger.info("[supervisor] Running acceptance review (%s)...", rnames)
                 publish("stage", "supervisor", "running", reviewers=rnames.split(", "))
+                rereview: dict[str, Any] = {}
+                if latest_review is not None and not latest_review.approved:
+                    rereview["open_findings"] = list(latest_review.issues)
+                    if previous_diagnoses:
+                        rereview["fix_diagnosis"] = previous_diagnoses[-1]
+                    head_sha = product_repo.head() if product_repo is not None else None
+                    if product_repo is not None and review_sha and head_sha:
+                        rereview["fix_diff"] = product_repo.diff(review_sha, head_sha)
                 review = await supervise_app(
-                    active_router, spec, app_dir, current_round, plan=plan
+                    active_router, spec, app_dir, current_round, plan=plan, **rereview
                 )
                 latest_review = review
+                review_sha = product_repo.head() if product_repo is not None else None
+                if rereview:
+                    run_ledger.note(
+                        f"Supervisor re-review scoped to {len(rereview['open_findings'])} open "
+                        f"finding(s){' and the fix diff' if 'fix_diff' in rereview else ''}"
+                    )
                 (out / "supervisor_review.json").write_text(
                     review.model_dump_json(indent=2), encoding="utf-8"
                 )
@@ -1406,13 +1505,60 @@ async def run_build(
             if current_round.passed or fix_attempt >= rounds_limit:
                 break
 
+            # A failure seen in two rounds in a row is stuck. A stuck code failure gets one
+            # last-chance round (the stronger `fixer.escalate` model when configured, else
+            # the next fixer); still stuck after that, or not fixable by editing product
+            # code at all, and the loop stops and reports instead of burning rounds.
+            stuck = tracker.stuck()
+            if tracker.all_failing_stuck() and (
+                tracker.all_stuck_unfixable() or last_chance_used
+            ):
+                manifest["fix_loop_stopped"] = "stuck"
+                run_ledger.ruling(
+                    f"stopped the fix loop after {fix_attempt} round(s)",
+                    "every failing check failed the same way in consecutive rounds ("
+                    + "; ".join(f"{s.check_name} [{s.kind}]" for s in stuck)
+                    + ")",
+                    "the product stays unverified; see Open failures for what to change",
+                )
+                logger.warning(
+                    "[fix] Stopping the fix loop: every failing check has failed the same way "
+                    "for %d+ rounds (%s); see Open failures in the report.",
+                    active_router.stuck_after_rounds,
+                    ", ".join(f"{s.check_name} [{s.kind}]" for s in stuck),
+                )
+                publish(
+                    "stage", "fix", "failed", round=fix_attempt + 1, max_rounds=rounds_limit,
+                    error="stuck: " + "; ".join(s.fingerprint for s in stuck)[:600],
+                )
+                break
+            last_chance = not last_chance_used and any(s.kind == "code" for s in stuck)
+            if last_chance:
+                last_chance_used = True
+            escalate_now = (
+                fixer_escalation_available(active_router)
+                and not escalated
+                and (last_chance or fix_attempt + 1 == rounds_limit)
+            )
+
             fix_attempt += 1
             fix_started = time.monotonic()
             failing_names = ", ".join(c.name for c in current_round.checks if not c.passed)
             logger.info(
-                "[fix] Round %d/%d: fixing [%s]...", fix_attempt, rounds_limit, failing_names
+                "[fix] Round %d/%d: fixing [%s]%s...",
+                fix_attempt,
+                rounds_limit,
+                failing_names,
+                " (escalated one tier up)" if escalate_now else "",
             )
-            cur_fixer = fixer_model_for_round(active_router, fix_attempt)
+            cur_fixer = fixer_model_for_round(active_router, fix_attempt, escalate=escalate_now)
+            if escalate_now:
+                escalated = True
+                run_ledger.ruling(
+                    f"fix round {fix_attempt} escalated to {cur_fixer}",
+                    "a failure survived a round" if last_chance else "last fix round",
+                    "a stronger, more expensive model for this round",
+                )
             publish(
                 "stage",
                 "fix",
@@ -1432,6 +1578,8 @@ async def run_build(
                     fix_round=fix_attempt,
                     previous_diagnoses=list(previous_diagnoses),
                     protected_files=sorted(e2e_norm_set),
+                    escalate=escalate_now,
+                    stuck_failures=[s.fingerprint for s in stuck] or None,
                 )
             except TokenBudgetExceededError:
                 raise
@@ -1495,6 +1643,11 @@ async def run_build(
                     "[fix] Ignoring edits to protected E2E test file(s): %s",
                     ", ".join(dropped_protected),
                 )
+                run_ledger.ruling(
+                    f"ignored fix round {fix_attempt}'s edits to {', '.join(dropped_protected)}",
+                    "authoritative E2E tests may not be changed by the fixer",
+                    "if an E2E test itself is wrong, it needs a human or a new E2E run",
+                )
             updated = materialize_files(
                 app_dir,
                 safe_patch_files,
@@ -1506,6 +1659,24 @@ async def run_build(
             tracked_files.update(updated)
             tracked_files.difference_update(safe_deletes)
             diag_line = patch.diagnosis.splitlines()[0][:120] if patch.diagnosis else ""
+            run_ledger.note(
+                f"Fix round {fix_attempt}/{rounds_limit} ({cur_fixer}): "
+                f"{diag_line or 'no diagnosis'}"
+            )
+            if patch_lacks_evidence(patch):
+                logger.warning(
+                    "[fix] Round %d/%d patched without naming a root cause and its evidence",
+                    fix_attempt,
+                    rounds_limit,
+                )
+                run_ledger.note(
+                    f"Fix round {fix_attempt} gave no root cause/evidence for its patch"
+                )
+            round_sha = (
+                product_repo.commit(f"fix round {fix_attempt}: {diag_line or 'patch'}")
+                if product_repo is not None
+                else None
+            )
             logger.info(
                 "[fix] Round %d/%d done in %s — updated %d file(s)%s",
                 fix_attempt,
@@ -1540,7 +1711,62 @@ async def run_build(
             rounds.append(current_round)
             _log_verification_round(current_round, time.monotonic() - verify_started)
 
+            before_failing = _failing_check_count(last_good_round)
+            after_failing = _failing_check_count(current_round)
+            if (
+                product_repo is not None
+                and last_good_sha is not None
+                and after_failing > before_failing
+                and product_repo.reset_to(last_good_sha)
+            ):
+                logger.warning(
+                    "[fix] Round %d/%d made things worse (%d -> %d failing checks); "
+                    "reverted the product to the previous round.",
+                    fix_attempt,
+                    rounds_limit,
+                    before_failing,
+                    after_failing,
+                )
+                manifest["product_history"]["reverted_rounds"].append(fix_attempt)
+                run_ledger.ruling(
+                    f"reverted fix round {fix_attempt}",
+                    f"it made things worse ({before_failing} -> {after_failing} failing checks)",
+                    "that round's changes are discarded; the next round starts from before it",
+                )
+                previous_diagnoses.append(
+                    f"Round {fix_attempt} made things worse ({before_failing} -> "
+                    f"{after_failing} failing checks) and was reverted; take a different approach."
+                )
+                publish(
+                    "stage", "fix", "failed", round=fix_attempt, max_rounds=rounds_limit,
+                    error=f"reverted: {before_failing} -> {after_failing} failing checks",
+                )
+                round_num += 1
+                verify_started = time.monotonic()
+                logger.info("[verify] Round %d: re-checking the reverted product...", round_num)
+                stack_detected, checks = await _run_verify()
+                current_round = VerificationRound(
+                    round_number=round_num,
+                    passed=bool(checks) and all(c.passed for c in checks),
+                    stack_detected=stack_detected,
+                    checks=checks,
+                )
+                rounds.append(current_round)
+                _log_verification_round(current_round, time.monotonic() - verify_started)
+            elif round_sha is not None:
+                last_good_sha = round_sha
+                last_good_round = current_round
+            else:
+                last_good_round = current_round
+            tracker.record(current_round)
+
         manifest["fix_rounds"] = fix_attempt
+        if product_repo is not None:
+            manifest["product_history"]["head"] = product_repo.head()
+        if not current_round.passed:
+            open_failures = tracker.open_failures(previous_diagnoses)
+        if open_failures:
+            manifest["open_failures"] = open_failures
 
         verification = VerificationReport(
             passed=current_round.passed,
@@ -1581,6 +1807,7 @@ async def run_build(
         )
         raise
     finally:
+        _record_decisions(run_ledger, manifest, clarifications, plan, latest_review)
         token_summary = summarize_usage(active_router.call_log)
         (out / "tokens.json").write_text(
             token_summary.model_dump_json(indent=2), encoding="utf-8"
@@ -1618,6 +1845,9 @@ async def run_build(
             supervisor_review=latest_review,
             clarifications=clarifications,
             e2e_suite=e2e_suite,
+            open_failures=open_failures,
+            rulings=run_ledger.rulings(),
+            deferred_minors=run_ledger.minors(),
         )
         (out / "report.md").write_text(report_md, encoding="utf-8")
         if report_out is not None:

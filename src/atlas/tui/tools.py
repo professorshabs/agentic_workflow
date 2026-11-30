@@ -24,6 +24,15 @@ from atlas.harnesses.local_openai import (
     _run_command_tool,
     _write_file_tool,
 )
+from atlas.knowledge import (
+    KnowledgeConfig,
+    format_brain_results,
+    format_qdrant_results,
+    read_brain_note,
+    search_brain,
+    search_qdrant,
+    wrap_untrusted_knowledge,
+)
 from atlas.pipeline.build import _is_sensitive_snapshot_path
 from atlas.pipeline.verify import credential_free_env
 
@@ -338,6 +347,80 @@ def chat_tool_schemas(
                 },
             }
         )
+    tools.extend(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_qdrant",
+                    "description": (
+                        "Search the local Qdrant vector database (e.g. `knowledge_base` or "
+                        "`ee_playbooks__active`) for client docs, architecture notes, and "
+                        "engineering playbooks."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query text."},
+                            "collection": {
+                                "type": "string",
+                                "description": (
+                                    "Optional collection/alias (`knowledge_base`, "
+                                    "`ee_playbooks__active`)."
+                                ),
+                            },
+                            "doc_type": {"type": "string"},
+                            "client_name": {"type": "string"},
+                            "limit": {"type": "integer"},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_brain",
+                    "description": (
+                        "Search the shared Obsidian brain & wiki (`open_brain`) read-only for "
+                        "past decisions, project findings, wiki articles, and workflows."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query text."},
+                            "scope": {
+                                "type": "string",
+                                "enum": ["all", "wiki", "machine", "human"],
+                                "description": "Folder scope inside open_brain (default 'all').",
+                            },
+                            "limit": {"type": "integer"},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_brain_note",
+                    "description": (
+                        "Read a line range from a Markdown note in Obsidian `open_brain` "
+                        "(e.g. `machine/MEMORY.md` or `machine/wiki/...`)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "rel_path": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                        },
+                        "required": ["rel_path"],
+                    },
+                },
+            },
+        ]
+    )
     return tools
 
 
@@ -352,12 +435,14 @@ class WorkspaceToolkit:
         allow_shell: bool = True,
         approval_cb: ApprovalCallback | None = None,
         consult_cb: Callable[[str, list[str], str], Awaitable[str]] | None = None,
+        knowledge_cfg: KnowledgeConfig | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.permission_mode = permission_mode
         self.allow_shell = allow_shell
         self.approval_cb = approval_cb
         self.consult_cb = consult_cb
+        self.knowledge_cfg = knowledge_cfg or KnowledgeConfig.from_dict(None)
         self.tool_error_streak = 0
         self.command_failures: dict[str, int] = {}
         self.last_error: str | None = None
@@ -529,4 +614,54 @@ class WorkspaceToolkit:
             files = [str(x) for x in (args.get("relevant_files") or []) if isinstance(x, str)]
             hyp = str(args.get("current_hypothesis") or "")
             return str(await self._wait_outside_model(self.consult_cb(question, files, hyp)))
+        if name == "search_qdrant":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "Error: 'query' must not be empty."
+            collection = str(args.get("collection") or "").strip() or None
+            doc_type = str(args.get("doc_type") or "").strip() or None
+            client_name = str(args.get("client_name") or "").strip() or None
+            limit = int(args["limit"]) if args.get("limit") is not None else None
+            try:
+                res = await self._wait_outside_model(
+                    search_qdrant(
+                        query,
+                        self.knowledge_cfg,
+                        collection=collection,
+                        limit=limit,
+                        doc_type=doc_type,
+                        client_name=client_name,
+                    )
+                )
+            except Exception as exc:
+                return f"Error: Qdrant search failed: {exc}"
+            return wrap_untrusted_knowledge(format_qdrant_results(res))
+        if name == "search_brain":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "Error: 'query' must not be empty."
+            scope = str(args.get("scope") or "all").strip() or "all"
+            limit = int(args["limit"]) if args.get("limit") is not None else None
+            try:
+                bres = await asyncio.to_thread(
+                    search_brain, query, self.knowledge_cfg, scope=scope, limit=limit
+                )
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return wrap_untrusted_knowledge(format_brain_results(bres))
+        if name == "read_brain_note":
+            rel_path = str(args.get("rel_path") or "").strip()
+            start_line = int(args.get("start_line") or 1)
+            end_line = int(args.get("end_line") or 200)
+            try:
+                note = await asyncio.to_thread(
+                    read_brain_note,
+                    rel_path,
+                    self.knowledge_cfg,
+                    start_line=start_line,
+                    end_line=end_line,
+                )
+                return wrap_untrusted_knowledge(note)
+            except ValueError as exc:
+                return f"Error: {exc}"
         return f"Error: unknown tool '{name}'."

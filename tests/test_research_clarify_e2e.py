@@ -275,6 +275,8 @@ async def test_research_clarify_and_real_subprocess_e2e_fixes_cli(tmp_path):
             "files": [
                 {"path": "README.md", "content": "# Greeter\nRun `python -m greeter Ada`.\n"},
                 {"path": "requirements.txt", "content": "pytest\n"},
+                {"path": "Dockerfile",
+                 "content": "FROM python:3.12-slim\nCOPY . /app\nUSER nobody\n"},
                 {"path": "greeter/__init__.py", "content": ""},
                 {
                     "path": "greeter/__main__.py",
@@ -576,6 +578,9 @@ verification:
 
         (app_dir / "README.md").write_text("# Greeter\n", encoding="utf-8")
         (app_dir / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+        (app_dir / "Dockerfile").write_text(
+            "FROM python:3.12-slim\nCOPY . /app\nUSER nobody\n", encoding="utf-8"
+        )
         (app_dir / "greeter").mkdir(exist_ok=True)
         (app_dir / "greeter" / "__init__.py").write_text("", encoding="utf-8")
         (app_dir / "greeter" / "__main__.py").write_text(
@@ -777,7 +782,8 @@ async def test_harness_yaml_e2e_role_limits_and_compact_e2e_prompt():
                     "files": [
                         {
                             "path": "tests/test_e2e_product.py",
-                            "content": "def test_html():\n    assert True\n",
+                            "content": "from pathlib import Path\n\n\ndef test_html():\n"
+                            "    assert Path('index.html').is_file()\n",
                         }
                     ],
                 }

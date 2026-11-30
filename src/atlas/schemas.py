@@ -175,6 +175,8 @@ class JudgeOutput(StrictModel):
     decisions: list[ToolDecision]
     risks: list[str] = Field(default_factory=list)
     tasks: list[str] = Field(default_factory=list)
+    # Inputs or failure modes a happy-path test would miss (feeds `Plan.review_focus`).
+    edge_cases: list[str] = Field(default_factory=list)
 
 
 class Plan(StrictModel):
@@ -182,6 +184,12 @@ class Plan(StrictModel):
     decisions: list[ToolDecision]
     risks: list[str] = Field(default_factory=list)
     tasks: list[str] = Field(default_factory=list)
+    # Project-wide rules every task must respect, copied verbatim from the spec's constraints
+    # and the user's answers (superpowers `writing-plans`: Global Constraints).
+    global_constraints: list[str] = Field(default_factory=list)
+    # Up to five edge cases or failure modes most likely to bite a real user that no
+    # requirement spells out (superpowers `writing-plans`: Review Focus).
+    review_focus: list[str] = Field(default_factory=list, max_length=5)
 
     @model_validator(mode="after")
     def validate_decisions(self) -> "Plan":
@@ -208,6 +216,24 @@ class ApprovalRecord(StrictModel):
     notes: str | None = None
 
 
+class ReviewFinding(StrictModel):
+    """One review finding, graded by its effect on a person using the product."""
+
+    severity: Literal["critical", "important", "minor"] = "important"
+    problem: str = Field(min_length=1)
+    file: str | None = None
+    line: int | None = None
+    why_it_matters: str = ""
+    fix: str = ""
+    requirement_id: str | None = None
+
+    def label(self) -> str:
+        where = f" ({self.file}{f':{self.line}' if self.line else ''})" if self.file else ""
+        req = f" [{self.requirement_id}]" if self.requirement_id else ""
+        fix = f" Fix: {self.fix}" if self.fix else ""
+        return f"{self.severity.upper()}{req}{where}: {self.problem}{fix}"
+
+
 class SupervisorOutput(StrictModel):
     """Structured per-reviewer acceptance verdict emitted by a post-build supervisor."""
 
@@ -216,6 +242,9 @@ class SupervisorOutput(StrictModel):
     issues: list[str] = Field(default_factory=list)
     improvement_plan: list[str] = Field(default_factory=list)
     requirement_notes: dict[str, str] = Field(default_factory=dict)
+    findings: list[ReviewFinding] = Field(default_factory=list)
+    strengths: list[str] = Field(default_factory=list)
+    declined_to_judge: list[str] = Field(default_factory=list)
 
 
 class ReviewerVerdict(StrictModel):
@@ -229,6 +258,10 @@ class ReviewerVerdict(StrictModel):
     issues: list[str] = Field(default_factory=list)
     improvement_plan: list[str] = Field(default_factory=list)
     requirement_notes: dict[str, str] = Field(default_factory=dict)
+    findings: list[ReviewFinding] = Field(default_factory=list)
+    strengths: list[str] = Field(default_factory=list)
+    declined_to_judge: list[str] = Field(default_factory=list)
+    deferred_minors: list[str] = Field(default_factory=list)
 
 
 class Review(StrictModel):
@@ -240,6 +273,9 @@ class Review(StrictModel):
     improvement_plan: list[str] = Field(default_factory=list)
     requirement_notes: dict[str, str] = Field(default_factory=dict)
     reviewers: list[ReviewerVerdict] = Field(default_factory=list)
+    # Minor findings never reopen the fix loop; they are listed in the report instead.
+    deferred_minors: list[str] = Field(default_factory=list)
+    declined_to_judge: list[str] = Field(default_factory=list)
 
 
 class GeneratedFile(StrictModel):
@@ -308,6 +344,11 @@ class E2ETestSuite(StrictModel):
 
 class PatchResult(StrictModel):
     diagnosis: str = Field(min_length=1)
+    # Systematic debugging (superpowers): the cause, the evidence that shows it, and the one
+    # hypothesis this patch tests. Optional in the schema so older fixers still validate.
+    root_cause: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    hypothesis: str = ""
     files: list[GeneratedFile] = Field(default_factory=list)
     delete_files: list[str] = Field(default_factory=list)
 

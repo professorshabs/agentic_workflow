@@ -1,0 +1,48 @@
+# Install once per clone: `pip install -e ".[dev]" && pre-commit install --hook-type pre-commit --hook-type pre-push`
+# Hooks use the project's own ruff/mypy (`language: system`) so versions match pyproject.toml.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: end-of-file-fixer
+        exclude: ^(src/atlas/ui/static/|docs/assets/)
+      - id: trailing-whitespace
+        exclude: ^(src/atlas/ui/static/|docs/assets/)
+
+  - repo: local
+    hooks:
+      - id: no-local-answers-or-env
+        name: keep answers.json and .env out of git
+        entry: "answers.json and .env hold personal data or keys; keep them local"
+        language: fail
+        files: ^(answers\.json|\.env)$
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --fix --force-exclude
+        language: system
+        types: [python]
+      # Manual until the one-off `ruff format .` commit lands (56 files would change today);
+      # then delete the `stages` line so every commit is formatted.
+      - id: ruff-format
+        name: ruff format
+        entry: ruff format --force-exclude
+        language: system
+        types: [python]
+        stages: [manual]
+      - id: mypy
+        name: mypy src/
+        entry: mypy src/ --ignore-missing-imports
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+      - id: pytest
+        name: pytest (offline suite)
+        entry: python -m pytest -q -p no:cacheprovider
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

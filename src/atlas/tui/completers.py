@@ -17,6 +17,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Switch chat driver (gemma, sonnet, opus, neon-medium, neon-high, openrouter)"),
     ("/supervise", "Consult Sonnet || Neon Medium in parallel (--raw for unmerged)"),
     ("/handoff", "Hand off current task to Sonnet or Neon Medium in a scratch copy"),
+    ("/qdrant", "Search local Qdrant vector DB (/qdrant --collections or /qdrant <query>)"),
+    ("/brain", "Search Obsidian shared brain/wiki (/brain [--wiki|--machine|--human] <query>)"),
     ("/permissions", "Set tool approval mode (ask, auto-edit, read-only)"),
     ("/local", "Inspect, restart, or stop the active local brain (LM Studio / Ollama)"),
     ("/tokens", "Show session token and API-equivalent cost summary"),

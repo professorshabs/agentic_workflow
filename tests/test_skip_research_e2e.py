@@ -46,6 +46,8 @@ APP = {
     "files": [
         {"path": "README.md", "content": "# Greeter\nRun `python -m greeter Ada`.\n"},
         {"path": "requirements.txt", "content": "pytest\n"},
+        {"path": "Dockerfile",
+         "content": "FROM python:3.12-slim\nCOPY . /app\nUSER nobody\n"},
         {"path": "greeter/__init__.py", "content": ""},
         {"path": "greeter/__main__.py",
          "content": "import sys\n\nprint(f\"HELLO: {sys.argv[1]}\")\n"},

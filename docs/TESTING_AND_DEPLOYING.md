@@ -55,6 +55,28 @@ With `pip install -e ".[dev,harnesses]"`, `pytest` also checks that the installe
 
 ---
 
+### Pre-commit hooks and contract tests
+
+Install the hooks once per clone (they use the project's own ruff/mypy):
+
+```bash
+pre-commit install --hook-type pre-commit --hook-type pre-push
+```
+
+Opt-in contract tests against the real CLIs (not run by default or in CI):
+
+```bash
+# Claude Code against a local mock API with a throwaway HOME (never your login):
+ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude
+# agy with your real login (a few tokens): checks that role calls ignore AGENTS.md/GEMINI.md
+ATLAS_AGY_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_agy
+```
+
+`atlas doctor` shows whether Claude Code role calls run with `--safe-mode` (no CLAUDE.md,
+plugins or hooks from your own setup).
+
+---
+
 ## Step 2 — Confirm Local API Keys Are Set & Git-Ignored
 
 Make sure `.env` exists and is ignored by Git so your keys are never committed:
@@ -101,6 +123,15 @@ atlas verify --app-dir app/example-app --product-contract --from-run runs/<run-i
 ```
 
 Bare `atlas verify` runs the product's own tests alongside compile, lint, and build checks; `--product-contract` adds `product-contract`, and `--from-run` adds `spec-coverage` and `e2e-product-tests` integrity verification. With `--from-run` and no `--app-dir`, Atlas verifies the product folder that run built (its `app_dir`), so `atlas verify --from-run runs/<run-id>` is enough. To run the product's test command directly, use its own instructions from its directory, such as `cd app/example-app && pytest`.
+
+### 3b-2. What a build now records (0 extra LLM tokens)
+
+- **E2E red check:** new E2E tests run once in an empty folder before the build; they must compile and must not all pass. A suite that fails this twice stops the run before any builder tokens are spent (`verification.e2e_red_check`).
+- **`test-hygiene` check:** fails unconditional skips, empty tests and constant-only asserts in product tests (`verification.test_hygiene`; `atlas verify --test-hygiene`).
+- **Product history:** `app/<spec-name>/` gets its own git history (a commit after the build and after each fix round). A fix round that raises the number of failing checks is reverted and re-verified. Inspect it with `git -C app/<spec-name> log` (`pipeline.product_history`).
+- **Fix-loop breaker:** a failure that looks the same in two rounds in a row is *stuck*: it gets one last round on a stronger fixer (`backends.fixer.escalate`), and if it is still stuck, or it can't be fixed by editing product code (a protected E2E file, a missing tool), the loop stops and `report.md` lists it under *Open failures*.
+- **Graded reviews:** supervisor findings are Critical / Important / Minor; only Critical and Important reopen the fix loop. Minors are listed under *Deferred minors*. A re-review after a fix wave only checks the open findings and the fix diff.
+- **Run ledger:** `runs/<run-id>/ledger.md` records each fix round and every decision Atlas made for you; `report.md` repeats them under *Decisions made for you*.
 
 ### 3c. Inspect token usage and estimated cost
 
@@ -155,6 +186,17 @@ Clarifying questions remain in your terminal (`--clarify`), even when the browse
 | `Build status: verification_failed` (exit code 1) | Inspect `runs/<run-id>/report.md` or `runs/<run-id>/verification.json` to see which check failed; increase `max_fix_rounds` or refine acceptance criteria in your spec. |
 
 ---
+
+### 3e. Check a product before deploying it
+
+```bash
+atlas deploy-check app/example-app           # Dockerfile hygiene + secret scan (no docker needed)
+atlas deploy-check app/example-app --build   # also build the image and smoke-run it (needs docker)
+```
+
+In GitHub Actions, `cd.yml` runs the same check, pushes only the commit-SHA tag, and moves
+`:latest` in a separate job that waits for approval in the `production` environment (add
+required reviewers under **Settings → Environments → production**).
 
 ## Later: Framework CI and product deployment
 

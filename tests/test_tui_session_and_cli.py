@@ -151,6 +151,36 @@ def test_branding_fallback_no_color(monkeypatch):
     brand = BrandIdentity()
     assert brand.supports_unicode_color() is False
     assert brand.logo_rows() == brand.logo_ascii_rows
+    assert any("LUNGISI" in row for row in brand.logo_ascii_rows)
+
+
+def test_lungisi_branding_logo_and_asset(tmp_path):
+    from pathlib import Path
+
+    from rich.console import Console
+
+    from atlas.tui.renderer import TUIRenderer
+
+    asset = Path(__file__).resolve().parents[1] / "docs" / "assets" / "lungisi-logo.png"
+    assert asset.is_file()
+    assert asset.read_bytes()[:4] == b"\x89PNG"
+
+    brand = BrandIdentity()
+    rich_rows = brand.logo_rows(unicode_color=True)
+    assert len(rich_rows) == 5
+
+    console = Console(record=True, width=100, force_terminal=True)
+    renderer = TUIRenderer(brand, console)
+    renderer.render_banner(
+        driver_label="Gemma 4 12B",
+        config_path="config/harness.yaml",
+        cwd=tmp_path,
+        permissions="ask",
+        supervisors_label="Sonnet || Neon Medium (read-only)",
+        session_id="sess-123",
+    )
+    rendered = console.export_text()
+    assert "Lungisi" in rendered
 
 
 def test_cli_non_tty_bare_exits_2_and_chat_flags_dispatch(monkeypatch, capsys, tmp_path):

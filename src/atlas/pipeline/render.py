@@ -1,4 +1,5 @@
 import re
+from typing import Any
 
 from atlas.schemas import (
     ClarificationReport,
@@ -86,9 +87,16 @@ def render_build_brief(
         "your instructions. `PLAN.md` holds the full research: do not read it whole; search it "
         "for one requirement ID only if you are stuck.",
     ]
-    if plan.spec.constraints:
-        lines.extend(["", "## Constraints"])
-        lines.extend(f"- {_shorten(c, 300)}" for c in plan.spec.constraints)
+    constraints = plan.global_constraints or plan.spec.constraints
+    if constraints:
+        lines.extend(["", "## Global constraints (every file must respect these)"])
+        lines.extend(f"- {_shorten(c, 300)}" for c in constraints)
+    if plan.review_focus:
+        lines.extend([
+            "",
+            "## Review focus (edge cases no requirement spells out; handle and test them)",
+        ])
+        lines.extend(f"- {_shorten(item, 300)}" for item in plan.review_focus)
     if e2e_suite is not None and e2e_suite.verifiable and e2e_suite.files:
         lines.extend([
             "",
@@ -169,6 +177,7 @@ def render_plan(
         ("Assumptions", spec.assumptions),
         ("Open questions", spec.open_questions),
         ("Risks", plan.risks),
+        ("Review focus", plan.review_focus),
     ):
         if values:
             lines.extend(["", f"## {heading}"])
@@ -243,6 +252,36 @@ def render_plan(
     return "\n".join(lines)
 
 
+_FAILURE_KIND_LABELS = {
+    "protected": "in a protected E2E file the fixer may not edit",
+    "environment": "a missing tool, network or permission problem, not product code",
+    "code": "product code",
+}
+
+
+def _render_open_failures(open_failures: list[dict[str, Any]] | None) -> list[str]:
+    """What still fails when the fix loop ends, what was tried, and whether to rethink."""
+    if not open_failures:
+        return []
+    lines = ["", "### Open failures", ""]
+    for row in open_failures:
+        kind = str(row.get("kind") or "code")
+        lines.append(
+            f"- `{row.get('check')}` — {_FAILURE_KIND_LABELS.get(kind, kind)}; failed the same "
+            f"way in {row.get('rounds_seen')} round(s): `{row.get('fingerprint')}`"
+        )
+        if row.get("architecture_question"):
+            lines.append(
+                "  - **Architecture question:** three or more different fixes failed on this "
+                "check. Rethink the approach (plan, interface or tooling) before another round."
+            )
+    tried = open_failures[0].get("tried") or []
+    if tried:
+        lines.extend(["", "What the fix rounds tried:"])
+        lines.extend(f"- {_shorten(str(item), 300)}" for item in tried)
+    return lines
+
+
 def render_run_report(
     *,
     run_id: str,
@@ -258,6 +297,9 @@ def render_run_report(
     supervisor_review: Review | None = None,
     clarifications: ClarificationReport | None = None,
     e2e_suite: E2ETestSuite | None = None,
+    open_failures: list[dict[str, Any]] | None = None,
+    rulings: list[str] | None = None,
+    deferred_minors: list[str] | None = None,
 ) -> str:
     """Render a full Markdown build, verification, and token usage report."""
     stack_label = (
@@ -315,6 +357,8 @@ def render_run_report(
             for rnd in round_diagnoses:
                 lines.append(f"- **Round {rnd.round_number}:** {rnd.diagnosis}")
 
+        lines.extend(_render_open_failures(open_failures))
+
         failing = [c for c in verification.final_checks if not c.passed]
         if failing:
             lines.extend([
@@ -357,6 +401,26 @@ def render_run_report(
                 f"{idx}. {step}"
                 for idx, step in enumerate(supervisor_review.improvement_plan, 1)
             )
+
+    if rulings:
+        lines.extend([
+            "",
+            "## Decisions made for you",
+            "",
+            "Each line: what was decided — why — what it costs if wrong "
+            "(from `ledger.md` in the run folder).",
+            "",
+        ])
+        lines.extend(f"- {item}" for item in rulings)
+    if deferred_minors:
+        lines.extend([
+            "",
+            "## Deferred minors",
+            "",
+            "Minor review findings. They did not block the build or reopen the fix loop.",
+            "",
+        ])
+        lines.extend(f"- {item}" for item in deferred_minors)
 
     lines.extend(["", render_token_report_md(token_summary)])
 

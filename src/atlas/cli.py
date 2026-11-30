@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from atlas import __version__
 from atlas.changes import changed_specs
+from atlas.deploy_check import run_deploy_check
 from atlas.harnesses import run_doctor
 from atlas.local_bootstrap import ensure_local_brain, stop_local_brain
 from atlas.local_models import (
@@ -24,10 +25,11 @@ from atlas.pipeline.verify import (
     check_e2e_tests,
     check_product_contract,
     check_requirement_coverage,
+    check_test_hygiene,
     e2e_file_hashes,
     verify_app,
 )
-from atlas.router import ModelRouter
+from atlas.router import ModelRouter, resolve_chat_config
 from atlas.runner import _load_resumed_artifacts, run_build, run_plan
 from atlas.schemas import TokenUsageSummary
 from atlas.telemetry import (
@@ -320,12 +322,34 @@ def main() -> None:
         help="also run the README/DEPLOYMENT/test-suite product contract check",
     )
     verify_parser.add_argument(
+        "--test-hygiene",
+        action="store_true",
+        help="also fail on skipped, empty or constant-only tests (`assert True`)",
+    )
+    verify_parser.add_argument(
         "--from-run",
         type=Path,
         default=None,
         help="run folder whose spec.json and e2e_tests.json enforce coverage and E2E integrity",
     )
     verify_parser.add_argument("--json", action="store_true")
+
+    deploy_parser = sub.add_parser(
+        "deploy-check",
+        help="check a product is safe to containerize: Dockerfile hygiene, secret scan, smoke run",
+    )
+    deploy_parser.add_argument("product_dir", type=Path, help="product folder, e.g. app/<spec>")
+    deploy_parser.add_argument(
+        "--build", action="store_true", help="also build the image and run it once (needs docker)"
+    )
+    deploy_parser.add_argument("--image", default=None, help="image name:tag to build")
+    deploy_parser.add_argument(
+        "--smoke-arg",
+        action="append",
+        default=None,
+        help="argument for the smoke run of a CLI image (repeatable; default: --help)",
+    )
+    deploy_parser.add_argument("--json", action="store_true")
 
     tokens_parser = sub.add_parser("tokens", help="show token usage and cost for a run")
     tokens_parser.add_argument("run_dir", type=Path, nargs="?", default=None)
@@ -379,6 +403,36 @@ def main() -> None:
     sub.add_parser(
         "stop-local", help="stop or unload any local model server started by Atlas"
     )
+
+    qdrant_parser = sub.add_parser(
+        "qdrant", help="list or search local Qdrant vector collections"
+    )
+    qdrant_parser.add_argument("query", nargs="*", help="search query text")
+    qdrant_parser.add_argument(
+        "--collections", action="store_true", help="list live Qdrant collections"
+    )
+    qdrant_parser.add_argument("--collection", type=str, default=None)
+    qdrant_parser.add_argument("--doc-type", type=str, default=None)
+    qdrant_parser.add_argument("--client", type=str, default=None)
+    qdrant_parser.add_argument("--limit", type=int, default=None)
+    qdrant_parser.add_argument("--config", type=Path, default=None)
+
+    brain_parser = sub.add_parser(
+        "brain", help="search or read the Obsidian shared brain/wiki (open_brain)"
+    )
+    brain_parser.add_argument("query", nargs="*", help="search query text")
+    brain_parser.add_argument(
+        "--scope",
+        choices=["all", "wiki", "machine", "human"],
+        default="all",
+    )
+    brain_parser.add_argument(
+        "--read", dest="read_path", type=str, default=None, help="read a relative note path"
+    )
+    brain_parser.add_argument("--start-line", type=int, default=1)
+    brain_parser.add_argument("--end-line", type=int, default=200)
+    brain_parser.add_argument("--limit", type=int, default=None)
+    brain_parser.add_argument("--config", type=Path, default=None)
 
     args = parser.parse_args()
     verbose = bool(getattr(args, "verbose", False))
@@ -483,6 +537,61 @@ def main() -> None:
         elif args.cmd == "stop-local":
             for msg in asyncio.run(stop_local_brain()):
                 print(msg)
+        elif args.cmd == "qdrant":
+            from atlas.knowledge import (
+                KnowledgeConfig,
+                format_qdrant_collections,
+                format_qdrant_results,
+                list_qdrant_collections,
+                search_qdrant,
+            )
+
+            router = ModelRouter(resolve_chat_config(args.config))
+            kcfg = KnowledgeConfig.from_dict(router.knowledge_config())
+            query_txt = " ".join(args.query or []).strip()
+            if args.collections or not query_txt:
+                infos = asyncio.run(list_qdrant_collections(kcfg))
+                print(format_qdrant_collections(infos))
+            else:
+                qdrant_res = asyncio.run(
+                    search_qdrant(
+                        query_txt,
+                        kcfg,
+                        collection=args.collection,
+                        limit=args.limit,
+                        doc_type=args.doc_type,
+                        client_name=args.client,
+                    )
+                )
+                print(format_qdrant_results(qdrant_res))
+        elif args.cmd == "brain":
+            from atlas.knowledge import (
+                KnowledgeConfig,
+                format_brain_results,
+                read_brain_note,
+                search_brain,
+            )
+
+            router = ModelRouter(resolve_chat_config(args.config))
+            kcfg = KnowledgeConfig.from_dict(router.knowledge_config())
+            if args.read_path:
+                print(
+                    read_brain_note(
+                        args.read_path,
+                        kcfg,
+                        start_line=args.start_line,
+                        end_line=args.end_line,
+                    )
+                )
+            else:
+                query_txt = " ".join(args.query or []).strip()
+                if not query_txt:
+                    brain_parser.print_help()
+                    sys.exit(2)
+                bres = search_brain(
+                    query_txt, kcfg, scope=args.scope, limit=args.limit
+                )
+                print(format_brain_results(bres))
         elif args.cmd == "plan":
             interactive_clarify = (
                 sys.stdin.isatty() if args.clarify is None else bool(args.clarify)
@@ -612,6 +721,8 @@ def main() -> None:
                     )
             if args.product_contract:
                 checks.append(check_product_contract(args.app_dir))
+            if args.test_hygiene:
+                checks.append(check_test_hygiene(args.app_dir, exclude=protected or ()))
             passed = bool(checks) and all(c.passed for c in checks)
             if args.json:
                 print(
@@ -674,6 +785,32 @@ def main() -> None:
         elif args.cmd == "validate-config":
             router = ModelRouter(args.config)
             print(f"Config valid: {router.path}")
+        elif args.cmd == "deploy-check":
+            if not args.product_dir.is_dir():
+                raise FileNotFoundError(f"Product folder not found: {args.product_dir}")
+            deploy_report = run_deploy_check(
+                args.product_dir,
+                build=args.build,
+                image=args.image,
+                smoke_args=args.smoke_arg or ["--help"],
+            )
+            if args.json:
+                print(json.dumps(deploy_report, indent=2))
+            else:
+                if deploy_report["passed"]:
+                    print(f"Deploy check passed: {deploy_report['product_dir']}")
+                else:
+                    print(f"Deploy check FAILED: {deploy_report['product_dir']}")
+                for label, key in (
+                    ("problem", "problems"),
+                    ("secret", "secrets"),
+                    ("build", "build"),
+                    ("warning", "warnings"),
+                ):
+                    for item in deploy_report.get(key) or []:
+                        print(f"  [{label}] {item}")
+            if not deploy_report["passed"]:
+                sys.exit(1)
         elif args.cmd == "doctor":
             router = ModelRouter(args.config)
             report = asyncio.run(run_doctor(router, live=args.live))
@@ -692,6 +829,14 @@ def main() -> None:
                     print(f"[{badge}] {chk['provider']}{ver}{auth_label}: {chk.get('details', '')}")
                     if not ok and chk.get("login_hint"):
                         print(f"       hint: {chk['login_hint']}")
+                    if "role_isolation" in chk:
+                        print(
+                            "       role calls isolated with "
+                            f"{chk['role_isolation']} (no CLAUDE.md, plugins, hooks)"
+                            if chk["role_isolation"]
+                            else "       WARNING: this Claude Code has no --safe-mode; role "
+                            "calls can read CLAUDE.md files and your plugins. Update it."
+                        )
                 skills_info = report.get("skills") or {}
                 if skills_info.get("configured"):
                     resolved = ", ".join(skills_info.get("resolved") or []) or "(none)"

@@ -144,6 +144,32 @@ def _validate_chat_config(chat: Any) -> None:
                 raise ValueError(f"chat.escalation.{key} must be > 0")
 
 
+def _validate_knowledge_config(knowledge: Any) -> None:
+    """Validate optional `knowledge:` configuration block (Qdrant + Obsidian brain)."""
+    if not isinstance(knowledge, dict):
+        raise ValueError("'knowledge' must be a mapping")
+    for str_key in ("qdrant_url", "embedding_model", "brain_path"):
+        val = knowledge.get(str_key)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise ValueError(f"knowledge.{str_key} must be a non-empty string")
+    cols = knowledge.get("qdrant_collections")
+    if cols is not None and (
+        not isinstance(cols, list)
+        or not all(isinstance(c, str) and c.strip() for c in cols)
+    ):
+        raise ValueError("knowledge.qdrant_collections must be a list of non-empty strings")
+    for int_key in ("embedding_dim", "max_results"):
+        ival = knowledge.get(int_key)
+        if ival is not None and (isinstance(ival, bool) or not isinstance(ival, int) or ival < 1):
+            raise ValueError(f"knowledge.{int_key} must be an integer >= 1")
+    auto_ctx = knowledge.get("auto_context")
+    if auto_ctx is not None and not isinstance(auto_ctx, bool):
+        raise ValueError("knowledge.auto_context must be true or false")
+    timeout = knowledge.get("timeout_seconds")
+    if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
+        raise ValueError("knowledge.timeout_seconds must be > 0")
+
+
 def _validate_offload_targets(label: str, targets: Any) -> None:
     """`offload`: ordered cloud builders used when the local model cannot finish a build."""
     if targets is None:
@@ -428,6 +454,9 @@ class ModelRouter:
         verification = self.cfg.get("verification", {})
         if not isinstance(verification, dict):
             raise ValueError("'verification' must be a mapping")
+        pipeline_cfg = self.cfg.get("pipeline", {})
+        if not isinstance(pipeline_cfg, dict):
+            raise ValueError("'pipeline' must be a mapping")
 
         backends = self.cfg.get("backends")
         if backends is not None:
@@ -569,6 +598,12 @@ class ModelRouter:
                         )
                 if role == "fixer" and bcfg.get("rotate") is not None:
                     _validate_fixer_rotate(bcfg["rotate"])
+                if role == "fixer" and bcfg.get("escalate") is not None:
+                    try:
+                        _validate_fixer_rotate([bcfg["escalate"]])
+                    except ValueError as exc:
+                        message = str(exc).replace("rotate[0]", "escalate")
+                        raise ValueError(message.replace(".rotate", ".escalate")) from None
 
         limits_extra = self.cfg.get("limits_extra")
         if limits_extra is not None:
@@ -616,6 +651,10 @@ class ModelRouter:
         if chat_cfg is not None:
             _validate_chat_config(chat_cfg)
 
+        knowledge_cfg = self.cfg.get("knowledge")
+        if knowledge_cfg is not None:
+            _validate_knowledge_config(knowledge_cfg)
+
     @property
     def repair_attempts(self) -> int:
         return int(self.cfg["limits"].get("repair_attempts", 1))
@@ -655,6 +694,31 @@ class ModelRouter:
     def require_e2e_tests(self) -> bool:
         """Generate authoritative black-box E2E product tests before building."""
         return bool((self.cfg.get("verification") or {}).get("require_e2e_tests", False))
+
+    def pipeline_config(self) -> dict[str, Any]:
+        """The optional `pipeline:` section (product history, fix-loop limits)."""
+        raw = self.cfg.get("pipeline")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    @property
+    def product_history(self) -> bool:
+        """Keep a git history inside each product folder (commit per build and fix round)."""
+        return bool(self.pipeline_config().get("product_history", False))
+
+    @property
+    def stuck_after_rounds(self) -> int:
+        """Consecutive failing verification rounds after which a failure counts as stuck."""
+        return max(2, int(self.pipeline_config().get("stuck_after_rounds", 2)))
+
+    @property
+    def e2e_red_check(self) -> bool:
+        """Run new E2E tests once with no product: they must compile and must not all pass."""
+        return bool((self.cfg.get("verification") or {}).get("e2e_red_check", False))
+
+    @property
+    def test_hygiene_check(self) -> bool:
+        """Fail verification on skipped, empty or constant-only tests in the product."""
+        return bool((self.cfg.get("verification") or {}).get("test_hygiene", False))
 
     def max_tokens_for(self, role: str | None) -> int:
         """Output token limit for a role: limits.max_tokens_by_role, else limits.max_tokens."""
@@ -790,6 +854,11 @@ class ModelRouter:
         """Return parsed `chat` configuration mapping, or empty dict when omitted."""
         chat = self.cfg.get("chat")
         return dict(chat) if isinstance(chat, dict) else {}
+
+    def knowledge_config(self) -> dict[str, Any]:
+        """Return parsed `knowledge` configuration mapping, or empty dict when omitted."""
+        knowledge = self.cfg.get("knowledge")
+        return dict(knowledge) if isinstance(knowledge, dict) else {}
 
     def pricing(self) -> dict[str, Any]:
         """Optional `pricing` table (USD per 1M tokens) for the API-equivalent estimate."""

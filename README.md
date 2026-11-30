@@ -1,5 +1,7 @@
 # Atlas — Spec-to-App GitHub Template
 
+<p><img src="docs/assets/lungisi-logo.png" width="160" alt="Lungisi (Atlas) official logo"></p>
+
 Atlas is a small repository template and local-first harness orchestrator for turning a Markdown specification into a runnable, verified app. Its pipeline parses specs, researches options, pauses for clarifying questions, selects an engineering plan, generates black-box end-to-end product tests, builds into `app/<spec-name>/` (git-ignored so generated products stay out of Git), runs verification & fixes, runs an optional Dual Post-Build Supervisor audit, publishes artifacts/Docker images in CI, and records token telemetry in `usage/ledger.jsonl`.
 
 ```text
@@ -47,11 +49,15 @@ The sample config routes primary roles through OpenRouter (`openrouter/...`) wit
 | :--- | :--- |
 | `atlas` / `atlas chat` | Launch interactive DIY chat + spec-build TUI (`config/harness.yaml` auto-selected when present; auto-starts LM Studio first or Ollama second; supports `-c`, `--resume [<uuid>]`, `--conversation=<uuid>`, `--model`, `-p`). |
 | `atlas stop-local` | Unload or stop any local model server started by Atlas (`~/.atlas/runtime.json`). |
+| `atlas qdrant [<query>]` | List or search local Qdrant vector collections (`knowledge_base`, `ee_playbooks__active`). |
+| `atlas brain [<query>]` | Search or `--read` notes from the shared Obsidian brain/wiki (`open_brain`, read-only). |
 | `atlas build <spec.md>` (or `atlas run <spec.md>`) | Parse the spec, research options + clarify ambiguities (`--clarify` / `--answers`), plan, generate authoritative E2E product tests (`--e2e-tests`), build the app under `app/<spec-name>/`, verify & fix, run optional Supervisor review, and write run artifacts. Pass `--from-run <run-dir>` to resume straight from build/verify using a prior run's plan and E2E tests. Streams live `[HH:MM:SS]` stage, `k/N` requirement, and check progress to `stderr` (`-q` / `--quiet` to suppress, `--verbose` for debug logs). |
 | `atlas build <spec.md> --skip-research --clean` | Skip research and planning stages (still clarifying `spec.open_questions` and optional E2E tests) and replace the contents of `app/<spec-name>/` with the generated app. |
 | `atlas plan <spec.md>` | Create a planning report (including clarifying questions & optional E2E test plan) without generating an app, streaming live stage progress (`-q` / `--quiet` to suppress, `--ui` to view in browser). |
 | `atlas ui [runs/<run-id>]` | Open or replay the workflow UI for a past or in-progress run (`Ctrl+C` to stop; defaults to newest run under `runs/`). |
 | `atlas verify --app-dir app/<spec-name>` | Run verification on an existing built app without making model calls. |
+| `atlas verify --app-dir app/<spec-name> --test-hygiene` | Also fail on tests that can never fail (unconditional skips, empty bodies, `assert True`). |
+| `atlas deploy-check app/<spec-name> [--build]` | Check a product is safe to publish: Dockerfile hygiene (pinned base, non-root user, `HEALTHCHECK` for services, `.dockerignore`), a secret scan of the build context, and with `--build` a container smoke run. CD runs the same check before pushing. |
 | `atlas app-dir <spec.md>` | Print the default product output folder (`app/<spec-name>`) for a spec. |
 | `atlas tokens [runs/<run-id>]` | Show usage for a run; without a run path, show the newest run under `runs/`. |
 | `atlas tokens --all` | Show every recorded run from the project ledger `usage/ledger.jsonl`: totals by spec, model, and stage. |
@@ -88,6 +94,25 @@ atlas doctor --config config/harness.yaml
 atlas detect-local --config config/harness.yaml
 atlas run specs/example-app.md --config config/harness.yaml
 ```
+
+## Knowledge Sources: Local Qdrant & Obsidian Brain/Wiki
+
+Atlas connects every chat driver (`gemma`, `sonnet`, `opus`, `neon-medium`, `neon-high`, and OpenRouter models) to two local read-only knowledge sources configured under `knowledge:` in [`config/harness.yaml`](config/harness.yaml) and [`config/models.yaml`](config/models.yaml):
+
+1. **Local Qdrant Vector Database (`http://localhost:6333`)**
+   - Default collections: `knowledge_base` (`768`-dim chunks) and `ee_playbooks__active` (active alias, skipping stale snapshot duplicates).
+   - Start Qdrant with Docker Compose from `local_brainstorm_agent/agent-system`: `docker compose up -d` (verify with `curl -s http://localhost:6333/collections/knowledge_base | python3 -m json.tool`).
+   - Uses `gemini-embedding-2-preview` (`GEMINI_API_KEY`) for semantic vector queries and automatically falls back to lexical payload scoring when `GEMINI_API_KEY` is not set. Optional overrides: `QDRANT_URL`, `QDRANT_API_KEY`, `ATLAS_EMBEDDING_MODEL`.
+
+2. **Shared Obsidian Brain & Wiki (`~/Documents/brain/open_brain`)**
+   - Searches and reads notes across `machine/wiki/`, `machine/`, and `human/` (read-only), enforcing hard privacy/containment rules that block `.obsidian/`, `.git/`, path traversal, and `~/Documents/brain/personal/`. Override with `ATLAS_BRAIN_PATH`.
+
+**How every LLM model uses them:**
+- **Gemma 4 & OpenRouter drivers:** Call `search_qdrant`, `search_brain`, and `read_brain_note` directly via function-calling tools (even in `read-only` mode).
+- **Claude Sonnet/Opus & Gemini Neon Medium/High (`agy`):** Receive any `/qdrant` or `/brain` lookup attached to the conversation plus automatic `<RETRIEVED_KNOWLEDGE>` context when prompts reference Qdrant, playbooks, Obsidian, or the shared brain/wiki (`knowledge.auto_context: true`).
+- **In-chat & CLI shortcuts:**
+  - `/qdrant --collections` or `/qdrant [--collection knowledge_base] <query>` (`atlas qdrant ...`)
+  - `/brain [--wiki|--machine|--human] <query>` or `/brain --read machine/MEMORY.md` (`atlas brain ...`)
 
 ## Live workflow UI
 

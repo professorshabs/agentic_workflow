@@ -40,7 +40,7 @@ def _harness_yaml(tmp_path: Path, *, supervisor_enabled: bool = True) -> Path:
     cfg.write_text(
         f"""
 roles:
-  parser: [openrouter/google/gemini-4-hydrogen]
+  parser: [openrouter/google/gemini-4-neon]
   researcher: [openrouter/google/gemini-4-neon]
   judge: [openrouter/anthropic/claude-opus-5.5]
   builder: [local-auto]
@@ -49,7 +49,7 @@ backends:
   parser:
     type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high
+    model: gemini-4-neon-medium
     timeout_seconds: 180
     fallback: router
   researcher:
@@ -277,7 +277,7 @@ async def test_agy_status_check_schema_timeout_and_router_fallback(monkeypatch, 
     with pytest.raises(HarnessError, match="status=DENIED"):
         await adapter.run_structured(
             role="parser",
-            model="gemini-4-hydrogen-high",
+            model="gemini-4-neon-medium",
             system="sys",
             user="usr",
             json_schema={"type": "object"},
@@ -299,9 +299,9 @@ async def test_agy_status_check_schema_timeout_and_router_fallback(monkeypatch, 
 
     monkeypatch.setattr("atlas.router.litellm.acompletion", fake_acompletion)
     used, text = await router.complete_structured(
-        "openrouter/google/gemini-4-hydrogen", "sys", "usr", role="parser"
+        "openrouter/google/gemini-4-neon", "sys", "usr", role="parser"
     )
-    assert used == "openrouter/google/gemini-4-hydrogen"
+    assert used == "openrouter/google/gemini-4-neon"
     assert text == '{"ok": true}'
     assert len(router.call_log) == 2
     assert router.call_log[0]["error"]
@@ -789,7 +789,7 @@ async def test_dual_post_build_supervisor_run_build_and_doctor(tmp_path, monkeyp
     cfg_path.write_text(
         f"""
 roles:
-  parser: [openrouter/google/gemini-4-hydrogen]
+  parser: [openrouter/google/gemini-4-neon]
   researcher: [openrouter/google/gemini-4-neon]
   judge: [openrouter/anthropic/claude-opus-5.5]
   supervisor: [openrouter/google/gemini-4-neon]
@@ -799,7 +799,7 @@ backends:
   parser:
     type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high
+    model: gemini-4-neon-medium
     fallback: router
   supervisor:
     enabled: true
@@ -1244,12 +1244,12 @@ async def test_run_doctor_uses_router_model_for_harness_fallback_credentials(tmp
     cfg.write_text(
         """
 roles:
-  parser: [gemini-4-hydrogen-high]
+  parser: [gemini-4-neon-medium]
 backends:
   parser:
     type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high
+    model: gemini-4-neon-medium
     fallback: router
     router_model: openai/gpt-4.1
 limits:

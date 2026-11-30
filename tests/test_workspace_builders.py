@@ -72,7 +72,7 @@ sys.exit({rc})
 
 AGY_BUILDER = """    type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high
+    model: gemini-4-neon-medium
     timeout_seconds: 60
     sandbox: true"""
 
@@ -209,7 +209,7 @@ async def test_harness_builder_failure_records_nonzero_elapsed_ms(monkeypatch, t
         tmp_path,
         """    type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high""",
+    model: gemini-4-neon-medium""",
     )
     with pytest.raises(HarnessError, match="crashed"):
         await build_app_workspace(router, SPEC, tmp_path / "app" / "x")

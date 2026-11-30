@@ -184,8 +184,15 @@ def find_git_changes_outside_app(app_dir: Path, before: tuple[Path, set[str]] | 
     return escaped
 
 
-def snapshot_file_hashes(app_dir: Path) -> dict[str, str]:
-    """Return `{rel_path: sha256}` for all non-ignored files inside `app_dir`."""
+def snapshot_file_hashes(
+    app_dir: Path, *, skip_escaping_symlinks: bool = False
+) -> dict[str, str]:
+    """Return `{rel_path: sha256}` for all non-ignored files inside `app_dir`.
+
+    A symlink that points outside `app_dir` raises (a builder must not escape its app folder)
+    unless `skip_escaping_symlinks` is set: interactive chat works in the user's own folders,
+    where links to data elsewhere are normal, so it skips them instead.
+    """
     if not app_dir.is_dir():
         return {}
     root = app_dir.resolve()
@@ -198,7 +205,7 @@ def snapshot_file_hashes(app_dir: Path) -> dict[str, str]:
             continue
         if path.is_symlink():
             target = path.resolve()
-            if root not in target.parents:
+            if root not in target.parents and not skip_escaping_symlinks:
                 raise ValueError(f"Symlink escapes workspace directory: {path}")
             continue
         if not path.is_file():

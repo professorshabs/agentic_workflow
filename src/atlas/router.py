@@ -56,6 +56,92 @@ _ALLOWED_SUPERVISOR_TOOLS = {"Read", "Grep", "Glob"}
 _ALLOWED_SUPERVISOR_MODES = {"unanimous", "any_approve"}
 _ALLOWED_SUPERVISOR_TYPES = {"harness", "openrouter", "litellm"}
 _ALLOWED_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
+_ALLOWED_CHAT_PERMISSIONS = {"ask", "auto-edit", "read-only"}
+_ALLOWED_CHAT_CONSOLIDATORS = {"on_conflict", "always_neon", "always_hydrogen"}
+_ALLOWED_CHAT_OPENROUTER_FALLBACK = {"ask", "never"}
+
+
+def _validate_chat_config(chat: Any) -> None:
+    """Validate optional `chat:` configuration block."""
+    if not isinstance(chat, dict):
+        raise ValueError("'chat' must be a mapping")
+    driver = chat.get("driver")
+    if driver is not None and (not isinstance(driver, str) or not driver.strip()):
+        raise ValueError("chat.driver must be a non-empty string")
+    perms = chat.get("permissions")
+    if perms is not None and perms not in _ALLOWED_CHAT_PERMISSIONS:
+        raise ValueError(
+            f"chat.permissions must be one of {sorted(_ALLOWED_CHAT_PERMISSIONS)}"
+        )
+    consolidator = chat.get("consolidator")
+    if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
+        raise ValueError(
+            f"chat.consolidator must be one of {sorted(_ALLOWED_CHAT_CONSOLIDATORS)}"
+        )
+    gmax = chat.get("guidance_max_tokens")
+    if gmax is not None and (isinstance(gmax, bool) or not isinstance(gmax, int) or gmax < 200):
+        raise ValueError("chat.guidance_max_tokens must be an integer >= 200")
+    or_fb = chat.get("openrouter_fallback")
+    if or_fb is not None and or_fb not in _ALLOWED_CHAT_OPENROUTER_FALLBACK:
+        raise ValueError(
+            f"chat.openrouter_fallback must be one of {sorted(_ALLOWED_CHAT_OPENROUTER_FALLBACK)}"
+        )
+    spec_writer = chat.get("spec_writer")
+    if spec_writer is not None and (not isinstance(spec_writer, str) or not spec_writer.strip()):
+        raise ValueError("chat.spec_writer must be a non-empty string")
+    for list_key in ("supervisors", "handoff"):
+        vals = chat.get(list_key)
+        if vals is not None and (
+            not isinstance(vals, list)
+            or not all(isinstance(v, str) and v.strip() for v in vals)
+        ):
+            raise ValueError(f"chat.{list_key} must be a list of non-empty strings")
+
+    lb = chat.get("local_bootstrap")
+    if lb is not None:
+        if not isinstance(lb, dict):
+            raise ValueError("chat.local_bootstrap must be a mapping")
+        enabled = lb.get("enabled")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("chat.local_bootstrap.enabled must be true or false")
+        order = lb.get("order")
+        if order is not None and (
+            not isinstance(order, list)
+            or not order
+            or any(p not in _ALLOWED_LOCAL_PROVIDERS for p in order)
+        ):
+            raise ValueError(
+                f"chat.local_bootstrap.order must be a non-empty subset of "
+                f"{sorted(_ALLOWED_LOCAL_PROVIDERS)}"
+            )
+        for ctx_key in ("lm_studio_context", "ollama_context"):
+            ctx_val = lb.get(ctx_key)
+            if ctx_val is not None and (
+                isinstance(ctx_val, bool) or not isinstance(ctx_val, int) or ctx_val < 1024
+            ):
+                raise ValueError(f"chat.local_bootstrap.{ctx_key} must be an integer >= 1024")
+        ttl = lb.get("lm_studio_ttl_seconds")
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 0):
+            raise ValueError("chat.local_bootstrap.lm_studio_ttl_seconds must be an integer >= 0")
+        keep_alive = lb.get("ollama_keep_alive")
+        if keep_alive is not None and (
+            not isinstance(keep_alive, str) or not keep_alive.strip()
+        ):
+            raise ValueError("chat.local_bootstrap.ollama_keep_alive must be a non-empty string")
+
+    esc = chat.get("escalation")
+    if esc is not None:
+        if not isinstance(esc, dict):
+            raise ValueError("chat.escalation must be a mapping")
+        for key in (
+            "tool_error_streak",
+            "repeat_failure",
+            "idle_seconds",
+            "request_timeout_seconds",
+        ):
+            val = esc.get(key)
+            if val is not None and (isinstance(val, bool) or float(val) <= 0):
+                raise ValueError(f"chat.escalation.{key} must be > 0")
 
 
 def _validate_offload_targets(label: str, targets: Any) -> None:
@@ -197,6 +283,25 @@ def resolve_default_config() -> Path:
     cwd_candidate = Path.cwd() / "config" / "models.yaml"
     if cwd_candidate.is_file():
         return cwd_candidate
+    return DEFAULT_CONFIG
+
+
+def resolve_chat_config(explicit: Path | None = None) -> Path:
+    """Resolve interactive chat config: explicit -> ATLAS_CONFIG -> harness.yaml -> models.yaml."""
+    if explicit is not None:
+        return Path(explicit)
+    env_path = os.environ.get("ATLAS_CONFIG")
+    if env_path:
+        return Path(env_path)
+    cwd_harness = Path.cwd() / "config" / "harness.yaml"
+    if cwd_harness.is_file():
+        return cwd_harness
+    cwd_models = Path.cwd() / "config" / "models.yaml"
+    if cwd_models.is_file():
+        return cwd_models
+    pkg_harness = DEFAULT_CONFIG.parent / "harness.yaml"
+    if pkg_harness.is_file():
+        return pkg_harness
     return DEFAULT_CONFIG
 
 
@@ -507,6 +612,10 @@ class ModelRouter:
                             f"{disallowed}"
                         )
 
+        chat_cfg = self.cfg.get("chat")
+        if chat_cfg is not None:
+            _validate_chat_config(chat_cfg)
+
     @property
     def repair_attempts(self) -> int:
         return int(self.cfg["limits"].get("repair_attempts", 1))
@@ -676,6 +785,11 @@ class ModelRouter:
         """Return parsed `skills` configuration mapping, or empty dict when omitted."""
         skills = self.cfg.get("skills")
         return dict(skills) if isinstance(skills, dict) else {}
+
+    def chat_config(self) -> dict[str, Any]:
+        """Return parsed `chat` configuration mapping, or empty dict when omitted."""
+        chat = self.cfg.get("chat")
+        return dict(chat) if isinstance(chat, dict) else {}
 
     def pricing(self) -> dict[str, Any]:
         """Optional `pricing` table (USD per 1M tokens) for the API-equivalent estimate."""

@@ -331,10 +331,10 @@ limits:
     return ModelRouter(cfg)
 
 
-HYDROGEN_THEN_SONNET = """      - name: hydrogen
+NEON_THEN_SONNET = """      - name: neon-medium
         type: harness
         provider: antigravity
-        model: gemini-4-hydrogen-high
+        model: gemini-4-neon-medium
         timeout_seconds: 60
       - name: sonnet
         type: harness
@@ -407,16 +407,16 @@ def _no_local_model(monkeypatch):
     monkeypatch.setattr("atlas.pipeline.build.resolve_local_model", nothing)
 
 
-async def test_build_goes_to_hydrogen_when_the_12b_is_not_available(monkeypatch, tmp_path):
+async def test_build_goes_to_neon_medium_when_the_12b_is_not_available(monkeypatch, tmp_path):
     _no_local_model(monkeypatch)
     binary = _fake_agy(tmp_path)
     monkeypatch.setattr("atlas.harnesses.antigravity.shutil.which", lambda _: str(binary))
-    router = _router(tmp_path, HYDROGEN_THEN_SONNET)
+    router = _router(tmp_path, NEON_THEN_SONNET)
     app_dir = tmp_path / "app" / "greeting"
 
     result = await build_app_workspace(router, SPEC, app_dir, plan_markdown="# Plan\n")
 
-    assert result.harness == "agy" and result.model == "gemini-4-hydrogen-high"
+    assert result.harness == "agy" and result.model == "gemini-4-neon-medium"
     assert result.created_files == ["main.py"]
     args = json.loads((tmp_path / "agy-args.json").read_text())
     prompt = args[args.index("-p") + 1]
@@ -425,7 +425,7 @@ async def test_build_goes_to_hydrogen_when_the_12b_is_not_available(monkeypatch,
     assert [c["harness"] for c in router.call_log] == ["agy"]
 
 
-async def test_build_goes_to_sonnet_via_claude_code_when_hydrogen_fails(monkeypatch, tmp_path):
+async def test_build_goes_to_sonnet_via_claude_code_when_neon_medium_fails(monkeypatch, tmp_path):
     from atlas.events import RunEventBus, attach, detach
     from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter
 
@@ -436,7 +436,7 @@ async def test_build_goes_to_sonnet_via_claude_code_when_hydrogen_fails(monkeypa
     monkeypatch.setattr(ClaudeCodeAdapter, "_find_binary", lambda self: str(claude_bin))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-must-not-bill-api")
 
-    router = _router(tmp_path, HYDROGEN_THEN_SONNET)
+    router = _router(tmp_path, NEON_THEN_SONNET)
     app_dir = tmp_path / "app" / "greeting"
     bus = RunEventBus(persist=False)
     attach(bus)
@@ -476,7 +476,7 @@ async def test_build_goes_to_sonnet_via_claude_code_when_hydrogen_fails(monkeypa
         if e["kind"] == "attempt"
     ]
     assert ("local", "offloaded") in attempts
-    assert ("hydrogen", "offloaded") in attempts
+    assert ("neon-medium", "offloaded") in attempts
     assert ("sonnet", "passed") in attempts
 
 
@@ -514,13 +514,13 @@ async def test_every_target_failing_reports_each_reason(monkeypatch, tmp_path):
     claude_bin, _ = _fake_claude_builder(tmp_path, rc=1)
     monkeypatch.setattr(AntigravityCLIAdapter, "_find_binary", lambda self: str(agy_bin))
     monkeypatch.setattr(ClaudeCodeAdapter, "_find_binary", lambda self: str(claude_bin))
-    router = _router(tmp_path, HYDROGEN_THEN_SONNET)
+    router = _router(tmp_path, NEON_THEN_SONNET)
 
     with pytest.raises(HarnessError) as info:
         await build_app_workspace(router, SPEC, tmp_path / "app" / "x")
     message = str(info.value)
     assert "local: HarnessUnavailableError" in message
-    assert "hydrogen: HarnessError" in message and "quota exhausted" in message
+    assert "neon-medium: HarnessError" in message and "quota exhausted" in message
     assert "sonnet: HarnessError" in message and "credit exhausted" in message
 
 
@@ -551,7 +551,7 @@ async def test_12b_that_writes_nothing_is_offloaded(monkeypatch, tmp_path):
     monkeypatch.setattr("atlas.pipeline.build.AntigravitySDKAdapter.run_workspace_task", idle_sdk)
     binary = _fake_agy(tmp_path)
     monkeypatch.setattr("atlas.harnesses.antigravity.shutil.which", lambda _: str(binary))
-    router = _router(tmp_path, HYDROGEN_THEN_SONNET)
+    router = _router(tmp_path, NEON_THEN_SONNET)
 
     result = await build_app_workspace(router, SPEC, tmp_path / "app" / "x", clean=True)
 
@@ -690,21 +690,21 @@ def test_shipped_harness_config_uses_the_12b_with_offload():
     assert builder["preferred"][0] == TWELVE_B
     assert all("26b" not in m.lower() for m in builder["preferred"])
     assert builder["only_preferred"] is True and builder["max_parameter_size_b"] <= 14
-    assert [t["name"] for t in builder["offload"]] == ["sonnet", "hydrogen", "sonnet-openrouter"]
+    assert [t["name"] for t in builder["offload"]] == ["sonnet", "neon-medium", "sonnet-openrouter"]
     assert builder["offload"][0]["type"] == "harness"
     assert builder["offload"][0]["provider"] == "claude_code"
     assert builder["offload"][0]["model"] == "sonnet"
     assert builder["offload"][0]["auth"] == "subscription"
     assert builder["offload"][1]["type"] == "harness"
     assert builder["offload"][1]["provider"] == "antigravity"
-    assert builder["offload"][1]["model"] == "gemini-4-hydrogen-high"
+    assert builder["offload"][1]["model"] == "gemini-4-neon-medium"
     assert router.models_for("builder") == ["openrouter/anthropic/claude-sonnet-5.5"]
-    assert "openrouter/google/gemini-4-hydrogen" in router.candidates_for(
+    assert "openrouter/google/gemini-4-neon" in router.candidates_for(
         "openrouter/anthropic/claude-sonnet-5.5", role="builder"
     )
 
 
-def test_shipped_fixer_uses_only_sonnet_and_hydrogen():
+def test_shipped_fixer_uses_only_sonnet_and_neon_medium():
     repo = Path(__file__).resolve().parents[1]
     router = ModelRouter(repo / "config" / "harness.yaml")
     rotate = router.backend_for("fixer")["rotate"]
@@ -719,12 +719,12 @@ def test_shipped_fixer_uses_only_sonnet_and_hydrogen():
 
     assert rotate[1]["type"] == "harness"
     assert rotate[1]["provider"] == "antigravity"
-    assert rotate[1]["model"] == "gemini-4-hydrogen-medium"
+    assert rotate[1]["model"] == "gemini-4-neon-medium"
     assert rotate[1]["fallback"] == "router"
-    assert rotate[1]["router_model"] == "openrouter/google/gemini-4-hydrogen"
+    assert rotate[1]["router_model"] == "openrouter/google/gemini-4-neon"
 
     assert fixer_model_for_round(router, 1) == "claude_code/sonnet"
-    assert fixer_model_for_round(router, 2) == "antigravity/gemini-4-hydrogen-medium"
+    assert fixer_model_for_round(router, 2) == "antigravity/gemini-4-neon-medium"
     fb1, ov1, lbl1 = fixer_target_for_round(router, 1)
     assert (fb1, (ov1 or {}).get("model"), lbl1) == (
         "openrouter/anthropic/claude-sonnet-5.5",
@@ -733,17 +733,17 @@ def test_shipped_fixer_uses_only_sonnet_and_hydrogen():
     )
     fb2, ov2, lbl2 = fixer_target_for_round(router, 2)
     assert (fb2, (ov2 or {}).get("model"), lbl2) == (
-        "openrouter/google/gemini-4-hydrogen",
-        "gemini-4-hydrogen-medium",
-        "antigravity/gemini-4-hydrogen-medium",
+        "openrouter/google/gemini-4-neon",
+        "gemini-4-neon-medium",
+        "antigravity/gemini-4-neon-medium",
     )
 
     for model in (
         "openrouter/anthropic/claude-sonnet-5.5",
-        "openrouter/google/gemini-4-hydrogen",
+        "openrouter/google/gemini-4-neon",
     ):
         candidates = router.candidates_for(model, role="fixer")
-        assert all("sonnet" in m or "hydrogen" in m for m in candidates)
+        assert all("sonnet" in m or "neon" in m for m in candidates)
         assert len(candidates) == 3  # the requested model, the other one, direct Gemini
 
 
@@ -847,7 +847,7 @@ def test_fixer_runs_harnesses_first_and_falls_back_only_on_error(monkeypatch, tm
     assert r2.diagnosis == "fixed value"
     assert calls == [
         ("claude_code", "sonnet", None),
-        ("antigravity", "gemini-4-hydrogen-medium", None),
+        ("antigravity", "gemini-4-neon-medium", None),
     ]
     assert router_fallbacks == []
 
@@ -865,7 +865,7 @@ def test_fixer_runs_harnesses_first_and_falls_back_only_on_error(monkeypatch, tm
     asyncio.run(fix_app(router, SPEC, app_dir, failed, fix_round=2))
     assert router_fallbacks == [
         "openrouter/anthropic/claude-sonnet-5.5",
-        "openrouter/google/gemini-4-hydrogen",
+        "openrouter/google/gemini-4-neon",
     ]
 
 
@@ -890,10 +890,10 @@ def test_flow_description_formats_harness_fixer_entries():
         local_model=None,
         from_run=None,
     )
-    assert flow["fixer"] == ["claude_code/sonnet", "antigravity/gemini-4-hydrogen-medium"]
+    assert flow["fixer"] == ["claude_code/sonnet", "antigravity/gemini-4-neon-medium"]
 
 
-def test_builder_handover_order_local_sonnet_hydrogen(monkeypatch, tmp_path):
+def test_builder_handover_order_local_sonnet_neon_medium(monkeypatch, tmp_path):
     from atlas.events import RunEventBus, attach, detach
 
     _no_local_model(monkeypatch)
@@ -933,7 +933,7 @@ def test_builder_handover_order_local_sonnet_hydrogen(monkeypatch, tmp_path):
         return await orig_agy_run(self, **kwargs)
 
     async def fail_openrouter(*args, **kwargs):
-        raise AssertionError("OpenRouter must not run when hydrogen succeeds")
+        raise AssertionError("OpenRouter must not run when neon-medium succeeds")
 
     monkeypatch.setattr(ClaudeCodeAdapter, "run_workspace_task", empty_claude_build)
     monkeypatch.setattr(AntigravityCLIAdapter, "run_workspace_task", tracked_agy_build)
@@ -946,9 +946,9 @@ def test_builder_handover_order_local_sonnet_hydrogen(monkeypatch, tmp_path):
     finally:
         detach(bus)
 
-    assert seen_builders == ["claude_code:sonnet", "antigravity:gemini-4-hydrogen-high"]
+    assert seen_builders == ["claude_code:sonnet", "antigravity:gemini-4-neon-medium"]
     assert result.harness == "agy"
-    assert result.model == "gemini-4-hydrogen-high"
+    assert result.model == "gemini-4-neon-medium"
     assert (app_dir / "main.py").read_text() == "print('hello')\n"
 
     attempt_events = [e for e in bus.events_after(0) if e["kind"] == "attempt"]
@@ -957,8 +957,8 @@ def test_builder_handover_order_local_sonnet_hydrogen(monkeypatch, tmp_path):
         for e in attempt_events
     ]
     assert ("local", "offloaded", "sonnet") in transitions
-    assert ("sonnet", "offloaded", "hydrogen") in transitions
-    assert ("hydrogen", "passed", None) in transitions
+    assert ("sonnet", "offloaded", "neon-medium") in transitions
+    assert ("neon-medium", "passed", None) in transitions
 
 
 def test_shipped_e2e_uses_claude_code_sonnet_high(monkeypatch):

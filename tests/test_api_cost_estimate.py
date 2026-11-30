@@ -67,7 +67,7 @@ def test_thinking_tokens_outside_completion_are_priced_as_output():
 
 
 def test_litellm_price_map_fills_models_missing_from_the_config():
-    price = price_per_token("gemini-4-hydrogen-high", {})
+    price = price_per_token("gemini-4-neon-medium", {})
     assert price is not None and price["input"] > 0 and price["output"] > price["input"]
 
 

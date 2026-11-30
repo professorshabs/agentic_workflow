@@ -9,12 +9,12 @@
 
 | Topic | Decision | Status |
 | :--- | :--- | :--- |
-| Builder | **Local-first 12B (`google/gemma-4-12b-qat` / `gemma4:12b`)** via Ollama or LM Studio inside the Antigravity Python SDK harness, with ordered **offload** to Claude Sonnet (`claude_code`, subscription, file-only `acceptEdits`), Gemini 4 Hydrogen (`agy`), and OpenRouter only on error. | Implemented |
-| Parser & researcher | Antigravity CLI `agy` (Gemini 4 Hydrogen / Gemini 4 Neon, fallback OpenRouter), structured JSON. If `agy` fails, falls back to `ModelRouter`. | Confirmed |
+| Builder | **Local-first 12B (`google/gemma-4-12b-qat` / `gemma4:12b`)** via Ollama or LM Studio inside the Antigravity Python SDK harness, with ordered **offload** to Claude Sonnet (`claude_code`, subscription, file-only `acceptEdits`), Gemini 4 Neon Medium (`agy`), and OpenRouter only on error. | Implemented |
+| Parser & researcher | Antigravity CLI `agy` (Gemini 4 Neon Medium / Gemini 4 Neon High, fallback OpenRouter), structured JSON. If `agy` fails, falls back to `ModelRouter`. | Confirmed |
 | Judge | Claude Code `claude`, Opus 5.5, **strictly read-only** (pre-build planning, fallback OpenRouter). | Implemented |
 | E2E contract | Claude Code `claude`, Sonnet (`--effort high`), **strictly read-only** (pre-build black-box E2E tests, fallback OpenRouter). | Implemented |
 | Post-build Supervisor | **Dual parallel panel:** Claude Opus (`claude_code`, read-only, fallback OpenRouter) + Gemini 4 Neon (`agy`, fallback OpenRouter), merging findings into one unified review + improvement plan sent to Fixer. | Implemented |
-| Fixer | **Read-only Claude Code (`sonnet`, `--tools ""`, subscription) ↔ Antigravity CLI (`agy`, `gemini-4-hydrogen-medium`)**, alternating between rounds, falling back to OpenRouter only on harness error. **No Codex.** | Implemented |
+| Fixer | **Read-only Claude Code (`sonnet`, `--tools ""`, subscription) ↔ Antigravity CLI (`agy`, `gemini-4-neon-medium`)**, alternating between rounds, falling back to OpenRouter only on harness error. **No Codex.** | Implemented |
 | Verifier | Atlas `verify_app` + `spec-coverage`, credential-scrubbed, no model. Unchanged. | Confirmed |
 | Framework vs products | **Atlas is the framework; each product in `app/<spec-name>/` stands on its own.** Products are built and tested on your Mac, with **their own tests** that `verify_app` runs. GitHub CI, when you add it, tests only the Atlas framework. Deploying a product is a separate, later step (section 9). | Confirmed |
 | Interactive `atlas` chat | Deferred. `atlas run <spec.md>` alias kept as a small step. | Deferred |
@@ -42,13 +42,13 @@ Today every pipeline role is one API request through `ModelRouter` (LiteLLM), so
 
 | Role | Harness / backend | Model(s) | Contract & safeguards |
 | :--- | :--- | :--- | :--- |
-| **Parser** | Antigravity CLI `agy` | `gemini-4-hydrogen-high` | `agy -p … --output-format json --json-schema <ParsedSpec>`; validated by Pydantic. |
+| **Parser** | Antigravity CLI `agy` | `gemini-4-neon-medium` | `agy -p … --output-format json --json-schema <ParsedSpec>`; validated by Pydantic. |
 | **Researcher** | Antigravity CLI `agy` | `gemini-4-neon-high` | Per requirement, `--json-schema <ResearchNote>` + `--disable-slash-commands`; emits `Evidence`, `clarifying_questions` (interactive/prefilled before Judge & Build), and `e2e_scenarios`. Parallel harness processes limited to 2–3 (`420s` timeout, `24K` fallback cap). |
 | **Judge** | Claude Code `claude` (read-only, fallback OpenRouter) | Claude Opus 5.5 | Per requirement: `ResearchReport` → decision; `--json-schema`, no tools, `--max-budget-usd`; falls back to OpenRouter (`openrouter/anthropic/claude-opus-5.5`) only if `claude` errors. |
 | **E2E (`e2e`)** | Claude Code `claude` (read-only, fallback OpenRouter) | `sonnet` (`--effort high`) | Pre-build `generate_e2e_tests` (`--e2e-tests` / `require_e2e_tests: true`); compact prompt (omits raw findings & rejected candidates when `Plan` exists), `--tools ""`, `--max-budget-usd 2.00`, `600s` timeout, fallback to OpenRouter (`openrouter/anthropic/claude-sonnet-5.5`) only on error; locks down black-box `tests/` files (`e2e-product-tests`). |
 | **Supervisor** *(post-build dual panel)* | Parallel `reviewers`: Claude Code (`claude`, read-only, fallback OpenRouter) + Antigravity CLI `agy` (fallback OpenRouter) | Claude Opus 5.5 + Gemini 4 Neon | After green checks, both inspect the built app against the spec independently (`unanimous` mode by default). Verdicts merge into one unified `Review` (`issues` + `improvement_plan` in `supervisor_review.json`); any flagged issues go sequentially to the Fixer. |
-| **Builder** | Antigravity Python SDK (`lightweight()`) → ordered `offload` (`claude_code` → `agy` → `openrouter`) | Auto-discovered local Gemma 4 12B (`google/gemma-4-12b-qat` on LM Studio, `gemma4:12b-mlx` / `gemma4:12b` on Ollama; `only_preferred`, `max_parameter_size_b: 14`, `min_context_tokens: 49152`), handing off on stall/error/empty build to Claude Sonnet (`claude_code`, subscription, `acceptEdits`, file-only tools), then Gemini 4 Hydrogen (`agy`), then OpenRouter only on harness error | Edits files in an isolated workspace → `WorkspaceBuildResult` (diff + snapshot); reads short `BUILD_BRIEF.md` first, records `local_model` or `build_offloaded_to` / `build_offload_harness`. |
-| **Fixer** | Claude Code (`claude`, read-only) ↔ Antigravity CLI (`agy`) (fallback OpenRouter) | Round 1, 3, …: `claude_code` (`sonnet`, `--tools ""`). Round 2, 4, …: `agy` (`gemini-4-hydrogen-medium`). OpenRouter (`claude-sonnet-5.5` / `gemini-4-hydrogen`) only on error | Runs only when verification fails; returns `PatchResult` (full replacement files), applied through `materialize_files` path checks (`PLAN.md`/`BUILD_BRIEF.md`/`.ignore` excluded from snapshots). Each round gets the previous round's diagnosis and the `writing-clean-code` skill. |
+| **Builder** | Antigravity Python SDK (`lightweight()`) → ordered `offload` (`claude_code` → `agy` → `openrouter`) | Auto-discovered local Gemma 4 12B (`google/gemma-4-12b-qat` on LM Studio, `gemma4:12b-mlx` / `gemma4:12b` on Ollama; `only_preferred`, `max_parameter_size_b: 14`, `min_context_tokens: 49152`), handing off on stall/error/empty build to Claude Sonnet (`claude_code`, subscription, `acceptEdits`, file-only tools), then Gemini 4 Neon Medium (`agy`), then OpenRouter only on harness error | Edits files in an isolated workspace → `WorkspaceBuildResult` (diff + snapshot); reads short `BUILD_BRIEF.md` first, records `local_model` or `build_offloaded_to` / `build_offload_harness`. |
+| **Fixer** | Claude Code (`claude`, read-only) ↔ Antigravity CLI (`agy`) (fallback OpenRouter) | Round 1, 3, …: `claude_code` (`sonnet`, `--tools ""`). Round 2, 4, …: `agy` (`gemini-4-neon-medium`). OpenRouter (`claude-sonnet-5.5` / `gemini-4-neon`) only on error | Runs only when verification fails; returns `PatchResult` (full replacement files), applied through `materialize_files` path checks (`PLAN.md`/`BUILD_BRIEF.md`/`.ignore` excluded from snapshots). Each round gets the previous round's diagnosis and the `writing-clean-code` skill. |
 | **Verifier** | Atlas built-in `verify_app` | none | Runs the **product's own tests** (pytest / `npm test`) plus compile, lint and build checks, `spec-coverage` and the product contract (section 4.1); credential-scrubbed (`_verification_env`). |
 
 ### Verified local laptop audit (checked on the Mac, 2026-11-23)
@@ -67,7 +67,7 @@ Today every pipeline role is one API request through `ModelRouter` (LiteLLM), so
 
 ```mermaid
 flowchart TD
-    Spec["atlas build / atlas run specs/my-app.md (on the Mac)"] --> Parse["Parse: agy Gemini 4 Hydrogen (json-schema)"]
+    Spec["atlas build / atlas run specs/my-app.md (on the Mac)"] --> Parse["Parse: agy Gemini 4 Neon Medium (json-schema)"]
     Skills["Allowlisted skills from ~/Documents/skills"] -. "progressive disclosure" .-> Builder
     Skills -. "prompt injection" .-> Fixer
     Parse --> Research["Research per requirement: agy Gemini 4 Neon (findings, clarifying_questions, e2e_scenarios)"]
@@ -76,12 +76,12 @@ flowchart TD
     Judge --> E2E["Pre-build E2E Tests: Claude Code Sonnet (--effort high, read-only) -> e2e_tests.json"]
     E2E --> Ready{"Local 12B ready? (LM Studio / Ollama + >= 49152 ctx + tool smoke check)"}
     Ready -- "no, no offload" --> Stop["Stop with setup instructions"]
-    Ready -- "no, offload" --> Offload["Offload: claude_code Sonnet -> agy Hydrogen -> OpenRouter"]
+    Ready -- "no, offload" --> Offload["Offload: claude_code Sonnet -> agy Neon Medium -> OpenRouter"]
     Ready -- "yes" --> Builder["Builder: Antigravity SDK (pre-seeded PLAN.md + BUILD_BRIEF.md + tests/ + role-scoped skills)"]
     Offload --> Snapshot["WorkspaceBuildResult + authoritative E2E test check -> runs/run_id/build.json"]
     Builder --> Snapshot
     Snapshot --> Verify["Atlas verify_app + spec-coverage + product-contract + e2e-product-tests (credential-scrubbed)"]
-    Verify -- "fail, rounds left" --> Fixer["Fixer: claude_code Sonnet / agy Hydrogen (fallback OpenRouter) -> PatchResult"]
+    Verify -- "fail, rounds left" --> Fixer["Fixer: claude_code Sonnet / agy Neon Medium (fallback OpenRouter) -> PatchResult"]
     Fixer --> Verify
     Verify -- "pass" --> Review{"Supervisor enabled? (default: true)"}
     Review -- "yes" --> Supervisor["Parallel Dual Supervisor: Opus (claude_code) + Gemini 4 Neon (agy / OpenRouter)"]
@@ -154,7 +154,7 @@ config = LocalOpenAIAgentConfig(
 4. **Rank** what is left: the `preferred` list first (`google/gemma-4-12b-qat`, `gemma4:12b-mlx`, `gemma4:12b`, with `only_preferred: true` so 26B+ models stay ignored even if installed), then loaded status, parameter count, and file size.
 5. **Tool smoke check:** before the build, the chosen model must make a valid `ping` tool call (`tool_choice="required"`, `max_tokens=256`, `smoke_timeout_seconds: 90` in `config/harness.yaml` so swap-in after long planning stages succeeds). `probe_lm_studio` also reads `/api/v0/models` to capture `loaded` state, runtime `loaded_context_length`, and `tool_use` capabilities.
 6. **Runtime context check (Ollama):** `/api/show` reports the model's *trained* maximum (often 128K), not what Ollama serves. The smoke call loads the model, so Atlas then reads `/api/ps` and rejects the model if it was loaded below `min_context_tokens`, telling you to restart with `OLLAMA_CONTEXT_LENGTH=…`. Without this, a 4,096-token default would silently truncate the builder's prompt.
-7. **No model ready or local stall/empty build → ordered offload (when configured):** `config/harness.yaml` hands off cleanly to `claude_code` (`sonnet`, subscription, file-only tools) → `antigravity` (`gemini-4-hydrogen-high`) → `openrouter` (`openrouter/anthropic/claude-sonnet-5.5`) last resort; without `offload`, Atlas stops with local setup instructions.
+7. **No model ready or local stall/empty build → ordered offload (when configured):** `config/harness.yaml` hands off cleanly to `claude_code` (`sonnet`, subscription, file-only tools) → `antigravity` (`gemini-4-neon-medium`) → `openrouter` (`openrouter/anthropic/claude-sonnet-5.5`) last resort; without `offload`, Atlas stops with local setup instructions.
 
 ### 5.3 Model choice for this Mac (M5, 24 GB)
 
@@ -162,7 +162,7 @@ config = LocalOpenAIAgentConfig(
 | :--- | :--- | :--- | :--- |
 | `google/gemma-4-12b-qat` (LM Studio) | ~7.5 GB | Effortless fit with 49K–64K context | **1st `preferred` choice.** Selected first when LM Studio is running with `>= 49152` context. |
 | `gemma4:12b-mlx` / `gemma4:12b` (Ollama) | ~7.0 GB | Effortless fit with 64K context and ~16 GB free RAM | **Fallback `preferred` choice.** Selected automatically when LM Studio is stopped and Ollama is running. |
-| Larger local models (`> 14B`, e.g. 26B/27B/30B) | 15–19 GB | Excluded by `only_preferred: true` and `max_parameter_size_b: 14` | Skipped so complex builds stay fast locally and offload cleanly to `claude_code` Sonnet / `agy` Hydrogen when needed. |
+| Larger local models (`> 14B`, e.g. 26B/27B/30B) | 15–19 GB | Excluded by `only_preferred: true` and `max_parameter_size_b: 14` | Skipped so complex builds stay fast locally and offload cleanly to `claude_code` Sonnet / `agy` Neon Medium when needed. |
 | Dense ~27B models | ~17 GB | Fits, but slow as an agent | Skipped when `only_preferred: true` |
 
 - **Ollama:** start it with `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`.
@@ -190,7 +190,7 @@ config = LocalOpenAIAgentConfig(
   - **`opus` reviewer:** `claude -p --model opus --output-format json --json-schema <SupervisorOutput> --tools Read,Grep,Glob --max-budget-usd 1.50` with working directory `app/<spec-name>/` (inspects files read-only; no write/shell tools).
   - **`neon` reviewer:** `agy -p "<prompt>" --model gemini-4-neon-high --output-format json --json-schema <SupervisorOutput> --sandbox --print-timeout 300s` (with `fallback: router` to `openrouter/google/gemini-4-neon`), receiving the spec, checks, and `current_files` snapshot.
   - **Unified merge (`merge_supervisor_reviews`):** combines both `ReviewerVerdict` records into one `Review` saved to `runs/<run-id>/supervisor_review.json` (with `unanimous` approval required by default), deduplicating tagged `issues` and building a single ordered `improvement_plan` (`src/atlas/prompts/supervisor.md`) that feeds straight into `fix_app` if either reviewer requests changes.
-- **Builder Offload (`claude_code`):** when local 12B cannot finish a build (before handing off to Hydrogen via `agy`), `ClaudeCodeAdapter.run_workspace_task` runs `claude -p --model sonnet --output-format json --permission-mode acceptEdits --restricted --tools Read,Grep,Glob,Edit,Write --no-session-persistence --max-budget-usd 5` with `cwd=app/<spec-name>/` and prompt on `stdin` (`--restricted` confines file tools to `app/<spec-name>/`; subscription billing guard strips `ANTHROPIC_API_KEY`; `Bash` and web tools are omitted). Restricted strictly to `role == "builder"`.
+- **Builder Offload (`claude_code`):** when local 12B cannot finish a build (before handing off to Neon Medium via `agy`), `ClaudeCodeAdapter.run_workspace_task` runs `claude -p --model sonnet --output-format json --permission-mode acceptEdits --restricted --tools Read,Grep,Glob,Edit,Write --no-session-persistence --max-budget-usd 5` with `cwd=app/<spec-name>/` and prompt on `stdin` (`--restricted` confines file tools to `app/<spec-name>/`; subscription billing guard strips `ANTHROPIC_API_KEY`; `Bash` and web tools are omitted). Restricted strictly to `role == "builder"`.
 - **Never use `--dangerously-skip-permissions`.**
 - **Reads `structured_output`** (schema-checked) plus `total_cost_usd`, `usage` and `modelUsage` (per model, includes subagents).
 - **Pass tool rules on the command line:** Claude Code ignores a project's `.claude/settings.json` allow rules until the workspace trust prompt is accepted, so never rely on that file.
@@ -200,7 +200,7 @@ config = LocalOpenAIAgentConfig(
 
 ## 7. Fixer: alternating `claude_code` and `agy` (OpenRouter on error)
 
-- **Harness-first rotation:** Round 1, 3, …: read-only `claude_code` (`sonnet`, `--tools ""`, subscription, fallback `openrouter/anthropic/claude-sonnet-5.5`). Round 2, 4, …: `agy` (`gemini-4-hydrogen-medium`, fallback `openrouter/google/gemini-4-hydrogen`). OpenRouter runs only if the active harness errors.
+- **Harness-first rotation:** Round 1, 3, …: read-only `claude_code` (`sonnet`, `--tools ""`, subscription, fallback `openrouter/anthropic/claude-sonnet-5.5`). Round 2, 4, …: `agy` (`gemini-4-neon-medium`, fallback `openrouter/google/gemini-4-neon`). OpenRouter runs only if the active harness errors.
 - **Sequential only:** the fixer never runs while the builder, judge or supervisor is running.
 - **Input:** the spec's requirements, failing checks (stdout/stderr tails), a snapshot of current files, the previous round's diagnosis, and the `writing-clean-code` skill text.
 - **Output:** `PatchResult` (full replacement files or deletions), applied through `materialize_files` with the existing path checks.
@@ -330,7 +330,7 @@ backends:
   parser:
     type: harness
     provider: antigravity
-    model: gemini-4-hydrogen-high
+    model: gemini-4-neon-medium
     timeout_seconds: 180              # passed as agy --print-timeout
     fallback: router                  # only if agy fails Phase 0 or is unavailable
 
@@ -406,13 +406,13 @@ backends:
     max_turns: 24
     offload:
       - { name: sonnet, type: harness, provider: claude_code, model: sonnet, auth: subscription, max_budget_usd: 5.00, timeout_seconds: 900 }
-      - { name: hydrogen, type: harness, provider: antigravity, model: gemini-4-hydrogen-high, timeout_seconds: 900 }
+      - { name: neon-medium, type: harness, provider: antigravity, model: gemini-4-neon-medium, timeout_seconds: 900 }
       - { name: sonnet-openrouter, type: openrouter, model: openrouter/anthropic/claude-sonnet-5.5 }
 
   fixer:
     type: harness
     fallback: router                  # OpenRouter only if the active harness errors
-    rotate:                           # round 1, 3, ...: Claude Sonnet (`claude`); round 2, 4, ...: Hydrogen (`agy`)
+    rotate:                           # round 1, 3, ...: Claude Sonnet (`claude`); round 2, 4, ...: Neon Medium (`agy`)
       - type: harness
         provider: claude_code
         model: sonnet
@@ -424,10 +424,10 @@ backends:
         router_model: openrouter/anthropic/claude-sonnet-5.5
       - type: harness
         provider: antigravity
-        model: gemini-4-hydrogen-medium
+        model: gemini-4-neon-medium
         timeout_seconds: 420
         fallback: router
-        router_model: openrouter/google/gemini-4-hydrogen
+        router_model: openrouter/google/gemini-4-neon
 
 limits:
   max_tokens_by_role:
@@ -534,12 +534,12 @@ These are **framework** tests in `tests/`: offline, mocked models, never a real 
 - `tests/test_telemetry.py`: provider usage/cost extraction, cached/missing values, summaries, ledger totals and token-budget enforcement.
 - `tests/test_render.py`: report tables and verified, failed and error status rendering.
 - `tests/test_skills.py`: only the 3 allowlisted skills load (12 dbt skills and `structuring-project-folders` excluded); role scoping; `.agents/skills/` symlinks.
-- `tests/test_local_12b_offload.py`: Gemma 4 12B selection (`<= 14B`, runtime loaded-context check, OOM/JIT context diagnostics), SDK stall guard, `BUILD_BRIEF.md` generation, and ordered offload (`claude_code` Sonnet with file-only `acceptEdits` → `antigravity` Hydrogen + `attempt` UI events, plus explicit `openrouter` fallback).
+- `tests/test_local_12b_offload.py`: Gemma 4 12B selection (`<= 14B`, runtime loaded-context check, OOM/JIT context diagnostics), SDK stall guard, `BUILD_BRIEF.md` generation, and ordered offload (`claude_code` Sonnet with file-only `acceptEdits` → `antigravity` Neon Medium + `attempt` UI events, plus explicit `openrouter` fallback).
 - `tests/test_ui_events.py` & `tests/test_ui_server.py`: `RunEventBus`, `events.jsonl` persistence/replay, legacy artifact synthesis, `UILogHandler`, SSE streaming + `Last-Event-ID`, Host/Origin CSRF guards, artifact redaction, workspace change events, and `LiveWorkflowUI` lifecycle.
 - `tests/test_workflows.py`: workflow YAML/shell syntax and static workflow guards/structure. These are Atlas framework workflow tests; they do not run generated product builds on GitHub.
 - Later: `tests/test_chat_cli.py` with the chat feature.
 
-**Updated 2026-11-25:** shipped Gemma 4 12B local-first offload (`claude_code` Sonnet, subscription → `agy` Hydrogen → OpenRouter last resort) and the live/replay Workflow UI (`atlas ui`, `atlas run/build`, `atlas plan --ui`). Live `atlas doctor` and `atlas detect-local` verified on the M5 MacBook (`agy` 1.5.15 cached login, `claude` 2.1.325 subscription, `google-antigravity` 0.1.24). Full live end-to-end build through local Gemma 4 + offload + Dual Supervisor remains to be run.
+**Updated 2026-11-25:** shipped Gemma 4 12B local-first offload (`claude_code` Sonnet, subscription → `agy` Neon Medium → OpenRouter last resort) and the live/replay Workflow UI (`atlas ui`, `atlas run/build`, `atlas plan --ui`). Live `atlas doctor` and `atlas detect-local` verified on the M5 MacBook (`agy` 1.5.15 cached login, `claude` 2.1.325 subscription, `google-antigravity` 0.1.24). Full live end-to-end build through local Gemma 4 + offload + Dual Supervisor remains to be run.
 
 ---
 

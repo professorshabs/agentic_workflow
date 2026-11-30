@@ -375,6 +375,10 @@ async def _run_command_tool(
             proc.kill()
         await proc.wait()
         return f"Error: command timed out after {timeout:.0f}s."
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     out = stdout_b.decode("utf-8", errors="replace")
     err = stderr_b.decode("utf-8", errors="replace")
     combined = f"exit_code={proc.returncode}\n"
@@ -446,6 +450,9 @@ async def _stream_chat_completion(
     *,
     turn_index: int,
     on_usage: Callable[[dict[str, int]], None] | None = None,
+    on_text_delta: Callable[[str], None] | None = None,
+    idle_seconds: float | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> tuple[str, list[dict[str, Any]], str | None, dict[str, int]]:
     """Send one `/chat/completions` request (SSE streaming with JSON fallback)."""
     content_parts: list[str] = []
@@ -472,6 +479,8 @@ async def _stream_chat_completion(
             msg = choice.get("message") or {}
             finish_reason = choice.get("finish_reason")
             content = str(msg.get("content") or "")
+            if content and on_text_delta is not None:
+                on_text_delta(content)
             raw_tcs = msg.get("tool_calls") or []
             parsed_tcs: list[dict[str, Any]] = []
             for idx, tc in enumerate(raw_tcs):
@@ -489,7 +498,21 @@ async def _stream_chat_completion(
             return content, parsed_tcs, finish_reason, turn_usage
 
         broke_loop = False
-        async for line in resp.aiter_lines():
+        line_iter = resp.aiter_lines().__aiter__()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled by user")
+            try:
+                if idle_seconds is not None and idle_seconds > 0:
+                    line = await asyncio.wait_for(line_iter.__anext__(), timeout=idle_seconds)
+                else:
+                    line = await line_iter.__anext__()
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                raise HarnessError(
+                    f"Local stream stalled: no tokens received for {idle_seconds:.0f}s."
+                ) from None
             stripped = line.strip()
             if not stripped or not stripped.startswith("data:"):
                 continue
@@ -515,6 +538,8 @@ async def _stream_chat_completion(
                 if isinstance(piece, str) and piece:
                     content_parts.append(piece)
                     added_parts.append(piece)
+                    if on_text_delta is not None:
+                        on_text_delta(piece)
                 for tc_delta in delta.get("tool_calls") or []:
                     idx = tc_delta.get("index")
                     if idx is None:
@@ -555,6 +580,228 @@ async def _stream_chat_completion(
 
     ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
     return "".join(content_parts), ordered_tcs, finish_reason, turn_usage
+
+
+async def run_openai_tool_loop(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    dispatch_tool: Callable[[str, str], Awaitable[str]],
+    timeout_seconds: float = 600.0,
+    idle_seconds: float | None = None,
+    reasoning_effort: str | None = None,
+    max_completion_tokens: int | None = None,
+    max_turns: int = 24,
+    on_text_delta: Callable[[str], None] | None = None,
+    on_tool_call: Callable[[str, str], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+    repetition_recovery_hint: str | None = None,
+    truncated_text_hint: str | None = None,
+    totals: dict[str, Any] | None = None,
+    log_prefix: str = "[build]",
+    on_repetition: Callable[[], None] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Shared streaming OpenAI `/chat/completions` tool loop for builds and DIY chat."""
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    if totals is None:
+        totals = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "usage_reported": False,
+        }
+    final_text = ""
+    effective_max_turns = max(1, int(max_turns))
+    client_timeout = httpx.Timeout(
+        connect=15.0,
+        read=max(float(timeout_seconds), 60.0),
+        write=30.0,
+        pool=15.0,
+    )
+    rep_hint = repetition_recovery_hint or (
+        "Your `{names}` call entered a repeating output loop (e.g. inventing long base64 "
+        "data) and was stopped. Call `write_file` again using the tiny 1x1 JPEG data URI "
+        "from your instructions (`data:image/jpeg;base64,...` under 200 chars), never a large "
+        "base64 blob."
+    )
+    text_hint = truncated_text_hint or (
+        "Your response stopped before calling a file tool. Call `write_file` directly with "
+        "concise content and continue."
+    )
+    async with httpx.AsyncClient(timeout=client_timeout) as client:
+        for turn in range(effective_max_turns):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled by user")
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0.2,
+            }
+            if reasoning_effort is not None:
+                payload["reasoning_effort"] = reasoning_effort
+            if max_completion_tokens is not None:
+                payload["max_completion_tokens"] = int(max_completion_tokens)
+
+            turn_counted = False
+
+            def _on_usage(u: dict[str, int]) -> None:
+                nonlocal turn_counted
+                if not turn_counted:
+                    turn_counted = True
+                    _merge_usage(totals, u)
+
+            content, tool_calls, finish_reason, turn_usage = await _stream_chat_completion(
+                client,
+                url,
+                payload,
+                turn_index=turn,
+                on_usage=_on_usage,
+                on_text_delta=on_text_delta,
+                idle_seconds=idle_seconds,
+                cancel_event=cancel_event,
+            )
+            if turn_usage and not turn_counted:
+                _merge_usage(totals, turn_usage)
+            if finish_reason == "repetition_loop" and on_repetition is not None:
+                on_repetition()
+
+            if tool_calls:
+                valid_tcs: list[dict[str, Any]] = []
+                bad_names: list[str] = []
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    tname = str(fn.get("name") or "")
+                    targs = str(fn.get("arguments") or "")
+                    if finish_reason == "repetition_loop":
+                        bad_names.append(tname or "tool")
+                        continue
+                    try:
+                        parsed_args = json.loads(targs) if targs.strip() else {}
+                        if not isinstance(parsed_args, dict):
+                            raise ValueError("arguments must be a JSON object")
+                    except (json.JSONDecodeError, ValueError):
+                        bad_names.append(tname or "tool")
+                        continue
+                    valid_tcs.append(tc)
+
+                if valid_tcs:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": content or None,
+                            "tool_calls": valid_tcs,
+                        }
+                    )
+                    call_summary: list[str] = []
+                    for tc in valid_tcs:
+                        fn = tc.get("function") or {}
+                        tname = str(fn.get("name") or "")
+                        targs = str(fn.get("arguments") or "")
+                        if on_tool_call is not None:
+                            on_tool_call(tname, targs)
+                        tool_output = await dispatch_tool(tname, targs)
+                        target_hint = ""
+                        with contextlib.suppress(Exception):
+                            parsed = json.loads(targs) if targs.strip() else {}
+                            if isinstance(parsed, dict) and parsed.get("path"):
+                                target_hint = f"({parsed['path']})"
+                        call_summary.append(f"{tname}{target_hint}")
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": str(tc.get("id") or f"call_{turn}"),
+                                "content": tool_output,
+                            }
+                        )
+                    if bad_names and turn + 1 < effective_max_turns:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Note: truncated/invalid JSON tool call(s) skipped: "
+                                    f"{', '.join(bad_names)}. Retry those cleanly with "
+                                    "shorter valid JSON."
+                                ),
+                            }
+                        )
+                    logger.info(
+                        "%s local turn %d: %s (in=%s out=%s, finish=%s)",
+                        log_prefix,
+                        turn + 1,
+                        ", ".join(call_summary),
+                        turn_usage.get("prompt_tokens", "?"),
+                        turn_usage.get("completion_tokens", "?"),
+                        finish_reason or "stop",
+                    )
+                    continue
+
+                # Every tool call had truncated/invalid JSON or hit repetition_loop.
+                # Never append malformed tool_calls JSON into history (crashes LM Studio).
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            content.strip()
+                            or "[Incomplete tool call omitted due to output limit.]"
+                        ),
+                    }
+                )
+                logger.info(
+                    "%s local turn %d: %s recovered (in=%s out=%s, finish=%s)",
+                    log_prefix,
+                    turn + 1,
+                    ", ".join(bad_names),
+                    turn_usage.get("prompt_tokens", "?"),
+                    turn_usage.get("completion_tokens", "?"),
+                    finish_reason or "error",
+                )
+                if turn + 1 >= effective_max_turns:
+                    break
+                if finish_reason == "repetition_loop":
+                    recovery_msg = rep_hint.format(names=", ".join(bad_names))
+                else:
+                    recovery_msg = (
+                        f"Your `{', '.join(bad_names)}` tool call was truncated before "
+                        "producing valid JSON (hit max_completion_tokens). Call "
+                        "the tool again with shorter, valid JSON content."
+                    )
+                messages.append({"role": "user", "content": recovery_msg})
+                continue
+
+            messages.append({"role": "assistant", "content": content or ""})
+            if finish_reason in ("length", "repetition_loop") and (
+                turn + 1 < effective_max_turns
+            ):
+                logger.info(
+                    "%s local turn %d: text %s (in=%s out=%s)",
+                    log_prefix,
+                    turn + 1,
+                    finish_reason,
+                    turn_usage.get("prompt_tokens", "?"),
+                    turn_usage.get("completion_tokens", "?"),
+                )
+                messages.append({"role": "user", "content": text_hint})
+                continue
+
+            logger.info(
+                "%s local turn %d: final summary (in=%s out=%s, finish=%s)",
+                log_prefix,
+                turn + 1,
+                turn_usage.get("prompt_tokens", "?"),
+                turn_usage.get("completion_tokens", "?"),
+                finish_reason or "stop",
+            )
+            final_text = content
+            break
+    return final_text, totals
 
 
 class LocalOpenAIAdapter:
@@ -606,7 +853,6 @@ class LocalOpenAIAdapter:
             shell_hint=shell_hint, tiny_jpeg_uri=_TINY_JPEG_URI
         )
         tools = _tool_schemas(allow_shell=allow_shell)
-        url = f"{candidate.base_url.rstrip('/')}/chat/completions"
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -670,185 +916,20 @@ class LocalOpenAIAdapter:
                 return f"Error executing '{name}': {exc}"
 
         async def _run_loop() -> str:
-            final_text = ""
-            effective_max_turns = max(1, int(max_turns))
-            client_timeout = httpx.Timeout(
-                connect=15.0,
-                read=max(float(timeout_seconds), 60.0),
-                write=30.0,
-                pool=15.0,
+            text, _ = await run_openai_tool_loop(
+                base_url=candidate.base_url,
+                model=candidate.name,
+                messages=messages,
+                tools=tools,
+                dispatch_tool=_dispatch_tool,
+                timeout_seconds=timeout_seconds,
+                reasoning_effort=reasoning_effort,
+                max_completion_tokens=max_completion_tokens,
+                max_turns=max_turns,
+                totals=totals,
+                log_prefix="[build]",
             )
-            async with httpx.AsyncClient(timeout=client_timeout) as client:
-                for turn in range(effective_max_turns):
-                    payload: dict[str, Any] = {
-                        "model": candidate.name,
-                        "messages": messages,
-                        "tools": tools,
-                        "tool_choice": "auto",
-                        "stream": True,
-                        "stream_options": {"include_usage": True},
-                        "temperature": 0.2,
-                    }
-                    if reasoning_effort is not None:
-                        payload["reasoning_effort"] = reasoning_effort
-                    if max_completion_tokens is not None:
-                        payload["max_completion_tokens"] = int(max_completion_tokens)
-
-                    turn_counted = False
-
-                    def _on_usage(u: dict[str, int]) -> None:
-                        nonlocal turn_counted
-                        if not turn_counted:
-                            turn_counted = True
-                            _merge_usage(totals, u)
-
-                    content, tool_calls, finish_reason, turn_usage = await _stream_chat_completion(
-                        client,
-                        url,
-                        payload,
-                        turn_index=turn,
-                        on_usage=_on_usage,
-                    )
-                    if turn_usage and not turn_counted:
-                        _merge_usage(totals, turn_usage)
-
-                    if tool_calls:
-                        valid_tcs: list[dict[str, Any]] = []
-                        bad_names: list[str] = []
-                        for tc in tool_calls:
-                            fn = tc.get("function") or {}
-                            tname = str(fn.get("name") or "")
-                            targs = str(fn.get("arguments") or "")
-                            if finish_reason == "repetition_loop":
-                                bad_names.append(tname or "tool")
-                                continue
-                            try:
-                                parsed_args = json.loads(targs) if targs.strip() else {}
-                                if not isinstance(parsed_args, dict):
-                                    raise ValueError("arguments must be a JSON object")
-                            except (json.JSONDecodeError, ValueError):
-                                bad_names.append(tname or "tool")
-                                continue
-                            valid_tcs.append(tc)
-
-                        if valid_tcs:
-                            messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": content or None,
-                                    "tool_calls": valid_tcs,
-                                }
-                            )
-                            call_summary: list[str] = []
-                            for tc in valid_tcs:
-                                fn = tc.get("function") or {}
-                                tname = str(fn.get("name") or "")
-                                targs = str(fn.get("arguments") or "")
-                                tool_output = await _dispatch_tool(tname, targs)
-                                target_hint = ""
-                                with contextlib.suppress(Exception):
-                                    parsed = json.loads(targs) if targs.strip() else {}
-                                    if isinstance(parsed, dict) and parsed.get("path"):
-                                        target_hint = f"({parsed['path']})"
-                                call_summary.append(f"{tname}{target_hint}")
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": str(tc.get("id") or f"call_{turn}"),
-                                        "content": tool_output,
-                                    }
-                                )
-                            if bad_names and turn + 1 < effective_max_turns:
-                                messages.append(
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            f"Note: truncated/invalid JSON tool call(s) skipped: "
-                                            f"{', '.join(bad_names)}. Retry those cleanly with "
-                                            "shorter valid JSON."
-                                        ),
-                                    }
-                                )
-                            logger.info(
-                                "[build] local turn %d: %s (in=%s out=%s, finish=%s)",
-                                turn + 1,
-                                ", ".join(call_summary),
-                                turn_usage.get("prompt_tokens", "?"),
-                                turn_usage.get("completion_tokens", "?"),
-                                finish_reason or "stop",
-                            )
-                            continue
-
-                        # Every tool call had truncated/invalid JSON or hit repetition_loop.
-                        # Never append malformed tool_calls JSON into history (crashes LM Studio).
-                        messages.append(
-                            {
-                                "role": "assistant",
-                                "content": (
-                                    content.strip()
-                                    or "[Incomplete tool call omitted due to output limit.]"
-                                ),
-                            }
-                        )
-                        logger.info(
-                            "[build] local turn %d: %s recovered (in=%s out=%s, finish=%s)",
-                            turn + 1,
-                            ", ".join(bad_names),
-                            turn_usage.get("prompt_tokens", "?"),
-                            turn_usage.get("completion_tokens", "?"),
-                            finish_reason or "error",
-                        )
-                        if turn + 1 >= effective_max_turns:
-                            break
-                        if finish_reason == "repetition_loop":
-                            recovery_msg = (
-                                f"Your `{', '.join(bad_names)}` call entered a repeating output "
-                                "loop (e.g. inventing long base64 data) and was stopped. Call "
-                                "`write_file` again using the tiny 1x1 JPEG data URI from your "
-                                "instructions (`data:image/jpeg;base64,...` under 200 chars), "
-                                "never a large base64 blob."
-                            )
-                        else:
-                            recovery_msg = (
-                                f"Your `{', '.join(bad_names)}` tool call was truncated before "
-                                "producing valid JSON (hit max_completion_tokens). Call "
-                                "`write_file` again with shorter, valid JSON content."
-                            )
-                        messages.append({"role": "user", "content": recovery_msg})
-                        continue
-
-                    messages.append({"role": "assistant", "content": content or ""})
-                    if finish_reason in ("length", "repetition_loop") and (
-                        turn + 1 < effective_max_turns
-                    ):
-                        logger.info(
-                            "[build] local turn %d: text %s (in=%s out=%s)",
-                            turn + 1,
-                            finish_reason,
-                            turn_usage.get("prompt_tokens", "?"),
-                            turn_usage.get("completion_tokens", "?"),
-                        )
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "Your response stopped before calling a file tool. Call "
-                                    "`write_file` directly with concise content and continue."
-                                ),
-                            }
-                        )
-                        continue
-
-                    logger.info(
-                        "[build] local turn %d: final summary (in=%s out=%s, finish=%s)",
-                        turn + 1,
-                        turn_usage.get("prompt_tokens", "?"),
-                        turn_usage.get("completion_tokens", "?"),
-                        finish_reason or "stop",
-                    )
-                    final_text = content
-                    break
-            return final_text
+            return text
 
         started = time.monotonic()
         loop_task: asyncio.Future[str] = asyncio.ensure_future(_run_loop())

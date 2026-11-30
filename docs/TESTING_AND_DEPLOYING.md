@@ -126,7 +126,7 @@ You can also inspect the full Markdown report and raw JSON telemetry for the new
 
 ### 3d. Visually follow & replay runs with the Workflow UI (`0` extra LLM tokens)
 
-In an interactive terminal outside CI, `atlas run` and `atlas build` automatically start the local read-only workflow UI (`127.0.0.1`) and open it in your browser, showing the horizontal left-to-right transit strip map (`Spec → Parse → Research → Clarify → Judge → E2E (sonnet high) → Build (12B → sonnet/claude_code → hydrogen/agy) → Verify ↔ Fix → Review → Report`), live stall-guard bar, per-stage artifacts, usage-by-stage breakdown, and filterable log drawer.
+In an interactive terminal outside CI, `atlas run` and `atlas build` automatically start the local read-only workflow UI (`127.0.0.1`) and open it in your browser, showing the horizontal left-to-right transit strip map (`Spec → Parse → Research → Clarify → Judge → E2E (sonnet high) → Build (12B → sonnet/claude_code → neon-medium/agy) → Verify ↔ Fix → Review → Report`), live stall-guard bar, per-stage artifacts, usage-by-stage breakdown, and filterable log drawer.
 
 ```bash
 # Replay an existing run (0 LLM tokens, useful to test the UI immediately):

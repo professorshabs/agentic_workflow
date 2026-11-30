@@ -422,9 +422,10 @@ def ledger_entry(
     local_model: str | None = None,
     builder_backend: str | None = None,
     fix_rounds: int = 0,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Compact, append-only record of one run's token use."""
-    return {
+    entry: dict[str, Any] = {
         "run_id": run_id,
         "mode": mode,
         "spec_path": spec_path,
@@ -450,6 +451,9 @@ def ledger_entry(
         "by_stage": _bucket_map(summary.by_stage),
         "by_model": _bucket_map(summary.by_model),
     }
+    if session_id is not None:
+        entry["session_id"] = session_id
+    return entry
 
 
 def append_ledger(path: Path, entry: dict[str, Any]) -> None:

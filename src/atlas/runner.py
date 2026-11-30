@@ -1,5 +1,6 @@
 """Core pipeline orchestration and approval recording shared by CLI and API."""
 
+import asyncio
 import json
 import logging
 import sys
@@ -21,6 +22,7 @@ from atlas.pipeline.build import (
     supervise_app,
 )
 from atlas.pipeline.clarify import (
+    ClarificationCancelledError,
     apply_clarifications_to_spec,
     clarify_with_user,
     collect_clarifying_questions,
@@ -1561,6 +1563,12 @@ async def run_build(
         manifest["verification_rounds"] = len(rounds)
         manifest["status"] = "verified" if verification.passed else "verification_failed"
         manifest["completed_at"] = datetime.now(UTC).isoformat()
+    except (asyncio.CancelledError, ClarificationCancelledError):
+        # Cancelled from the interactive CLI (Ctrl+C / Esc): record it as such, not "running".
+        manifest["status"] = "cancelled"
+        manifest["completed_at"] = datetime.now(UTC).isoformat()
+        logger.warning("[cancelled] Build %s cancelled after %s", run_id, _fmt_elapsed(run_started))
+        raise
     except Exception as exc:
         manifest["status"] = "failed"
         error_text = f"{type(exc).__name__}: {exc}"

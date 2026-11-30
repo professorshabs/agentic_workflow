@@ -1309,7 +1309,7 @@ async def _offload_build(
             if target_type == "harness"
             else target_type
         )
-        default_model = "sonnet" if provider == "claude_code" else "gemini-4-hydrogen-high"
+        default_model = "sonnet" if provider == "claude_code" else "gemini-4-neon-medium"
         display_model = str(
             target.get("model") or (default_model if target_type == "harness" else "")
         )
@@ -1653,7 +1653,7 @@ async def build_app_workspace(
 
         if backend_type == "harness":
             provider = str(backend.get("provider") or "antigravity")
-            default_model = "sonnet" if provider == "claude_code" else "gemini-4-hydrogen-high"
+            default_model = "sonnet" if provider == "claude_code" else "gemini-4-neon-medium"
             model = str(backend.get("model") or default_model)
         else:
             raise HarnessError(f"Unsupported workspace builder backend type: {backend_type}")

@@ -172,6 +172,13 @@ async def _run_subprocess(
 
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # A cancelled build must not leave test/lint processes running.
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()

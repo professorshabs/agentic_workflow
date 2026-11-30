@@ -167,7 +167,7 @@ if args == ["--version"]:
     print("1.5.15")
     sys.exit(0)
 if args == ["models"]:
-    print("gemini-4-hydrogen-high\\ngemini-4-neon-high" if {models_rc} == 0 else "")
+    print("gemini-4-neon-medium\\ngemini-4-neon-high" if {models_rc} == 0 else "")
     sys.stderr.write("" if {models_rc} == 0 else "authentication required")
     sys.exit({models_rc})
 schema = None
@@ -447,7 +447,7 @@ async def test_agy_maps_documented_usage_fields(monkeypatch, tmp_path):
     schema = {"type": "object", "properties": {"major": {"type": "integer"}}}
 
     result = await AntigravityCLIAdapter().run_structured(
-        role="parser", model="gemini-4-hydrogen-high", system="Parse.", user="v2.14.3",
+        role="parser", model="gemini-4-neon-medium", system="Parse.", user="v2.14.3",
         json_schema=schema, timeout_seconds=60,
     )
 
@@ -461,7 +461,7 @@ async def test_agy_maps_documented_usage_fields(monkeypatch, tmp_path):
     assert result.harness_version == "1.5.15"
     seen = json.loads(record.read_text())
     args = seen["args"]
-    assert args[args.index("--model") + 1] == "gemini-4-hydrogen-high"
+    assert args[args.index("--model") + 1] == "gemini-4-neon-medium"
     assert args[args.index("--print-timeout") + 1] == "60s"
     assert "--sandbox" in args and "--disable-slash-commands" in args and seen["schema"] == schema
     prompt_arg = args[args.index("-p") + 1]

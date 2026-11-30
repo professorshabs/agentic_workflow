@@ -1,0 +1,532 @@
+"""Workspace DIY tools and interactive approval gate for Atlas chat."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import difflib
+import fnmatch
+import json
+import os
+import re
+import shutil
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
+from atlas.harnesses.local_openai import (
+    _edit_file_tool,
+    _list_files_tool,
+    _read_file_tool,
+    _resolve_workspace_path,
+    _run_command_tool,
+    _write_file_tool,
+)
+from atlas.pipeline.build import _is_sensitive_snapshot_path
+from atlas.pipeline.verify import credential_free_env
+
+ApprovalCallback = Callable[[str, str, str], Awaitable[str]]
+# Returns: "yes" | "no" | "auto" (switch session to auto-edit)
+
+_MAX_SEARCH_CHARS = 8_000
+
+
+def _unified_diff(path_label: str, old_text: str, new_text: str) -> str:
+    lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{path_label}",
+            tofile=f"b/{path_label}",
+            n=3,
+        )
+    )
+    text = "".join(lines)
+    if len(text) > 6000:
+        return text[:6000] + "\n... [diff truncated]"
+    return text
+
+
+def glob_files_in_workspace(workspace: Path, pattern: str = "*", max_results: int = 200) -> str:
+    """List files inside `workspace` matching `pattern`, skipping ignored directories."""
+    root = workspace.resolve()
+    pat = (pattern or "*").strip()
+    matches: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WORKSPACE_IGNORED_DIRS)
+        for fname in sorted(filenames):
+            rel = (Path(dirpath) / fname).relative_to(root).as_posix()
+            if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fname, pat):
+                matches.append(rel)
+                if len(matches) >= max_results:
+                    return "\n".join(matches) + f"\n... (truncated at {max_results} results)"
+    return "\n".join(matches) if matches else f"(no files matched '{pat}')"
+
+
+async def grep_search_workspace(
+    workspace: Path,
+    pattern: str,
+    *,
+    path: str = ".",
+    max_matches: int = 80,
+) -> str:
+    """Search files inside `workspace` via `rg` when installed, else Python regex."""
+    if not pattern.strip():
+        return "Error: search pattern must not be empty."
+    target, rel_posix = _resolve_workspace_path(workspace.resolve(), path or ".")
+    if not target.exists():
+        return f"Path not found: {rel_posix}"
+
+    root = workspace.resolve()
+    try:
+        target_rel = target.relative_to(root)
+    except ValueError:
+        return "Error: search target escapes workspace directory."
+    if _is_sensitive_snapshot_path(target_rel):
+        return "(no matches: sensitive files are excluded)"
+
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        args = [
+            rg_bin,
+            "--json",
+            "--max-count",
+            "10",
+            "--max-filesize",
+            "512K",
+            "--",
+            pattern,
+            str(target),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(workspace.resolve()),
+                env=credential_free_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            out = out_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0 and out:
+                lines: list[str] = []
+                for raw_line in out.splitlines():
+                    try:
+                        event = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        lines = []
+                        break
+                    if event.get("type") != "match":
+                        continue
+                    data = event.get("data") or {}
+                    raw_match_path = (data.get("path") or {}).get("text")
+                    if not raw_match_path:
+                        continue
+                    match_path = Path(raw_match_path)
+                    if not match_path.is_absolute():
+                        match_path = root / match_path
+                    try:
+                        real_path = match_path.resolve()
+                        match_rel = real_path.relative_to(root)
+                    except (OSError, ValueError):
+                        continue
+                    if _is_sensitive_snapshot_path(match_rel):
+                        continue
+                    text = (data.get("lines") or {}).get("text", "").rstrip("\r\n")
+                    lines.append(
+                        f"{match_rel.as_posix()}:{data.get('line_number', 0)}: {text}"
+                    )
+                    if len(lines) >= max_matches:
+                        break
+                result = "\n".join(lines)
+                if not result:
+                    return f"(no matches for '{pattern}')"
+                return (
+                    result[:_MAX_SEARCH_CHARS] + "\n... [truncated]"
+                    if len(result) > _MAX_SEARCH_CHARS
+                    else result
+                )
+            if proc.returncode == 1:
+                return f"(no matches for '{pattern}')"
+            err = err_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 2 and err:
+                return f"Search error: {err}"
+        except Exception:
+            pass
+
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        return f"Invalid regex '{pattern}': {exc}"
+
+    hits: list[str] = []
+    scan_root = target
+    files: list[Path]
+    if scan_root.is_file():
+        files = [scan_root]
+    else:
+        files = []
+        for dp, dns, fns in os.walk(scan_root):
+            dns[:] = sorted(d for d in dns if d not in _WORKSPACE_IGNORED_DIRS)
+            for fn in sorted(fns):
+                files.append(Path(dp) / fn)
+    for fpath in files:
+        if fpath.is_symlink():
+            continue
+        try:
+            rel = fpath.resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if _is_sensitive_snapshot_path(rel):
+            continue
+        try:
+            if fpath.stat().st_size > 512_000:
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                hits.append(f"{rel.as_posix()}:{lineno}: {line[:200]}")
+                if len(hits) >= max_matches:
+                    out_txt = "\n".join(hits)
+                    return out_txt[:_MAX_SEARCH_CHARS] + "\n... [truncated]"
+    return "\n".join(hits) if hits else f"(no matches for '{pattern}')"
+
+
+def chat_tool_schemas(
+    *, allow_shell: bool = True, include_consult: bool = True
+) -> list[dict[str, Any]]:
+    """OpenAI-compatible tool definitions exposed to DIY chat drivers."""
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files inside the workspace directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative directory path."}
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "glob_files",
+                "description": "Find files matching a glob pattern (e.g. '*.py', 'src/**/*.py').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"pattern": {"type": "string", "description": "Glob pattern."}},
+                    "required": ["pattern"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Search workspace files with a regex or substring pattern.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Regex or literal text."},
+                        "path": {
+                            "type": "string",
+                            "description": "Relative subpath (default '.').",
+                        },
+                    },
+                    "required": ["pattern"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read line ranges from a UTF-8 file inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a file inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["path", "content"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": (
+                    "Replace the first exact occurrence of old_text with new_text in a file."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                },
+            },
+        },
+    ]
+    if allow_shell:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "description": (
+                        "Run a shell command inside the workspace "
+                        "(environment credentials stripped)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout_seconds": {"type": "integer"},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            }
+        )
+    if include_consult:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "consult_supervisors",
+                    "description": (
+                        "Ask read-only parallel supervisors (Sonnet || Neon Medium) for "
+                        "architectural or debugging guidance on a hard problem."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "relevant_files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "current_hypothesis": {"type": "string"},
+                        },
+                        "required": ["question"],
+                    },
+                },
+            }
+        )
+    return tools
+
+
+class WorkspaceToolkit:
+    """Permission-gated workspace tool dispatcher for DIY chat."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        permission_mode: str = "ask",
+        allow_shell: bool = True,
+        approval_cb: ApprovalCallback | None = None,
+        consult_cb: Callable[[str, list[str], str], Awaitable[str]] | None = None,
+    ) -> None:
+        self.workspace = workspace.resolve()
+        self.permission_mode = permission_mode
+        self.allow_shell = allow_shell
+        self.approval_cb = approval_cb
+        self.consult_cb = consult_cb
+        self.tool_error_streak = 0
+        self.command_failures: dict[str, int] = {}
+        self.last_error: str | None = None
+        self.files_touched: list[str] = []
+        # Declines (by the user or the permission mode) are not model failures.
+        self.declined_count = 0
+        # Time spent waiting on the user or on supervisors, excluded from Gemma's time limit.
+        self.waiting_seconds = 0.0
+        self._waiting_since: float | None = None
+
+    async def _wait_outside_model(self, awaitable: Awaitable[Any]) -> Any:
+        started = time.monotonic()
+        self._waiting_since = started
+        try:
+            return await awaitable
+        finally:
+            self.waiting_seconds += time.monotonic() - started
+            self._waiting_since = None
+
+    def active_seconds(self, since: float) -> float:
+        """Seconds since `since` that were not spent waiting for the user or supervisors."""
+        now = time.monotonic()
+        current_wait = now - self._waiting_since if self._waiting_since is not None else 0.0
+        return now - since - self.waiting_seconds - current_wait
+
+    async def _confirm(self, action: str, title: str, preview: str) -> bool:
+        if self.permission_mode == "read-only":
+            return False
+        if self.permission_mode == "auto-edit" and action in ("write_file", "edit_file"):
+            return True
+        if self.approval_cb is None:
+            return False
+        decision = str(
+            await self._wait_outside_model(self.approval_cb(action, title, preview))
+        ).strip().lower()
+        if decision == "auto":
+            if action in ("write_file", "edit_file"):
+                self.permission_mode = "auto-edit"
+            return True
+        return decision in ("y", "yes")
+
+    async def dispatch(self, name: str, args_raw: str) -> str:
+        try:
+            args = json.loads(args_raw) if args_raw.strip() else {}
+        except Exception as exc:
+            self.tool_error_streak += 1
+            self.last_error = f"Invalid JSON arguments for {name}: {exc}"
+            return self.last_error
+        if not isinstance(args, dict):
+            self.tool_error_streak += 1
+            self.last_error = f"Arguments for '{name}' must be a JSON object."
+            return self.last_error
+
+        try:
+            out = await self._execute(name, args)
+        except Exception as exc:
+            self.tool_error_streak += 1
+            self.last_error = f"Error executing '{name}': {exc}"
+            return self.last_error
+
+        if out.startswith("Error:"):
+            self.tool_error_streak += 1
+            self.last_error = out
+        elif out.startswith("Denied:"):
+            # The user (or the session's permission mode) said no. That is not the model
+            # failing, so it must not push the task to supervisors or a hand-off.
+            self.declined_count += 1
+        else:
+            self.tool_error_streak = 0
+        return out
+
+    async def _execute(self, name: str, args: dict[str, Any]) -> str:
+        if name == "list_files":
+            return _list_files_tool(self.workspace, str(args.get("path") or "."))
+        if name == "glob_files":
+            return glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*"))
+        if name == "grep_search":
+            return await grep_search_workspace(
+                self.workspace,
+                str(args.get("pattern") or ""),
+                path=str(args.get("path") or "."),
+            )
+        if name == "read_file":
+            raw_path = str(args.get("path") or "")
+            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path)
+            try:
+                sensitive_rel = target.resolve().relative_to(self.workspace.resolve())
+            except ValueError:
+                return "Error: read target escapes workspace directory."
+            if _is_sensitive_snapshot_path(sensitive_rel):
+                if not await self._confirm(
+                    "read_sensitive",
+                    f"Read sensitive file {sensitive_rel.as_posix()}?",
+                    f"{target}",
+                ):
+                    return (
+                        f"Denied: reading sensitive/credential file '{sensitive_rel.as_posix()}' "
+                        "is blocked by default."
+                    )
+            return _read_file_tool(
+                self.workspace,
+                raw_path,
+                start_line=int(args.get("start_line") or 1),
+                end_line=int(args.get("end_line") or 500),
+            )
+        if name == "write_file":
+            if self.permission_mode == "read-only":
+                return "Denied: session is in read-only permission mode."
+            raw_path = str(args.get("path") or "")
+            content = args.get("content", "")
+            if not isinstance(content, str):
+                return "Error: 'content' must be a string."
+            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            old_text = (
+                target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            )
+            diff = _unified_diff(rel_posix, old_text, content)
+            if not await self._confirm("write_file", f"Write {rel_posix}", diff):
+                return f"Denied: user declined write to '{rel_posix}'."
+            res = _write_file_tool(self.workspace, raw_path, content)
+            if rel_posix not in self.files_touched:
+                self.files_touched.append(rel_posix)
+            return res
+        if name == "edit_file":
+            if self.permission_mode == "read-only":
+                return "Denied: session is in read-only permission mode."
+            raw_path = str(args.get("path") or "")
+            old_text = args.get("old_text", "")
+            new_text = args.get("new_text", "")
+            if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
+                return "Error: 'old_text' must be non-empty string and 'new_text' a string."
+            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            if not target.is_file():
+                return f"Error: file not found: {rel_posix}"
+            original = target.read_text(encoding="utf-8", errors="replace")
+            if old_text not in original:
+                return (
+                    f"Error: old_text not found in {rel_posix}. Read the file to verify exact text."
+                )
+            updated = original.replace(old_text, new_text, 1)
+            diff = _unified_diff(rel_posix, original, updated)
+            if not await self._confirm("edit_file", f"Edit {rel_posix}", diff):
+                return f"Denied: user declined edit to '{rel_posix}'."
+            res = _edit_file_tool(self.workspace, raw_path, old_text, new_text)
+            if rel_posix not in self.files_touched:
+                self.files_touched.append(rel_posix)
+            return res
+        if name == "run_command":
+            if not self.allow_shell or self.permission_mode == "read-only":
+                return "Denied: shell commands are disabled in this session."
+            cmd = str(args.get("command") or "")
+            timeout = int(args.get("timeout_seconds") or 60)
+            if not await self._confirm(
+                "run_command",
+                f"Run command in {self.workspace}",
+                f"$ {cmd}",
+            ):
+                return f"Denied: user declined command `{cmd}`."
+            out = await _run_command_tool(self.workspace, cmd, timeout_seconds=timeout)
+            with contextlib.suppress(Exception):
+                first = out.splitlines()[0]
+                if first.startswith("exit_code=") and first != "exit_code=0":
+                    self.command_failures[cmd] = self.command_failures.get(cmd, 0) + 1
+            return out
+        if name == "consult_supervisors":
+            if self.consult_cb is None:
+                return "Supervisors are not configured in this session."
+            question = str(args.get("question") or "")
+            files = [str(x) for x in (args.get("relevant_files") or []) if isinstance(x, str)]
+            hyp = str(args.get("current_hypothesis") or "")
+            return str(await self._wait_outside_model(self.consult_cb(question, files, hyp)))
+        return f"Error: unknown tool '{name}'."

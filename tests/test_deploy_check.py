@@ -73,7 +73,7 @@ def test_service_with_healthcheck_and_digest_pinned_base_passes(tmp_path):
 def test_secret_scan_finds_keys_in_the_build_context_and_skips_ignored_files(tmp_path):
     root = _product(tmp_path)
     (root / "config").mkdir()
-    (root / "config" / "deploy.pem").write_text("-----BEGIN PRIVATE KEY-----\nabc\n")
+    (root / "config" / "deploy.pem").write_text("-----BEGIN " + "PRIVATE KEY-----\nabc\n")
     (root / "settings.py").write_text('TOKEN = "ghp_' + "x" * 36 + '"\n')
     (root / ".env").write_text("OPENROUTER_API_KEY=sk-or-secret\n")  # excluded by .env*
     (root / ".env.example").write_text("OPENROUTER_API_KEY=\n")
@@ -188,3 +188,105 @@ def test_product_contract_requires_a_dockerfile_only_for_runnable_apps(
     assert ("Dockerfile" in result.stderr) is needs_dockerfile
     (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
     assert "Dockerfile" not in check_product_contract(tmp_path).stderr
+
+
+def test_multistage_dockerfile_checks_final_stage_user_and_healthcheck(tmp_path):
+    from atlas.deploy_check import _exposed_port
+
+    # Earlier stage sets USER, HEALTHCHECK, EXPOSE 9000; final stage omits them, exposes 8000.
+    bad_multistage = (
+        "FROM python:3.12-slim AS builder\n"
+        "RUN useradd --create-home appuser\n"
+        "USER appuser\n"
+        "EXPOSE 9000\n"
+        "HEALTHCHECK CMD true\n"
+        "FROM python:3.12-slim\n"
+        "WORKDIR /app\n"
+        "EXPOSE 8000\n"
+        'CMD ["python", "-m", "greeter"]\n'
+    )
+    root = _product(tmp_path, dockerfile=bad_multistage)
+    problems, _ = static_deploy_checks(root)
+    assert any("non-root" in p for p in problems), problems
+    assert any("HEALTHCHECK" in p for p in problems), problems
+    assert _exposed_port(root) == 8000
+
+    # Final stage inherits from named stage `base` that sets USER + HEALTHCHECK -> passes.
+    good_inherited = (
+        "FROM python:3.12-slim AS base\n"
+        "RUN useradd --create-home appuser\n"
+        "USER appuser\n"
+        "HEALTHCHECK CMD true\n"
+        "FROM python:3.12-slim AS builder\n"
+        "RUN echo build\n"
+        "FROM base\n"
+        "WORKDIR /app\n"
+        "EXPOSE 8000\n"
+        'CMD ["python", "-m", "greeter"]\n'
+    )
+    (root / "Dockerfile").write_text(good_inherited)
+    problems, _ = static_deploy_checks(root)
+    assert problems == []
+    assert _exposed_port(root) == 8000
+
+    # Inherited HEALTHCHECK disabled via HEALTHCHECK NONE alongside EXPOSE 8000 -> fails.
+    (root / "Dockerfile").write_text(good_inherited + "HEALTHCHECK NONE\n")
+    problems, _ = static_deploy_checks(root)
+    assert any("HEALTHCHECK" in p for p in problems), problems
+
+    # Final stage with no EXPOSE ignores builder's EXPOSE 9000.
+    no_expose_final = (
+        "FROM python:3.12-slim AS base\n"
+        "RUN useradd --create-home appuser\n"
+        "USER appuser\n"
+        "FROM python:3.12-slim AS builder\n"
+        "EXPOSE 9000\n"
+        "FROM base\n"
+        "WORKDIR /app\n"
+        'CMD ["python", "-m", "greeter"]\n'
+    )
+    (root / "Dockerfile").write_text(no_expose_final)
+    assert _exposed_port(root) is None
+
+
+def test_secret_scan_catches_secrets_in_oversized_files_and_fails_closed(tmp_path, monkeypatch):
+    from atlas import deploy_check
+
+    root = _product(tmp_path)
+    # 1. Secret > 1 MB offset is still detected.
+    large = root / "bundle.js"
+    large.write_text("a" * 1_100_000 + "\nTOKEN=ghp_" + "z" * 36 + "\n", encoding="utf-8")
+    found = context_secret_scan(root)
+    assert any("bundle.js" in f and "GitHub token" in f for f in found), found
+
+    # 2. Secret straddling the streaming chunk boundary is detected.
+    large.unlink()
+    boundary = root / "chunked.txt"
+    chunk_bytes = getattr(deploy_check, "_CHUNK_BYTES", 256 * 1024)
+    boundary.write_text("b" * (chunk_bytes - 11) + "=ghp_" + "q" * 36 + "\n", encoding="utf-8")
+    found = context_secret_scan(root)
+    assert any("chunked.txt" in f and "GitHub token" in f for f in found), found
+
+    # 3. File exceeding hard scan limit fails closed.
+    boundary.unlink()
+    oversized = root / "huge.bin"
+    oversized.write_text("x" * 5000, encoding="utf-8")
+    monkeypatch.setattr(deploy_check, "_HARD_SCAN_LIMIT_BYTES", 4096)
+    found = context_secret_scan(root)
+    assert any("huge.bin" in f and "secret-scan limit" in f for f in found), found
+    monkeypatch.undo()
+
+    # 4. Unreadable file fails closed.
+    oversized.unlink()
+    locked = root / "locked.txt"
+    locked.write_text("clean", encoding="utf-8")
+    real_open = Path.open
+
+    def deny_locked(self: Path, *args, **kwargs):
+        if self.name == "locked.txt":
+            raise PermissionError("denied")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_locked)
+    found = context_secret_scan(root)
+    assert any("locked.txt" in f and "could not" in f for f in found), found

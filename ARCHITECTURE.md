@@ -49,7 +49,6 @@ flowchart TD
     SupCheck -- "No" --> Reports
     PassedCheck -- "No & rounds exhausted" --> Reports
     Reports --> Ledger["Append usage/ledger.jsonl"]
-    Ledger --> CI["GitHub Actions: artifact + cd.yml (ghcr.io) + ledger PR -> ci.yml"]
 ```
 
 ### Markdown File vs. Typed / Interactive Spec Input
@@ -110,18 +109,13 @@ Every LLM stage routes through [`complete_json_model`](src/atlas/pipeline/util.p
 
 ---
 
-## 4. Built Products vs. Git & CI/CD
+## 4. Built Products vs. Framework CI
 
-Generated apps are treated as build/deploy products rather than committed template code:
+Generated apps are built and verified locally rather than committed to the Atlas framework repo:
 
 - **Per-Spec Output Directory:** By default, `default_app_dir(spec_path)` in [`src/atlas/pipeline/build.py`](src/atlas/pipeline/build.py) targets `app/<spec-name>/` (overrideable with `--app-dir`). With `--clean`, `materialize_files` preserves `.gitkeep`.
 - **Git-Ignored Products:** [`.gitignore`](.gitignore) excludes `app/*` (keeping `!app/.gitkeep`) and `runs/*`, ensuring generated applications and run logs are never pushed to Git.
-- **GitHub Actions Pipeline ([`.github/workflows/spec-to-app.yml`](.github/workflows/spec-to-app.yml)):**
-  1. Triggers on pushed spec changes under `specs/` or manual `workflow_dispatch`.
-  2. Runs `atlas build` into `app/<spec-name>/`.
-  3. Uploads `atlas-product-<spec-name>` and `atlas-run-artifacts` as workflow artifacts.
-  4. Calls reusable [`.github/workflows/cd.yml`](.github/workflows/cd.yml) when verification passes to build and publish a Docker image to `ghcr.io/<owner>/<repo>/<spec-name>`.
-  5. Opens a PR updating `usage/ledger.jsonl` and the report, which triggers [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Framework-Only CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** GitHub Actions on this repository checks Atlas itself (`ruff`, `mypy`, `pytest --cov=atlas`, `pip-audit`). Generated products can be checked locally with `atlas deploy-check` and pushed/deployed from their own standalone repositories.
 
 ---
 
@@ -160,4 +154,4 @@ Generated apps are treated as build/deploy products rather than committed templa
 | [`src/atlas/telemetry.py`](src/atlas/telemetry.py) | Token/cost extraction with honest `cost_source` & `auth_mode`, usage summaries (`tokens.json`), and JSONL ledger (`usage/ledger.jsonl`) |
 | [`config/models.yaml`](config/models.yaml) & [`config/harness.yaml`](config/harness.yaml) | Pure OpenRouter profile and hybrid local-first harness profile (with Dual Post-Build Supervisor) |
 | [`docs/decisions/0001-phase1-plain-python.md`](docs/decisions/0001-phase1-plain-python.md) | Architectural decision record explaining plain Python over LangGraph in Phase 1 |
-| [`.github/workflows/`](.github/workflows/spec-to-app.yml) | CI (`ci.yml`), spec-to-app build & PR reporting (`spec-to-app.yml`), and Docker/GHCR publishing (`cd.yml`) |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Framework CI quality checks (`ruff`, `mypy`, `pytest`, `pip-audit`) on pushes and PRs to `main` |

@@ -10,10 +10,34 @@
 | Phase | Status | Notes |
 | :--- | :--- | :--- |
 | 0 — Hygiene & harness isolation | **Done** (two repo/GitHub settings need owner action) | `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`, `.pre-commit-config.yaml` (pre-commit + pre-push hooks installed), `ci.yml` (`push: [main]`, coverage floor 84%), PR template moved into place; `answers.json` untracked (`git rm --cached`) and `.gitignore`d while kept locally for `--answers answers.json`. Claude Code role calls run with `--safe-mode`, and live `ATLAS_AGY_CONTRACT=1 pytest -k real_agy` **passed** (`agy` ignores parent `AGENTS.md`/`GEMINI.md`). **Still needs owner action:** confirm whether `professorshabs/agentic_workflow` is public and scrub `answers.json` from pushed git history if so; optional one-off `ruff format .` commit. |
-| 1 — Pipeline, testing & deploy gates | **Done** (GitHub env setting needs owner action) | E2E red check, `test-hygiene`, Global Constraints/Review Focus, product git history + revert, failure fingerprints + escalation + breaker, graded/scoped supervisor reviews, run ledger, `atlas deploy-check` (final-stage multi-stage Dockerfile checks + streaming/fail-closed secret scan) + two-step `cd.yml` (`publish-docker` SHA push after `--build` smoke test + `promote-latest` in `production`). **Still needs owner action:** add required reviewers to GitHub's `production` environment under Settings → Environments so `:latest` promotion blocks for human approval. |
-| 2 — Core skills & dynamic chat routing | **Proposed (Not started)** | |
-| 3 — Approval gate, task builds, `--worktree` | **Proposed (Not started)** | |
-| 4 — Evals, local finish, releases | **Proposed (Not started)** | |
+| 1 — Pipeline, testing & deploy gates | **Done** | E2E red check, `test-hygiene`, Global Constraints/Review Focus, product git history + revert, failure fingerprints + escalation + breaker, graded/scoped supervisor reviews, run ledger, `atlas deploy-check` (final-stage multi-stage Dockerfile checks + streaming/fail-closed secret scan + `--build` smoke test). Removed `spec-to-app.yml`, `cd.yml`, and `verify-app` from this repo so `.github/workflows/ci.yml` tests Lungisi (Atlas) itself; generated products deploy from their own repos. |
+| 2 — Core skills & dynamic chat routing | **On hold (owner, 2026-11-30)** | Paused while the harness upgrade ([HARNESS_UPGRADE_BUILD_PLAN.md](HARNESS_UPGRADE_BUILD_PLAN.md)) lands. The skill-related parts of that plan (C4 skill/plugin discovery, `PathTrigger`) wait with it. |
+| 3 — Approval gate, task builds, `--worktree` | **Not started** | |
+| 4 — Evals, local finish, releases | **Not started** | |
+
+### Still to do (as of 2026-11-30)
+
+1. **Owner actions from Phases 0–1:**
+   - Confirm whether `professorshabs/agentic_workflow` is public. If it is, scrub `answers.json` from the pushed history.
+   - Optionally make a one-off `ruff format .` commit, then add `ruff format --check` to CI.
+2. **Phase 2 (on hold):**
+   - `src/atlas/core_skills/` (the 10+1 pack plus its MIT licence) and structural tests.
+   - `SkillContextRouter`: `include_core`, `max_active_skills: 2`, `max_skill_tokens: 2000`.
+   - `read_skill` tool, `/skills add|remove|pin|unpin|auto|clear`, `<ACTIVE_SKILLS>` injection, `/compact` re-injection, pipeline role wiring.
+   - Defanging of untrusted `.agents/skills`.
+   - Chat evals under `evals/chat/`.
+3. **Phase 3:**
+   - Design and approval gate: `atlas approve`, `pipeline.require_approval`, `runs/<id>/DESIGN.md`, `Why`/`Anti-goals` spec fields, optional `plan_check`.
+   - Task builds: a `planner` role writing `TASKS.md` and `tasks.json`; complexity routing; opt-in `builder.mode: tasks` with RED/GREEN commits verified by Atlas.
+   - BASE/HEAD regression proof for review findings, in a temporary worktree.
+   - `--worktree` isolation for existing repos.
+4. **Phase 4:**
+   - `evals/specs/`, `atlas eval`, `atlas eval compare`.
+   - `/finish`, `atlas finish`, `atlas export`.
+   - `RELEASE-NOTES.md`, the `0.3.0` bump, pinned Action SHAs.
+5. **Deferred from Phase 0–1:**
+   - Raise the coverage floor from 84% toward 90%.
+   - Add an `agy` isolation flag if `agy` ever starts reading parent `AGENTS.md`/`GEMINI.md`. The live contract test currently says it does not.
 
 Deviations from the text below, with reasons:
 
@@ -36,7 +60,7 @@ Atlas already does some of this better than a chat agent can, because a pipeline
 2. **Build task by task, not all at once (opt-in first).** A planner step should cut the plan into small tasks (files, interfaces, test, expected output) while keeping `whole` (`build_mode: workspace`) as the default until evals prove otherwise. In a task loop, *Atlas* runs each test: it must fail before the code is written and pass after. This is also the best route to a useful Gemma 12B. It gets a 2–4K-token task brief instead of a ~21K-char `BUILD_BRIEF.md`. None of the 15 runs under `runs/` was built by the local model; since the local builder was added, every run that produced an app was offloaded to Sonnet or Hydrogen/Neon (§3.3–3.4).
 3. **Give each product its own git history (and `--worktree` for existing repos).** Run `git init` in `app/<spec>/` and commit after each task and each fix round, and support safe `--worktree` isolation when targeting an existing git repo. Reviewers then get diffs, a fix round that makes things worse can be reverted, and "the agent changed X" can be checked against `git diff` (§3.5).
 4. **Stop the fix loop and reviews from wasting rounds.** Fingerprint each failure: the same failure twice means stop and escalate. Require structured 4-phase root-cause diagnoses and go one model tier up in the last round. Give supervisor findings a severity, scope round `>= 2` re-reviews to prior open findings + fix diff only, and require each accepted finding to have a regression test that fails on the old commit and passes on the new one (§3.6–3.7).
-5. **Gate and harden deploys (Atlas-specific safeguard).** `cd.yml` previously pushed `:latest` the moment verification passed, before anyone reviewed the PR, and could publish an image whose only command is `python --version`. These container deployment controls are Atlas-specific production safeguards rather than upstream Superpowers prescriptions: harden builds (`.dockerignore`, non-root final stage, `HEALTHCHECK`, streaming/fail-closed secret scan), drop the `python --version` fallback, push the SHA tag first after a mandatory `docker run` smoke test, and move `:latest` only after approval (§3.9).
+5. **Check product containers locally & remove unused repo CD workflows (Atlas-specific safeguard).** Removed the unused `spec-to-app.yml` and `cd.yml` template workflows so `.github/workflows/ci.yml` only tests Lungisi (Atlas) itself. For generated products, `atlas deploy-check` enforces container hardening (`.dockerignore`, non-root final stage, `HEALTHCHECK`, streaming/fail-closed secret scan, mandatory `docker run` smoke test) locally before shipping from a product's own repo (§3.9).
 6. **Treat prompts the way superpowers treats skills.** `src/atlas/prompts/*.md` and the role configs shape behavior. Changes to them should come with before/after evals on fixture specs, built on the ledger Atlas already writes (§3.11).
 7. **Ship a core skill pack loaded dynamically per chat context:** ten everyday skills plus one for maintaining them, adapted from superpowers and trimmed to fit Gemma's context. They ship inside the `atlas` package (`src/atlas/core_skills/`), stay lean at 0 pinned skills + a `~250`-token index by default, add/subtract dynamically per turn (`max_active_skills: 2`, `<= 2000` tokens), and wire to chat and pipeline roles (§5).
 
@@ -245,18 +269,18 @@ Each subsection says what Atlas does today, what to change, and how to tell the 
 - **Report:** `report.md` gains *Decisions made for you* (*Rulings & Trade-offs*) and *Deferred minors* sections, read from the ledger.
 - **Resume:** `--from-run` restarts at the first task without a completion line.
 
-### 3.9 Hardened deploys, smoke gate & branch finishing (P11, P9): **H — Phase 1 CD/deploy-check implemented; `/finish` in Phase 4**
+### 3.9 Hardened product deploy checks & branch finishing (P11, P9): **H — Phase 1 `deploy-check` implemented; `/finish` in Phase 4**
 
-*(Note: container hygiene, final-stage non-root/HEALTHCHECK checks, streaming/fail-closed secret scans, and the two-step CD approval gate are Atlas-specific deployment controls built alongside the Superpowers workflow rather than practices prescribed by Superpowers itself.)*
+*(Note: container hygiene, final-stage non-root/HEALTHCHECK checks, streaming/fail-closed secret scans, and `docker run` smoke checks are Atlas-specific product safeguards rather than upstream Superpowers prescriptions.)*
 
-**Original gap (`spec-to-app.yml` → `cd.yml`):**
-- Pushing `:latest` immediately without human approval, generating a `python --version` fallback Dockerfile, and skipping runtime container smoke tests or secret scans.
+**Original gap:**
+- Atlas shipped template product workflows (`spec-to-app.yml`, `cd.yml`) in its own framework repo with a `python --version` fallback Dockerfile and no secret scan or runtime smoke test, even though CI/CD for Lungisi (Atlas) only needs `ci.yml` quality checks and generated products belong in their own repos.
 
 **Implemented in Phase 1 / Remaining in Phase 4:**
-- **Implemented (`src/atlas/deploy_check.py`, `.github/workflows/cd.yml`, `src/atlas/pipeline/verify.py`):**
-  - Drop `python --version` fallback; require Dockerfile + `.dockerignore` for runnable apps, pinned base images, non-root final stage (`USER <name>`), and `HEALTHCHECK` on final-stage `EXPOSE`d ports.
-  - Streaming, fail-closed build-context secret scan (catching secrets past 1 MB and across chunk boundaries, rejecting unreadable or over-limit files) + mandatory `docker run` smoke test (`--network=none` CLI or `/health` loopback probe) before pushing.
-  - Two-job `cd.yml`: `publish-docker` pushes `:<sha>` only; `promote-latest` targets `environment: production` to move `:latest` (**requires owner to configure required reviewers on `production` in GitHub repository Settings → Environments**).
+- **Implemented (`src/atlas/deploy_check.py`, `src/atlas/pipeline/verify.py`, `.github/workflows/`):**
+  - Removed `spec-to-app.yml`, `cd.yml`, and `verify-app` from Atlas's repository so `.github/workflows/ci.yml` only runs `ruff`, `mypy`, `pytest`, and `pip-audit` on Atlas itself.
+  - Added `atlas deploy-check <dir> [--build]` for generated products: requires Dockerfile + `.dockerignore` for runnable apps, pinned base images, non-root final stage (`USER <name>`), `HEALTHCHECK` on final-stage `EXPOSE`d ports, streaming/fail-closed build-context secret scan (catching secrets past 1 MB and across chunk boundaries, failing closed on unreadable or oversized files), and mandatory `docker run` smoke test (`--network=none` CLI or `/health` loopback probe).
+  - Kept the Dockerfile requirement for runnable products in `check_product_contract()` (`verify.py`) so products are ready to containerize when exported to their own repos.
 - **Remaining in Phase 4 — Local finish (`/finish` in chat, `atlas finish`, `atlas export`):**
   - Gate on green full verification suite (`verify_app` or repo suite + `ruff`/`mypy`).
   - Detect git topology (`GIT_DIR` vs `GIT_COMMON_DIR`, detached HEAD, base branch) and present bounded options: keep in `app/`, `atlas export app/<spec> --to <dir>` (with full git history), merge locally to base, push & open PR, or discard (requiring typed confirmation). Only clean up Atlas-owned `.worktrees/`, preserving user worktrees.
@@ -328,7 +352,7 @@ flowchart TD
     RV1 -- "Critical/Important" --> FW["Fix wave + scoped Round >= 2 re-review + BASE/HEAD test check"] --> V2["verify_app"] --> RP["report.md + ledger rulings + deferred minors"]
     RV1 -- "clean" --> RP
     RP --> FIN{"finish: keep / export / merge / PR / discard"}
-    FIN --> DEP["CD Gate: secret scan + docker run smoke -> push sha -> approval -> :latest"]
+    FIN --> DEP["Optional per-product deploy: atlas deploy-check --build -> product repo CI/CD"]
 ```
 
 ---
@@ -458,9 +482,9 @@ Each change is built test-first (`ruff check`, `ruff format --check`, `mypy`, `p
 4. Failure fingerprints (stop after 2 repeats), structured 4-phase root-cause schema in `fix.md`, final-round escalation one tier up, and breaker report (§3.6).
 5. Severity-graded supervisor output (`critical`/`important`/`minor`), **scoped Round `>= 2` re-reviews**, and deferred minors (§3.7).
 6. Append-only `runs/<id>/ledger.md` (`Ruling:` entries) rendered into `report.md` (§3.8).
-7. **Confirmed Hardened CD gate & `atlas deploy-check`:** `.dockerignore`, non-root Dockerfile, `HEALTHCHECK`, drop `python --version` fallback, build-context secret scan, mandatory `docker run` smoke test before push, SHA tag first, and approval-gated `:latest` (§3.9).
+7. **Confirmed Hardened `atlas deploy-check` & framework-only CI:** `.dockerignore`, non-root final-stage Dockerfile, `HEALTHCHECK`, build-context secret scan, mandatory `docker run --build` smoke test, and remove `spec-to-app.yml` / `cd.yml` / `verify-app` from the Atlas framework repo (§3.9).
 
-*Done when:* replaying run `20261126T095231Z`'s unfixable failure stops after 2 rounds with a clear report, broken/vacuous E2E or skipped tests fail pre-build/verify gates, and CD rejects secret leaks or crashing containers before pushing.
+*Done when:* replaying run `20261126T095231Z`'s unfixable failure stops after 2 rounds with a clear report, broken/vacuous E2E or skipped tests fail pre-build/verify gates, `atlas deploy-check` rejects secret leaks or crashing containers, and `.github/workflows/ci.yml` checks Atlas itself.
 
 ### Phase 2: Bundled Core Skills & Dynamic Chat Routing
 1. Add `src/atlas/core_skills/` (10+1 pack + MIT license) and deterministic structural/layout tests (§5.1, §5.3).
@@ -486,11 +510,11 @@ Each change is built test-first (`ruff check`, `ruff format --check`, `mypy`, `p
 | **Core skills activation (Phase 2)** | **Dynamic context-aware subset (add & subtract per turn)** | Start at `0` full skills loaded (only `~250`-token catalog index + `using-atlas-skills`), cap at `max_active_skills: 2` / `max_skill_tokens: 2000`, drop stale skills on phase switch, expose `/skills add|remove|pin|unpin|auto|clear` + `read_skill`. |
 | **Upstream Superpowers plugin** | **Do NOT install into Claude Code or `agy`** | Ship Atlas's native 10+1 skill pack inside `src/atlas/core_skills/`, and still isolate headless `claude`/`agy` role calls in Phase 0 (§3.12). |
 | **Pre-build E2E RED baseline (Phase 1)** | **Enabled — test-first before building** | Run E2E collection/syntax + RED execution before Builder starts on clean builds to reject broken/tautological tests early. |
-| **Container smoke gate & secret scan (Phase 1)** | **Mandatory `docker run` smoke test + secret scan** | Enforce secret-context scan, `.dockerignore`, non-root Dockerfile, drop `python --version` fallback, and run container smoke check before pushing in `cd.yml` and local `atlas deploy-check`. |
+| **Container smoke gate & secret scan (Phase 1)** | **Mandatory `docker run` smoke test + secret scan via `atlas deploy-check`** | Enforce secret-context scan, `.dockerignore`, final-stage non-root/`HEALTHCHECK`, and container smoke test locally via `atlas deploy-check --build` (and reuse in product repos if containerized); removed `cd.yml` & `spec-to-app.yml` from the Atlas repo. |
 | **Local build mode default (Phase 3)** | **Keep `whole`/`workspace` default; opt-in `tasks`/`chunked` first** | Keep existing single-workspace build as default until `atlas eval` proves `builder.mode: tasks` outperforms it for Gemma 4 12B. |
-| **Approval gate default (Phase 3)** | **On (`require_approval: true`) locally; off in CI** | Interactive local runs pause for `atlas approve`; CI spec pushes treat merging the spec PR as approval. |
+| **Approval gate default (Phase 3)** | **On (`require_approval: true`) locally; off in CI** | Interactive local runs pause for `atlas approve`; automated spec runs treat spec merge as approval. |
 | **Branch model (Phase 0)** | **Short-lived branches merged into `main` via PR** | Use `feat/…` or `fix/…` branches (or `.worktrees/`) merged via PR directly into `main`. |
-| **Moving `:latest` in CD (Phase 1)** | **Push `:<sha>` first; gate `:latest` on `production` approval** | Publish `:<sha>` after container smoke tests pass; move `:latest` only after manual approval in GitHub's `production` environment. |
+| **Framework vs. product CI/CD (Phase 1)** | **Framework CI only (`ci.yml`) in the Atlas repo** | Atlas's `.github/workflows/ci.yml` checks `ruff`, `mypy`, `pytest`, and `pip-audit` on Atlas itself; generated products run their own CI/deploy pipelines in their own exported repos. |
 | **Skill precedence on clash (Phase 2)** | **Built-in `src/atlas/core_skills/` beats `~/Documents/skills`** | Ensures consistent behavior across repos and templates; personal domain skills still load when names don't collide. |
 | **Prompt-eval sweep budget (Phase 4)** | **Manual `4 specs × 2 runs` on harness subscriptions** | Run on demand for prompt/role changes and releases (never PR CI); OpenRouter only as fallback. |
 | **`answers.json` handling (Phase 0)** | **Keep locally for `--answers answers.json`; untrack & `.gitignore`** | `git rm --cached answers.json` + add to `.gitignore` so local workflows keep working without pushing PII; confirm whether `professorshabs/agentic_workflow` is public before deciding on git history scrub. |

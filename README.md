@@ -102,7 +102,7 @@ Atlas connects every chat driver (`gemma`, `sonnet`, `opus`, `neon-medium`, `neo
 1. **Local Qdrant Vector Database (`http://localhost:6333`)**
    - Default collections: `knowledge_base` (`768`-dim chunks) and `ee_playbooks__active` (active alias, skipping stale snapshot duplicates).
    - Start Qdrant with Docker Compose from `local_brainstorm_agent/agent-system`: `docker compose up -d` (verify with `curl -s http://localhost:6333/collections/knowledge_base | python3 -m json.tool`).
-   - Uses `gemini-embedding-2-preview` (`GEMINI_API_KEY`) for semantic vector queries and automatically falls back to lexical payload scoring when `GEMINI_API_KEY` is not set. Optional overrides: `QDRANT_URL`, `QDRANT_API_KEY`, `ATLAS_EMBEDDING_MODEL`.
+   - Uses `gemini-embedding-2` (`GEMINI_API_KEY`) for semantic vector queries and automatically falls back to lexical payload scoring when `GEMINI_API_KEY` is not set. Optional overrides: `QDRANT_URL`, `QDRANT_API_KEY`, `ATLAS_EMBEDDING_MODEL`.
 
 2. **Shared Obsidian Brain & Wiki (`~/Documents/brain/open_brain`)**
    - Searches and reads notes across `machine/wiki/`, `machine/`, and `human/` (read-only), enforcing hard privacy/containment rules that block `.obsidian/`, `.git/`, path traversal, and `~/Documents/brain/personal/`. Override with `ATLAS_BRAIN_PATH`.
@@ -158,15 +158,13 @@ Use `atlas tokens runs/<run-id> --json` for the complete machine-readable breakd
 
 - `specs/` — project specifications and the reusable spec guide.
 - `requirements.txt`, `requirements-dev.txt`, `requirements-harnesses.txt` — pip-compatible dependency manifests mirrored from [`pyproject.toml`](pyproject.toml).
-- `app/` — built products (`app/<spec-name>/`); git-ignored (`app/*`, keeping `!app/.gitkeep`) so generated apps are never pushed to Git, and instead uploaded as `atlas-product-<spec-name>` artifacts and published as Docker images.
-- `src/atlas/` — CLI, pipeline stages (`parse`, `research`, `clarify`, `judge`, `e2e`, `build`/`fix`/`supervise`, `verify`), harness adapters (`agy`, `antigravity_sdk`, `claude_code`), skills loader, local model discovery, and token telemetry.
+- `app/` — built products (`app/<spec-name>/`); git-ignored (`app/*`, keeping `!app/.gitkeep`) so generated products stay local and untracked here, ready to verify with `atlas deploy-check` or move into their own repos.
+- `src/atlas/` — CLI, pipeline stages (`parse`, `research`, `clarify`, `judge`, `e2e`, `build`/`fix`/`supervise`, `verify`), `deploy_check`, harness adapters (`agy`, `antigravity_sdk`, `claude_code`), skills loader, local model discovery, and token telemetry.
 - `config/models.yaml` — pure cloud OpenRouter model routing, fallbacks, per-role output limits and timeouts, optional budgets, and verification switches.
 - `config/harness.yaml` — local-first harness profile (`agy` `parser`/`researcher` with OpenRouter fallback, read-only `claude` `judge` Opus & `e2e` Sonnet `--effort high`, Dual Post-Build Supervisor panel pairing Claude Opus + Gemini 4 Neon, Antigravity SDK local builder with ordered `sonnet -> neon-medium` offload, alternating `claude_code`/`agy` fixer, allowlisted skills, and pre-seeded E2E tests).
-- `usage/ledger.jsonl` — one line per run with its token totals; created by the first run and updated via PRs.
-- `.github/workflows/spec-to-app.yml` — spec-triggered build into `app/<spec-name>/`, verification, product/run artifact upload, `cd.yml` Docker publish, `usage/ledger.jsonl` PR, then `ci.yml` on that PR branch.
-- `.github/workflows/ci.yml` — Atlas quality checks and verification for generated app changes on pull requests (also called by `spec-to-app.yml`).
-- `.github/workflows/cd.yml` — reusable Docker build and push to GitHub Container Registry (`ghcr.io/<owner>/<repo>/<spec-name>`) triggered by `spec-to-app.yml` when verification passes.
-- `runs/` — local run artifacts; ignored by Git and retained as GitHub Actions artifacts for cloud runs.
+- `usage/ledger.jsonl` — one line per run with its token totals; created locally or updated via PRs.
+- `.github/workflows/ci.yml` — Atlas framework CI quality checks (`ruff`, `mypy`, `pytest`, `pip-audit`) on pushes and pull requests to `main`.
+- `runs/` — local run artifacts; ignored by Git.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — plain async Python orchestration, end-to-end spec-to-app flow, model routing, and progressive skills.
 - [HARNESS_PLAN.md](docs/HARNESS_PLAN.md) — hybrid local-first builder + CLI harness design, auth pre-flight (`atlas doctor`), honest telemetry, dual post-build supervisor, and skills allowlist.
 - [TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md) — step-by-step local validation, hybrid harness setup, and GitHub template deployment guide.

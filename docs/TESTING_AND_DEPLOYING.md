@@ -194,10 +194,8 @@ atlas deploy-check app/example-app           # Dockerfile hygiene + secret scan 
 atlas deploy-check app/example-app --build   # also build the image and smoke-run it (needs docker)
 ```
 
-In GitHub Actions, `cd.yml` runs the same check, pushes only the commit-SHA tag, and moves
-`:latest` in a separate job that waits for approval in the `production` environment (add
-required reviewers under **Settings → Environments → production**).
+Use `atlas deploy-check` locally before exporting or shipping a generated product (or call it from that product's own repository CI/CD pipeline before pushing an image).
 
-## Later: Framework CI and product deployment
+## Framework CI vs. Product Deployment
 
-These are separate follow-up tasks, not part of current testing. When framework CI is introduced, it should run Atlas's quality checks (`ruff`, `mypy`, `pytest`, and dependency audit) only. Generated products should continue to be built and tested locally; when a product is ready to deploy, give it its own repository and CI/deployment flow for its own tests. See [the harness plan](HARNESS_PLAN.md#9-framework-vs-products-where-things-are-tested).
+The Atlas repository runs only framework quality checks ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml): `ruff`, `mypy`, `pytest`, and `pip-audit`). Generated products are built and verified locally under `app/<spec-name>/`; when a product is ready to deploy, give it its own repository and CI/CD workflow for its own tests and container publishing. See [the harness plan](HARNESS_PLAN.md#9-framework-vs-products-where-things-are-tested).

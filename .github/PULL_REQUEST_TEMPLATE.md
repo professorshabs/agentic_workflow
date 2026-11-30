@@ -1,5 +1,5 @@
 <!--
-Fill in every section. Delete the section that doesn't apply (Atlas change vs product build).
+Fill in every section that applies.
 Atlas itself is built by people and agents (Claude Code, Gemini/Antigravity); say which.
 -->
 
@@ -28,10 +28,3 @@ Atlas itself is built by people and agents (Claude Code, Gemini/Antigravity); sa
 ### Evals (required when `src/atlas/prompts/*.md`, role configs or skills change)
 <!-- Fixture specs and runs before/after: status, fix rounds, offloads, tokens, cost.
      "It works" is not an eval. -->
-
-## Product build (spec-to-app PRs)
-- Spec file: `specs/...`
-- [ ] Generated app tests and checks pass (`runs/<run-id>/verification.json`)
-- [ ] Tests cover the spec's acceptance criteria and important edge cases
-- [ ] I reviewed the generated code and run instructions
-- Token usage & cost: see the run report table

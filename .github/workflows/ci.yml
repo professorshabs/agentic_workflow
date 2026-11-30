@@ -4,25 +4,19 @@ on:
     branches: [main]
   push:
     branches: [main]
-  workflow_call:
-    inputs:
-      ref:
-        description: Branch to check out (used by spec-to-app.yml for the generated PR)
-        type: string
-        required: false
-        default: ""
+
 concurrency:
-  group: ci-${{ inputs.ref || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
+
 permissions:
   contents: read
+
 jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -33,25 +27,3 @@ jobs:
       # Floor = today's line coverage (84%); raise it as tests catch up (plan target: 90%).
       - run: pytest --cov=atlas --cov-report=term-missing:skip-covered --cov-fail-under=84
       - run: pip install pip-audit && pip-audit
-
-  verify-app:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Check and verify generated app (if present)
-        run: |
-          if [ -d app ] && find app -mindepth 1 ! -name '.gitkeep' | grep -q .; then
-            pip install -e . pytest ruff
-            atlas verify --app-dir app
-          else
-            echo "No generated application files in app/; skipping app verification."
-          fi

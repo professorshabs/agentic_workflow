@@ -1,13 +1,15 @@
 """`atlas deploy-check`: is a built product safe to containerize and publish?
 
-The same checks run locally on the Mac and in `.github/workflows/cd.yml` before anything is
-pushed to GHCR (plan §3.9):
+Run these checks locally on your machine (and reuse them in a generated product's own
+CI/CD workflow) before publishing a container image (plan §3.9):
 
 1. Dockerfile hygiene: a Dockerfile exists, base images are pinned (a tag other than
-   `latest`, or a digest), the image runs as a non-root user, services (`EXPOSE`) have a
-   `HEALTHCHECK`, and a `.dockerignore` keeps `.env*` and `.git` out of the build context.
+   `latest`, or a digest), the final stage runs as a non-root user, final-stage services
+   (`EXPOSE`) have a `HEALTHCHECK`, and a `.dockerignore` keeps `.env*` and `.git` out
+   of the build context.
 2. Secret scan of the build context: key files and credential-looking strings that would be
-   copied into the image.
+   copied into the image (streaming across chunks and failing closed on unreadable or
+   oversized files).
 3. Optional `--build`: build the image and run it once (`--network=none`, `--help` by
    default; services must answer on `/health` or `/` within 15 s). A crash fails the check.
 """

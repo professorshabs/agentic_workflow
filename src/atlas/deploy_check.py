@@ -41,7 +41,9 @@ _SECRET_PATTERNS = (
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
 )
-_MAX_SCAN_BYTES = 1_000_000
+_CHUNK_BYTES = 256 * 1024
+_CHUNK_OVERLAP = 512
+_HARD_SCAN_LIMIT_BYTES = 50 * 1024 * 1024
 
 
 def _read(path: Path) -> str:
@@ -125,6 +127,82 @@ def _instructions(text: str) -> list[tuple[str, str]]:
     return out
 
 
+def _parse_stages(instructions: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Parse Dockerfile instructions into per-stage state, inheriting `FROM <alias>` stages."""
+    stages: list[dict[str, Any]] = []
+    by_alias: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+
+    for word, arg in instructions:
+        if word == "FROM":
+            rest = [t for t in arg.split() if not t.startswith("--")]
+            image = rest[0] if rest else ""
+            alias = rest[2].lower() if len(rest) >= 3 and rest[1].lower() == "as" else None
+            parent = by_alias.get(image.lower())
+            if parent is not None:
+                current = {
+                    "base": image,
+                    "from_alias": True,
+                    "user": parent["user"],
+                    "has_healthcheck": parent["has_healthcheck"],
+                    "exposes": list(parent["exposes"]),
+                    "has_cmd_or_entrypoint": parent["has_cmd_or_entrypoint"],
+                }
+            else:
+                current = {
+                    "base": image,
+                    "from_alias": False,
+                    "user": None,
+                    "has_healthcheck": False,
+                    "exposes": [],
+                    "has_cmd_or_entrypoint": False,
+                }
+            stages.append(current)
+            if alias:
+                by_alias[alias] = current
+            continue
+        if current is None:
+            continue
+        if word == "USER" and arg.split():
+            current["user"] = arg.split()[0]
+        elif word == "HEALTHCHECK":
+            current["has_healthcheck"] = arg.strip().upper() != "NONE"
+        elif word == "EXPOSE" and arg:
+            current["exposes"].append(arg)
+        elif word in ("CMD", "ENTRYPOINT"):
+            current["has_cmd_or_entrypoint"] = True
+    return stages
+
+
+def _scan_file_for_secrets(path: Path) -> str | None:
+    """Stream `path` for secret patterns; fail closed if unreadable or over the hard cap."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return f"could not inspect file ({exc})"
+    if size > _HARD_SCAN_LIMIT_BYTES:
+        limit_mb = max(1, _HARD_SCAN_LIMIT_BYTES // (1024 * 1024))
+        return (
+            f"file exceeds {limit_mb} MB secret-scan limit; exclude via .dockerignore or split it"
+        )
+    try:
+        with path.open("rb") as fh:
+            tail = b""
+            while True:
+                chunk = fh.read(_CHUNK_BYTES)
+                if not chunk:
+                    break
+                window = tail + chunk
+                text = window.decode("utf-8", errors="ignore")
+                for label, pattern in _SECRET_PATTERNS:
+                    if pattern.search(text):
+                        return f"looks like a {label}"
+                tail = window[-_CHUNK_OVERLAP:]
+    except OSError as exc:
+        return f"could not read file ({exc})"
+    return None
+
+
 def static_deploy_checks(root: Path) -> tuple[list[str], list[str]]:
     """Problems that block publishing, and warnings, for the product at `root`."""
     problems: list[str] = []
@@ -134,15 +212,10 @@ def static_deploy_checks(root: Path) -> tuple[list[str], list[str]]:
         problems.append("No Dockerfile at the product root: nothing safe to publish.")
         return problems, warnings
     instructions = _instructions(_read(dockerfile))
-    stage_aliases: set[str] = set()
-    for word, arg in instructions:
-        if word != "FROM":
-            continue
-        rest = [t for t in arg.split() if not t.startswith("--")]
-        image = rest[0] if rest else ""
-        if len(rest) >= 3 and rest[1].lower() == "as":
-            stage_aliases.add(rest[2].lower())
-        if image.lower() in stage_aliases or image.lower() == "scratch" or "$" in image:
+    stages = _parse_stages(instructions)
+    for stage in stages:
+        image = stage["base"]
+        if stage["from_alias"] or image.lower() == "scratch" or "$" in image:
             continue
         if "@sha256:" in image:
             continue
@@ -153,21 +226,23 @@ def static_deploy_checks(root: Path) -> tuple[list[str], list[str]]:
                 f"Base image `{image}` is not pinned: use an explicit tag such as "
                 "`python:3.12-slim` (not `latest`) or a digest."
             )
-    users = [arg.split()[0] for word, arg in instructions if word == "USER" and arg.split()]
-    if not users or users[-1].split(":")[0].lower() in {"root", "0"}:
-        problems.append(
-            "The image runs as root: add a non-root user and `USER <name>` before the "
-            "entrypoint (for example `RUN useradd --create-home appuser` + `USER appuser`)."
-        )
-    exposes = [arg for word, arg in instructions if word == "EXPOSE"]
-    has_healthcheck = any(
-        word == "HEALTHCHECK" and arg.strip().upper() != "NONE" for word, arg in instructions
-    )
-    if exposes and not has_healthcheck:
-        problems.append(
-            "The image exposes a port but has no HEALTHCHECK: add one that calls the "
-            "service's health endpoint."
-        )
+    if not stages:
+        problems.append("Dockerfile has no FROM instruction.")
+    else:
+        final = stages[-1]
+        user = final["user"]
+        if not user or user.split(":")[0].lower() in {"root", "0"}:
+            problems.append(
+                "The image runs as root: add a non-root user and `USER <name>` before the "
+                "entrypoint (for example `RUN useradd --create-home appuser` + `USER appuser`)."
+            )
+        if final["exposes"] and not final["has_healthcheck"]:
+            problems.append(
+                "The image exposes a port but has no HEALTHCHECK: add one that calls the "
+                "service's health endpoint."
+            )
+        if not final["has_cmd_or_entrypoint"]:
+            warnings.append("No CMD or ENTRYPOINT: the image has nothing to run by default.")
     patterns = _dockerignore_patterns(root)
     if patterns is None:
         problems.append(
@@ -178,8 +253,6 @@ def static_deploy_checks(root: Path) -> tuple[list[str], list[str]]:
         for required, probe in ((".env*", ".env.local"), (".git", ".git")):
             if not _ignored(probe, patterns):
                 problems.append(f".dockerignore does not exclude `{required}`.")
-    if not any(word in ("CMD", "ENTRYPOINT") for word, _ in instructions):
-        warnings.append("No CMD or ENTRYPOINT: the image has nothing to run by default.")
     return problems, warnings
 
 
@@ -203,16 +276,9 @@ def context_secret_scan(root: Path) -> list[str]:
         ):
             found.append(f"{rel}: key or credentials file in the build context")
             continue
-        try:
-            if path.stat().st_size > _MAX_SCAN_BYTES:
-                continue
-        except OSError:
-            continue
-        text = _read(path)
-        for label, pattern in _SECRET_PATTERNS:
-            if pattern.search(text):
-                found.append(f"{rel}: looks like a {label}")
-                break
+        issue = _scan_file_for_secrets(path)
+        if issue is not None:
+            found.append(f"{rel}: {issue}")
     return found
 
 
@@ -220,8 +286,11 @@ def _exposed_port(root: Path) -> int | None:
     dockerfile = _dockerfile(root)
     if dockerfile is None:
         return None
-    for word, arg in _instructions(_read(dockerfile)):
-        if word == "EXPOSE" and arg:
+    stages = _parse_stages(_instructions(_read(dockerfile)))
+    if not stages:
+        return None
+    for arg in stages[-1]["exposes"]:
+        if arg:
             match = re.match(r"(\d+)", arg.split()[0])
             if match:
                 return int(match.group(1))

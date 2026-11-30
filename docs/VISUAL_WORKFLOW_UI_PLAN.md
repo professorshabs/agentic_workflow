@@ -123,7 +123,7 @@ flowchart TD
 | `e2e_tests` | 🎯 | Generate E2E contract | Actual configured E2E/researcher target (current harness profile uses `claude_code` `sonnet`, `--effort high`, read-only, fallback OpenRouter) | `verifiable: true` plus test paths, or `unverifiable` warning and reason; this is generation before build. Test execution appears under `verify`. |
 | `build` | 🛠️ | Product Build | Active configured builder; show actual attempt/offload models as they run | Active attempt and elapsed time; workspace builders show changed file paths/count and stall time, structured builders show response/materialization progress |
 | `verify` | ✅ | Verify | Isolated `verify_app` subprocesses | Round `R`, detected stack, actual per-check chips (e.g. `python-pytest` or Node tests, lint/build, `spec-coverage`, `product-contract`, `e2e-product-tests`) |
-| `fix` | 🔧 | Fix Loop | Configured fixer and actual selected model per round. Current harness profile rotates `claude_code` Sonnet and `agy` Hydrogen (fallback OpenRouter). | Active round `k/max`, failing check names, diagnosis summary |
+| `fix` | 🔧 | Fix Loop | Configured fixer and actual selected model per round. Current harness profile rotates `claude_code` Sonnet and `agy` Neon Medium (fallback OpenRouter). | Active round `k/max`, failing check names, diagnosis summary |
 | `supervisor` | 🛡️ | Dual Supervisor | Configured reviewers; current harness profile uses Opus + Neon in parallel | Independent reviewer pills (`APPROVED` / `CHANGES REQUESTED`), issue count |
 | `report` | 📊 | Report & Ledger | `report.md` + `usage/ledger.jsonl` | Final build status, `total_calls`, `total_tokens`, est. USD cost |
 
@@ -166,7 +166,7 @@ This wireframe illustrates the current `config/harness.yaml` local-first profile
 |   ┌───────────────────────────────────────────────────┘           |   • BUILD_BRIEF.md            |
 |   ▼                                                               |   • tests/test_e2e_product.py |
 |  ┌──────────────────── 🛠️ PRODUCT BUILD ─────────────────────┐    |   • index.html (updating...)  |
-|  │ [🖥️ Gemma 4 12B 🔵] ──↪ [☁️ Sonnet ⚪] ──↪ [⚡ Hydrogen ⚪] │    |                               |
+|  │ [🖥️ Gemma 4 12B 🔵] ──↪ [☁️ Sonnet ⚪] ──↪ [⚡ Neon Med ⚪] │    |                               |
 |  └───────────────────────────────────────────────────────────┘    |  Sub-events:                  |
 |            │                                                      |   [10:56:28] Selected 12B     |
 |            ▼                                                      |   [10:56:50] Wrote index.html |

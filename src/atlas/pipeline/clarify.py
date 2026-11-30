@@ -10,6 +10,10 @@ from pathlib import Path
 from atlas.schemas import ClarificationItem, ClarificationReport, ParsedSpec, ResearchReport
 
 
+class ClarificationCancelledError(Exception):
+    """Raised when an interactive caller cancels clarification (e.g. Ctrl+C in TUI)."""
+
+
 def collect_clarifying_questions(
     spec: ParsedSpec,
     research_report: ResearchReport | None = None,
@@ -93,6 +97,8 @@ def clarify_with_user(
             prompt_msg = f"{prefix} {item.question}\n> "
             try:
                 answer = str(prompter(prompt_msg) or "").strip()
+            except ClarificationCancelledError:
+                raise
             except (EOFError, KeyboardInterrupt):
                 answer = ""
 

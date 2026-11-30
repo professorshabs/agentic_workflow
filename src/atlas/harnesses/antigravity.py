@@ -125,6 +125,11 @@ async def _run_agy(
         raise HarnessError(
             f"Antigravity CLI timed out after {timeout_seconds:.0f}s."
         ) from None
+    except asyncio.CancelledError:
+        # A cancelled run (Esc / Ctrl+C in chat) must not leave `agy` editing files.
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     return (
         proc.returncode or 0,
         stdout_b.decode("utf-8", errors="replace"),
@@ -303,7 +308,13 @@ def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[s
                 break
 
     used_model = str(parsed.get("model") or requested_model)
-    return text, {"used_model": used_model, **usage}
+    conv_id = parsed.get("conversation_id")
+    extra_meta = (
+        {"conversation_id": str(conv_id)}
+        if isinstance(conv_id, str) and conv_id.strip()
+        else {}
+    )
+    return text, {"used_model": used_model, **extra_meta, **usage}
 
 
 class AntigravityCLIAdapter(HarnessAdapter):
@@ -386,6 +397,8 @@ class AntigravityCLIAdapter(HarnessAdapter):
         tools: list[str] | None = None,
         cwd: Path | None = None,
         effort: str | None = None,
+        mode: str | None = None,
+        conversation_id: str | None = None,
     ) -> HarnessInvocationResult:
         del max_budget_usd, tools, effort
         binary = self._find_binary()
@@ -415,6 +428,8 @@ class AntigravityCLIAdapter(HarnessAdapter):
             prompt_text,
             "--model",
             model,
+            *(["--mode", mode] if mode is not None else []),
+            *(["--conversation", conversation_id] if conversation_id is not None else []),
             "--sandbox",
             "--disable-slash-commands",
             "--output-format",
@@ -443,9 +458,10 @@ class AntigravityCLIAdapter(HarnessAdapter):
             raise HarnessError(
                 f"Antigravity CLI returned empty output for role '{role}' "
                 "(check non-TTY stdout support or set `fallback: router`).",
-                usage={k: v for k, v in meta.items() if k != "used_model"},
+                usage={k: v for k, v in meta.items() if k not in ("used_model", "conversation_id")},
             )
 
+        meta.pop("conversation_id", None)
         used_model = str(meta.pop("used_model", model))
         return HarnessInvocationResult(
             text=text.strip(),
@@ -457,6 +473,68 @@ class AntigravityCLIAdapter(HarnessAdapter):
             exit_code=rc,
             **meta,
         )
+
+    async def run_chat_turn(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        cwd: Path,
+        conversation_id: str | None = None,
+        mode: str = "accept-edits",
+        timeout_seconds: float = 300.0,
+        auth: str | None = None,
+        sandbox: bool = True,
+    ) -> tuple[str, str | None, HarnessInvocationResult]:
+        """Run one interactive chat turn through `agy -p`, preserving `--conversation`."""
+        binary = self._find_binary()
+        if not binary:
+            raise HarnessUnavailableError("Antigravity CLI (`agy`) is not installed on PATH.")
+
+        version = await self._version(binary)
+        env = _antigravity_env(auth)
+        args = [
+            binary,
+            "-p",
+            prompt_text,
+            "--model",
+            model,
+            "--mode",
+            mode,
+            *(["--conversation", conversation_id] if conversation_id else []),
+            *(["--sandbox"] if sandbox else []),
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{max(1, int(timeout_seconds))}s",
+        ]
+        started = time.monotonic()
+        rc, out, err = await _run_agy(
+            args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        if rc != 0:
+            raise _agy_failure(role="chat_driver", rc=rc, stdout=out, stderr=err)
+
+        text, meta = _parse_agy_output(out, requested_model=model)
+        if not text.strip():
+            raise HarnessError(
+                "Antigravity CLI returned empty output for chat turn.",
+                usage={k: v for k, v in meta.items() if k not in ("used_model", "conversation_id")},
+            )
+        next_conv = meta.pop("conversation_id", conversation_id)
+        used_model = str(meta.pop("used_model", model))
+        invocation = HarnessInvocationResult(
+            text=text.strip(),
+            used_model=used_model,
+            harness="agy",
+            harness_version=version,
+            auth_mode=_agy_auth_mode(env),
+            elapsed_ms=elapsed_ms,
+            exit_code=rc,
+            **meta,
+        )
+        return text.strip(), str(next_conv) if next_conv else None, invocation
 
     async def run_workspace_task(
         self,

@@ -1,0 +1,122 @@
+"""Catch Esc / Ctrl+C while a chat turn or build runs, when no prompt is reading the keyboard."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from typing import Any
+
+from prompt_toolkit.input import Input, create_input
+from prompt_toolkit.key_binding import KeyPress
+from prompt_toolkit.keys import Keys
+
+InterruptFn = Callable[[str], None]  # receives "esc" or "ctrl-c"
+
+# A lone Esc stays in the vt100 parser until flushed, because it may start an escape sequence
+# (arrow keys etc.). prompt_toolkit's own default wait is about half a second; this is shorter.
+_ESC_FLUSH_SECONDS = 0.08
+
+
+class InterruptWatcher:
+    """Put the terminal in raw mode and call `on_interrupt` when Esc or Ctrl+C is pressed.
+
+    Without this, keys pressed while Atlas is working are only echoed by the terminal (Esc shows
+    as `^[`) and never reach Atlas. Printable keys typed meanwhile are kept and can pre-fill the
+    next prompt. Use `paused()` around anything that reads the keyboard itself (approvals,
+    clarifying questions).
+    """
+
+    def __init__(self, on_interrupt: InterruptFn, *, enabled: bool | None = None) -> None:
+        self._on_interrupt = on_interrupt
+        self.enabled = sys.stdin.isatty() if enabled is None else enabled
+        self._input: Input | None = None
+        self._raw: AbstractContextManager[None] | None = None
+        self._attached: AbstractContextManager[None] | None = None
+        self._flush_handle: asyncio.TimerHandle | None = None
+        self.typed_ahead = ""
+
+    @property
+    def active(self) -> bool:
+        return self._input is not None
+
+    def start(self) -> None:
+        if not self.enabled or self._input is not None:
+            return
+        try:
+            inp = create_input()
+            raw = inp.raw_mode()
+            raw.__enter__()
+        except Exception:
+            # No usable terminal: Ctrl+C still arrives as SIGINT and is handled there.
+            self.enabled = False
+            return
+        try:
+            attached = inp.attach(self._keys_ready)
+            attached.__enter__()
+        except Exception:
+            with contextlib.suppress(Exception):
+                raw.__exit__(None, None, None)
+            self.enabled = False
+            return
+        self._input, self._raw, self._attached = inp, raw, attached
+
+    def stop(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        if self._input is None:
+            return
+        if self._attached is not None:
+            with contextlib.suppress(Exception):
+                self._attached.__exit__(None, None, None)
+        if self._raw is not None:
+            with contextlib.suppress(Exception):
+                self._raw.__exit__(None, None, None)
+        self._input = self._raw = self._attached = None
+
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        """Hand the keyboard back (cooked mode) for a prompt, then resume watching."""
+        was_active = self.active
+        self.stop()
+        try:
+            yield
+        finally:
+            if was_active:
+                self.start()
+
+    def take_typed_ahead(self) -> str:
+        text, self.typed_ahead = self.typed_ahead, ""
+        return text
+
+    # -- key handling -------------------------------------------------------------------
+
+    def _keys_ready(self) -> None:
+        if self._input is None:
+            return
+        self.handle_keys(self._input.read_keys())
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+        self._flush_handle = asyncio.get_running_loop().call_later(
+            _ESC_FLUSH_SECONDS, self._flush
+        )
+
+    def _flush(self) -> None:
+        self._flush_handle = None
+        if self._input is not None:
+            self.handle_keys(self._input.flush_keys())
+
+    def handle_keys(self, keys: list[KeyPress] | list[Any]) -> None:
+        for kp in keys:
+            key = kp.key
+            if key == Keys.Escape:
+                self._on_interrupt("esc")
+            elif key == Keys.ControlC:
+                self._on_interrupt("ctrl-c")
+            elif key == Keys.ControlH:  # Backspace
+                self.typed_ahead = self.typed_ahead[:-1]
+            elif not isinstance(key, Keys) and len(kp.data) == 1 and kp.data.isprintable():
+                self.typed_ahead += kp.data

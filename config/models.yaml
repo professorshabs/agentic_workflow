@@ -2,7 +2,7 @@
 # Primary models route through OpenRouter (OPENROUTER_API_KEY) with direct
 # Google Gemini API (GEMINI_API_KEY) fallbacks. Local Ollama models use `ollama_chat/`.
 roles:
-  parser: [openrouter/google/gemini-4-hydrogen]
+  parser: [openrouter/google/gemini-4-neon]
   researcher:
     - openrouter/google/gemini-4-neon
   judge: [openrouter/anthropic/claude-opus-5.5]
@@ -10,18 +10,18 @@ roles:
   # Default builder uses OpenRouter (OPENROUTER_API_KEY).
   # Alternatives for lower-cost or local builds:
   #   - Local Gemma 4 via Ollama (local CLI only; set OLLAMA_API_BASE): [ollama_chat/gemma4:26b]
-  builder: [openrouter/google/gemini-4-hydrogen]
+  builder: [openrouter/google/gemini-4-neon]
   fixer: [openrouter/anthropic/claude-sonnet-5.5]
 
 # Fallbacks are applied after the requested model. Add credentials for every
 # provider you intend to use.
 role_fallbacks:
-  parser: [gemini/gemini-4-hydrogen, gemini/gemini-3.8-flash]
-  researcher: [gemini/gemini-4-neon, gemini/gemini-4-hydrogen]
+  parser: [gemini/gemini-4-neon, gemini/gemini-3.8-flash]
+  researcher: [gemini/gemini-4-neon]
   judge: [openrouter/anthropic/claude-opus-5, gemini/gemini-4-neon]
-  e2e: [openrouter/google/gemini-4-neon, openrouter/google/gemini-4-hydrogen, gemini/gemini-4-neon]
-  builder: [gemini/gemini-4-hydrogen, gemini/gemma-4-31b-it]
-  fixer: [openrouter/google/gemini-4-hydrogen, gemini/gemini-4-hydrogen]
+  e2e: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
+  builder: [gemini/gemini-4-neon, gemini/gemma-4-31b-it]
+  fixer: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
 
 # Last-resort fallbacks if a role has no specific fallback configured.
 fallbacks: []

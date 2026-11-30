@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from atlas import __version__
 from atlas.changes import changed_specs
 from atlas.harnesses import run_doctor
+from atlas.local_bootstrap import ensure_local_brain, stop_local_brain
 from atlas.local_models import (
     DEFAULT_LM_STUDIO_URL,
     DEFAULT_OLLAMA_URL,
@@ -126,11 +127,81 @@ def _verify_app_dir(from_run: Path | None) -> Path:
     return Path("app")
 
 
+async def _confirm_on_tty(message: str) -> bool:
+    """Yes/no question for terminal runs (e.g. before unloading a model Atlas didn't load)."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        answer = await asyncio.to_thread(input, f"{message} [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(prog="atlas")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        help="resume the most recent interactive chat session for this folder",
+    )
+    parser.add_argument(
+        "-r",
+        "--resume",
+        dest="resume",
+        nargs="?",
+        const="__PICK__",
+        default=None,
+        help="resume an interactive chat session by UUID (or pick interactively)",
+    )
+    parser.add_argument(
+        "--conversation",
+        dest="conversation_id",
+        default=None,
+        help="alias for --resume <session-id>",
+    )
+    parser.add_argument(
+        "--model",
+        dest="chat_model",
+        default=None,
+        help="chat driver (gemma, sonnet, opus, neon-medium, neon-high, or OpenRouter model)",
+    )
+    parser.add_argument(
+        "--config",
+        dest="top_config",
+        type=Path,
+        default=None,
+        help="config path for interactive chat mode",
+    )
+    parser.add_argument(
+        "--no-local-start",
+        dest="top_no_local_start",
+        action="store_true",
+        help="skip automatic LM Studio / Ollama startup in chat mode",
+    )
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        dest="one_shot_prompt",
+        default=None,
+        help="run a single non-interactive DIY prompt and exit",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    chat_parser = sub.add_parser(
+        "chat", help="start or resume an interactive DIY chat & spec-build session"
+    )
+    chat_parser.add_argument("--model", dest="chat_model", default=None)
+    chat_parser.add_argument("--config", type=Path, default=None)
+    chat_parser.add_argument("--no-local-start", action="store_true")
+    chat_parser.add_argument("-c", "--continue", dest="continue_last", action="store_true")
+    chat_parser.add_argument("-r", "--resume", nargs="?", const="__PICK__", default=None)
+    chat_parser.add_argument("--conversation", dest="conversation_id", default=None)
+    chat_parser.add_argument("-p", "--prompt", dest="one_shot_prompt", default=None)
 
     plan_parser = sub.add_parser("plan", help="specification -> research -> plan")
     plan_parser.add_argument("spec", type=Path)
@@ -184,6 +255,11 @@ def main() -> None:
         type=str,
         default=None,
         help="override explicit local model for workspace builder",
+    )
+    build_parser.add_argument(
+        "--no-local-start",
+        action="store_true",
+        help="skip automatic LM Studio / Ollama startup before building",
     )
     build_parser.add_argument(
         "--from-run",
@@ -259,6 +335,12 @@ def main() -> None:
         "--all", action="store_true", help="every recorded run, from the project ledger"
     )
     tokens_parser.add_argument("--ledger", type=Path, default=Path(DEFAULT_LEDGER))
+    tokens_parser.add_argument(
+        "--session",
+        type=str,
+        default=None,
+        help="show token usage for an interactive chat session UUID",
+    )
 
     changes_parser = sub.add_parser(
         "changed-specs", help="list specs added or changed between two commits (used by CI)"
@@ -289,7 +371,14 @@ def main() -> None:
     detect_parser.add_argument("--config", type=Path, default=None)
     detect_parser.add_argument("--local-model", type=str, default=None)
     detect_parser.add_argument("--no-smoke-check", action="store_true")
+    detect_parser.add_argument(
+        "--ensure", action="store_true", help="auto-start LM Studio or Ollama"
+    )
     detect_parser.add_argument("--json", action="store_true")
+
+    sub.add_parser(
+        "stop-local", help="stop or unload any local model server started by Atlas"
+    )
 
     args = parser.parse_args()
     verbose = bool(getattr(args, "verbose", False))
@@ -344,7 +433,57 @@ def main() -> None:
         logging.getLogger("atlas").setLevel(logging.INFO)
 
     try:
-        if args.cmd == "plan":
+        has_chat_flags = bool(
+            getattr(args, "continue_last", False)
+            or getattr(args, "resume", None) is not None
+            or getattr(args, "conversation_id", None) is not None
+            or getattr(args, "one_shot_prompt", None) is not None
+            or getattr(args, "chat_model", None) is not None
+        )
+        if args.cmd == "chat" or args.cmd is None:
+            if args.cmd is None and not has_chat_flags and not (
+                sys.stdin.isatty() and sys.stdout.isatty()
+            ):
+                parser.print_help()
+                sys.exit(2)
+            from atlas.tui import run_headless_prompt, run_tui
+
+            resume_target = getattr(args, "resume", None) or getattr(
+                args, "conversation_id", None
+            )
+            cfg_arg = getattr(args, "config", None) or getattr(args, "top_config", None)
+            no_local = bool(
+                getattr(args, "no_local_start", False)
+                or getattr(args, "top_no_local_start", False)
+            )
+            one_shot = getattr(args, "one_shot_prompt", None)
+            if one_shot is not None:
+                code = run_headless_prompt(
+                    one_shot,
+                    config_path=cfg_arg,
+                    driver=getattr(args, "chat_model", None),
+                    resume_id=resume_target,
+                    continue_last=bool(getattr(args, "continue_last", False)),
+                    no_local_start=no_local,
+                )
+            else:
+                try:
+                    code = run_tui(
+                        config_path=cfg_arg,
+                        driver=getattr(args, "chat_model", None),
+                        resume_id=resume_target,
+                        continue_last=bool(getattr(args, "continue_last", False)),
+                        no_local_start=no_local,
+                    )
+                except KeyboardInterrupt:
+                    # Ctrl+C before the chat loop is up (e.g. during local start-up).
+                    print(file=sys.stderr)
+                    code = 130
+            sys.exit(code)
+        elif args.cmd == "stop-local":
+            for msg in asyncio.run(stop_local_brain()):
+                print(msg)
+        elif args.cmd == "plan":
             interactive_clarify = (
                 sys.stdin.isatty() if args.clarify is None else bool(args.clarify)
             )
@@ -377,6 +516,31 @@ def main() -> None:
                 sys.stdin.isatty() if args.clarify is None else bool(args.clarify)
             )
             clarification_answers = load_answers_file(args.answers) if args.answers else None
+            if (
+                sys.stdin.isatty()
+                and sys.stdout.isatty()
+                and not getattr(args, "no_local_start", False)
+            ):
+                try:
+                    boot_router = ModelRouter(args.config)
+                    bcfg = boot_router.backend_for("builder")
+                    lb_cfg = boot_router.chat_config().get("local_bootstrap") or {}
+                    lb_enabled = (
+                        bool(lb_cfg.get("enabled", True))
+                        if isinstance(lb_cfg, dict)
+                        else True
+                    )
+                    if bcfg.get("type") == "local_harness" and lb_enabled:
+                        asyncio.run(
+                            ensure_local_brain(
+                                bcfg,
+                                lb_cfg if isinstance(lb_cfg, dict) else None,
+                                on_status=lambda m: print(m, file=sys.stderr),
+                                confirm_unload_fn=_confirm_on_tty,
+                            )
+                        )
+                except Exception as exc:
+                    logger.debug("Local bootstrap preflight skipped: %s", exc)
             with _live_ui(args, show_ui):
                 out = asyncio.run(
                     run_build(
@@ -470,6 +634,23 @@ def main() -> None:
                         print(chk.stderr or chk.stdout)
             if not passed:
                 sys.exit(1)
+        elif args.cmd == "tokens" and args.session:
+            from atlas.tui.session import SessionStore
+
+            meta, _ = SessionStore().load_session(args.session)
+            if args.json:
+                print(meta.model_dump_json(indent=2))
+            else:
+                print(f"Session: {meta.session_id} ({meta.driver})")
+                print(
+                    f"Tokens: {meta.total_tokens} total "
+                    f"(prompt={meta.prompt_tokens}, completion={meta.completion_tokens}, "
+                    f"calls={meta.total_calls})"
+                )
+                if meta.cost_usd is not None:
+                    print(f"Billed cost: ${meta.cost_usd:.6f}")
+                if meta.api_cost_usd is not None:
+                    print(f"API-equivalent est.: ~${meta.api_cost_usd:.4f}")
         elif args.cmd == "tokens" and args.all:
             entries = read_ledger(args.ledger)
             if args.json:
@@ -520,6 +701,23 @@ def main() -> None:
         elif args.cmd == "detect-local":
             router = ModelRouter(args.config)
             builder_cfg = router.backend_for("builder")
+            if getattr(args, "ensure", False):
+                boot = asyncio.run(
+                    ensure_local_brain(
+                        builder_cfg,
+                        router.chat_config().get("local_bootstrap"),
+                        require_smoke_check=not args.no_smoke_check,
+                        on_status=None if args.json else print,
+                        confirm_unload_fn=None if args.json else _confirm_on_tty,
+                    )
+                )
+                if args.json:
+                    print(boot.model_dump_json(indent=2))
+                elif not boot.ready:
+                    print(boot.reason)
+                if not boot.ready:
+                    sys.exit(1)
+                return
             explicit = args.local_model or builder_cfg.get("local_model")
             providers = builder_cfg.get("local_providers") or {
                 "ollama": DEFAULT_OLLAMA_URL,

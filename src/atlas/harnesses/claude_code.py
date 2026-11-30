@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import time
@@ -87,6 +88,11 @@ async def _run_cli(
         raise HarnessError(
             f"Claude Code CLI timed out after {timeout_seconds:.0f}s."
         ) from None
+    except asyncio.CancelledError:
+        # A cancelled run (Esc / Ctrl+C in chat) must not leave `claude` editing files.
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     return (
         proc.returncode or 0,
         stdout_b.decode("utf-8", errors="replace"),
@@ -569,3 +575,90 @@ class ClaudeCodeAdapter(HarnessAdapter):
             **usage,
         )
         return build_result, invocation
+
+    async def run_chat_turn(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        cwd: Path,
+        session_id: str | None = None,
+        tools: list[str] | None = None,
+        permission_mode: str = "acceptEdits",
+        sandbox: bool = True,
+        timeout_seconds: float = 300.0,
+        auth: str | None = None,
+        max_budget_usd: float | None = None,
+        effort: str | None = None,
+    ) -> tuple[str, str | None, HarnessInvocationResult]:
+        """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`."""
+        if effort is not None and effort not in ALLOWED_EFFORT_LEVELS:
+            raise ValueError(
+                f"Unsupported Claude Code effort level '{effort}'; expected one of "
+                f"{sorted(ALLOWED_EFFORT_LEVELS)}"
+            )
+        binary = self._find_binary()
+        if not binary:
+            raise HarnessUnavailableError("Claude Code CLI (`claude`) is not installed on PATH.")
+
+        env = _claude_env(auth)
+        auth_mode = _resolved_auth_mode(auth, env)
+        version = await self._version(binary, env)
+        selected_tools = list(tools) if tools is not None else list(ALLOWED_WORKSPACE_TOOLS)
+        disallowed = [t for t in selected_tools if t not in set(ALLOWED_WORKSPACE_TOOLS)]
+        if disallowed:
+            raise ValueError(f"ClaudeCodeAdapter.run_chat_turn disallowed tools: {disallowed}")
+
+        args = [
+            binary,
+            "-p",
+            "--model",
+            model,
+            *(["--effort", effort] if effort is not None else []),
+            *(["--resume", session_id] if session_id else []),
+            "--output-format",
+            "json",
+            "--permission-mode",
+            permission_mode,
+            *(["--restricted"] if sandbox else []),
+            "--tools",
+            ",".join(selected_tools),
+        ]
+        if max_budget_usd is not None:
+            args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
+
+        started = time.monotonic()
+        rc, out, err = await _run_cli(
+            args,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            cwd=cwd.resolve(),
+            input_text=prompt_text,
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+
+        envelope = _parse_envelope(out)
+        if rc != 0 or (envelope is not None and envelope.get("is_error") is True):
+            raise _claude_failure(
+                role="chat_driver", rc=rc, stdout=out, stderr=err, auth_mode=auth_mode
+            )
+
+        text, usage = _extract_claude_text_and_usage(out, auth_mode=auth_mode)
+        if not text.strip():
+            raise HarnessError("Claude Code returned empty output for chat turn.", usage=usage)
+        next_sid = (
+            str(envelope["session_id"])
+            if isinstance(envelope, dict) and isinstance(envelope.get("session_id"), str)
+            else session_id
+        )
+        invocation = HarnessInvocationResult(
+            text=text.strip(),
+            used_model=model,
+            harness=self.provider,
+            harness_version=version,
+            auth_mode=auth_mode,
+            elapsed_ms=elapsed_ms,
+            exit_code=rc,
+            **usage,
+        )
+        return text.strip(), next_sid, invocation

@@ -1,5 +1,11 @@
 name: CD (Docker to GHCR)
 
+# A verified product is published in two steps (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.9):
+#   1. publish-docker: `atlas deploy-check` (Dockerfile hygiene + build-context secret scan),
+#      build, smoke-run the image with no network, then push ONLY the commit-SHA tag.
+#   2. promote-latest: waits for approval in the `production` environment (add required
+#      reviewers under Settings -> Environments), then moves `:latest` to that exact image.
+
 on:
   workflow_call:
     inputs:
@@ -12,9 +18,14 @@ on:
         required: true
         type: string
       image_tag:
-        description: "Docker image tag (in addition to git short SHA)"
+        description: "Extra tag moved after approval (in addition to the git short SHA)"
         required: false
         default: "latest"
+        type: string
+      smoke_args:
+        description: "Arguments for the smoke run of a CLI image (services are probed on /health)"
+        required: false
+        default: "--help"
         type: string
 
 concurrency:
@@ -28,7 +39,11 @@ permissions:
 jobs:
   publish-docker:
     runs-on: ubuntu-latest
-    environment: production
+    outputs:
+      image: ${{ steps.detect.outputs.image }}
+      short_sha: ${{ steps.detect.outputs.short_sha }}
+      tag: ${{ steps.detect.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Download verified product artifact
         uses: actions/download-artifact@v4
@@ -36,7 +51,20 @@ jobs:
           name: ${{ inputs.artifact_name }}
           path: product
 
-      - name: Detect product and prepare Dockerfile
+      - uses: actions/checkout@v4
+        with:
+          path: atlas-src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: atlas-src/pyproject.toml
+
+      - name: Install Atlas (for deploy-check)
+        run: pip install -e ./atlas-src
+
+      - name: Locate product and image name
         id: detect
         env:
           APP_SLUG: ${{ inputs.app_slug }}
@@ -63,71 +91,79 @@ jobs:
             PRODUCT_DIR="product"
           fi
 
-          if [ ! -d "$PRODUCT_DIR" ] || ! find "$PRODUCT_DIR" -mindepth 1 ! -name 'run-report.md' | grep -q .; then
-            echo "No built product files found in artifact." >&2
+          if [ ! -f "${PRODUCT_DIR}/Dockerfile" ]; then
+            echo "::error::No Dockerfile in the product. Atlas no longer generates a placeholder image; the product contract requires a Dockerfile for runnable apps." >&2
             exit 1
           fi
 
           IMAGE="ghcr.io/$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')/${APP_SLUG}"
-          SHORT_SHA="${COMMIT_SHA:0:7}"
-
-          if [ -f "${PRODUCT_DIR}/Dockerfile" ]; then
-            DOCKERFILE_PATH="${PRODUCT_DIR}/Dockerfile"
-          elif [ -f "${PRODUCT_DIR}/pyproject.toml" ] || [ -f "${PRODUCT_DIR}/requirements.txt" ] || find "$PRODUCT_DIR" -maxdepth 3 -name '*.py' | grep -q .; then
-            DOCKERFILE_PATH="/tmp/atlas.Dockerfile"
-            cat > "$DOCKERFILE_PATH" <<'EOF'
-          FROM python:3.12-slim
-          WORKDIR /app
-          COPY . /app
-          RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi && \
-              if [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi
-          CMD ["python", "--version"]
-          EOF
-          elif [ -f "${PRODUCT_DIR}/package.json" ]; then
-            DOCKERFILE_PATH="/tmp/atlas.Dockerfile"
-            cat > "$DOCKERFILE_PATH" <<'EOF'
-          FROM node:20-slim
-          WORKDIR /app
-          COPY . /app
-          RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
-          CMD ["npm", "start"]
-          EOF
-          else
-            echo "No Dockerfile or supported Python/Node files found to containerize." >&2
-            exit 1
-          fi
-
           {
             echo "product_dir=$PRODUCT_DIR"
             echo "image=$IMAGE"
             echo "tag=$TAG"
-            echo "short_sha=$SHORT_SHA"
-            echo "dockerfile=$DOCKERFILE_PATH"
+            echo "short_sha=${COMMIT_SHA:0:7}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push Docker image to GHCR
+      - name: Deploy check, build and smoke-run the image
+        env:
+          PRODUCT_DIR: ${{ steps.detect.outputs.product_dir }}
+          IMAGE: ${{ steps.detect.outputs.image }}
+          SHORT_SHA: ${{ steps.detect.outputs.short_sha }}
+          SMOKE_ARGS: ${{ inputs.smoke_args }}
+        run: |
+          read -r -a SMOKE <<< "${SMOKE_ARGS:---help}"
+          FLAGS=()
+          for arg in "${SMOKE[@]}"; do FLAGS+=(--smoke-arg "$arg"); done
+          atlas deploy-check "$PRODUCT_DIR" --build --image "${IMAGE}:${SHORT_SHA}" "${FLAGS[@]}"
+
+      - name: Push the commit-SHA tag only
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
           GH_ACTOR: ${{ github.actor }}
-          PRODUCT_DIR: ${{ steps.detect.outputs.product_dir }}
           IMAGE: ${{ steps.detect.outputs.image }}
-          TAG: ${{ steps.detect.outputs.tag }}
           SHORT_SHA: ${{ steps.detect.outputs.short_sha }}
-          DOCKERFILE_PATH: ${{ steps.detect.outputs.dockerfile }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
-          docker build -f "$DOCKERFILE_PATH" -t "${IMAGE}:${SHORT_SHA}" -t "${IMAGE}:${TAG}" "$PRODUCT_DIR"
           docker push "${IMAGE}:${SHORT_SHA}"
-          docker push "${IMAGE}:${TAG}"
-
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${SHORT_SHA}")
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           {
-            echo "## Docker Image Published"
+            echo "## Docker image published (waiting for approval to move the release tag)"
             echo ""
             echo "- \`${IMAGE}:${SHORT_SHA}\`"
-            echo "- \`${IMAGE}:${TAG}\`"
+            echo "- digest: \`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-latest:
+    needs: publish-docker
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Move the release tag to the approved image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          IMAGE: ${{ needs.publish-docker.outputs.image }}
+          SHORT_SHA: ${{ needs.publish-docker.outputs.short_sha }}
+          TAG: ${{ needs.publish-docker.outputs.tag }}
+          DIGEST: ${{ needs.publish-docker.outputs.digest }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+          docker pull "${IMAGE}:${SHORT_SHA}"
+          PULLED=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${SHORT_SHA}")
+          if [ -n "$DIGEST" ] && [ "$PULLED" != "$DIGEST" ]; then
+            echo "::error::${IMAGE}:${SHORT_SHA} changed since it was checked ($PULLED != $DIGEST)." >&2
+            exit 1
+          fi
+          docker tag "${IMAGE}:${SHORT_SHA}" "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:${TAG}"
+          {
+            echo "## Release tag moved"
+            echo ""
+            echo "- \`${IMAGE}:${TAG}\` -> \`${PULLED}\`"
             echo ""
             echo "\`\`\`bash"
             echo "docker pull ${IMAGE}:${TAG}"
-            echo "docker run --rm ${IMAGE}:${TAG}"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"

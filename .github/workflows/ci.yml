@@ -2,6 +2,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   workflow_call:
     inputs:
       ref:
@@ -28,7 +30,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: mypy src/ --ignore-missing-imports
-      - run: pytest
+      # Floor = today's line coverage (84%); raise it as tests catch up (plan target: 90%).
+      - run: pytest --cov=atlas --cov-report=term-missing:skip-covered --cov-fail-under=84
       - run: pip install pip-audit && pip-audit
 
   verify-app:

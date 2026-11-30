@@ -216,9 +216,25 @@ def test_cd_workflow_structure_and_guards():
     assert cd["permissions"]["packages"] == "write"
 
     publish = cd["jobs"]["publish-docker"]
-    assert publish["environment"] == "production"
     assert publish["steps"][0]["uses"] == "actions/download-artifact@v4"
-    for step in publish["steps"]:
-        run_script = step.get("run")
-        if run_script:
-            assert "${{" not in run_script
+    promote = cd["jobs"]["promote-latest"]
+    # Only the approved job may move the release tag; it needs the checked image first.
+    assert promote["environment"] == "production"
+    assert promote["needs"] == "publish-docker"
+    assert "environment" not in publish
+    for job in (publish, promote):
+        for step in job["steps"]:
+            run_script = step.get("run")
+            if run_script:
+                assert "${{" not in run_script
+
+    publish_runs = "\n".join(step.get("run", "") for step in publish["steps"])
+    # Deploy check (hygiene, secret scan, build + smoke run) gates the push.
+    assert "atlas deploy-check" in publish_runs and "--build" in publish_runs
+    assert publish_runs.index("atlas deploy-check") < publish_runs.index("docker push")
+    # No placeholder image, and only the SHA tag is pushed before approval.
+    assert "python --version" not in publish_runs
+    assert 'docker push "${IMAGE}:${SHORT_SHA}"' in publish_runs
+    assert "${TAG}" not in publish_runs.split("docker push", 1)[1].split("\n", 1)[0]
+    promote_runs = "\n".join(step.get("run", "") for step in promote["steps"])
+    assert 'docker push "${IMAGE}:${TAG}"' in promote_runs

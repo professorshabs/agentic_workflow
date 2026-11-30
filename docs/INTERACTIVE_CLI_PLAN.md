@@ -13,9 +13,9 @@ Add an interactive terminal experience to Atlas, in the style of Claude Code and
 1. **Build:** Give Atlas a Markdown spec (a file under `specs/`, or a description that Sonnet turns into one) and run the existing build, verification and reporting pipeline.
 2. **Chat / DIY:** Talk to Atlas in the terminal and have it work in the current folder. On launch, Atlas automatically checks and starts **either LM Studio first or Ollama second (never both)** so local Gemma 4 12B is warm and ready. On hard problems, Sonnet and Neon Medium advise in parallel (consolidated cleanly for Gemma). When Gemma still can't finish, the task moves to the Sonnet and Neon Medium harnesses, as the build's offload does today.
 
-Keep **Atlas** as the temporary command and product name. The pixel-art mark below (an arch holding a globe) is the interim logo; the final name and logo live in one `branding.py` module so they can be swapped later without touching CLI logic.
+Atlas uses the official **Lungisi** logo (`docs/assets/lungisi-logo.png`, with the `atlas` CLI command kept for compatibility). Brand constants and the terminal emblem live in one `branding.py` module so they can be adjusted in one place without touching CLI logic.
 
-![Interim Atlas logo](assets/atlas-interim-logo.png)
+![Official Lungisi logo](assets/lungisi-logo.png)
 
 ## Decisions
 
@@ -120,7 +120,7 @@ Spec: specs/example-app.md → app/example-app/ · config/harness.yaml
 Start the Atlas build? [Y/n]
 ```
 
-The logo is drawn from a small hand-made text constant (half-block characters, 4 rows) in `src/atlas/tui/branding.py`, with a plain `ATLAS` fallback for `NO_COLOR` or dumb terminals. `assets/atlas-interim-logo.png` stays as the visual brand reference; nothing decodes the PNG at runtime.
+The logo is drawn from a 5-row Rich half-block text constant in `src/atlas/tui/branding.py` (acacia tree in a golden globe crest), with an ASCII tree + `LUNGISI` fallback for `NO_COLOR` or dumb terminals. `docs/assets/lungisi-logo.png` stays as the high-resolution brand asset; nothing decodes the PNG at runtime.
 
 ## Local brain preflight & auto-start (`LM Studio` $\rightarrow$ `Ollama`, never both)
 
@@ -341,7 +341,7 @@ Sessions are discovered by scanning `~/.atlas/sessions/*/` (no shared index file
 ## Implementation phases
 
 1. **Local Brain Bootstrapper (`local_bootstrap.py`) & `atlas stop-local`:** LM Studio-first (`~/.lmstudio/bin/lms` + `PATH`, ask-before-unload guard, `-c 49152 --ttl 1800`) $\rightarrow$ Ollama fallback (`OLLAMA_CONTEXT_LENGTH=64000 OLLAMA_KEEP_ALIVE=15m ollama serve`), exclusive one-server guard, `~/.atlas/runtime.json` PID/log tracking, and `local_openai` smoke test on this Mac.
-2. **TUI Shell, Branding & Sessions:** `rich` + `prompt_toolkit` in `pyproject.toml`, `src/atlas/tui/branding.py` (interim 4-row ANSI pixel logo + easy rebrand constants), bare `atlas` / `atlas chat` / `-c` / `--resume` / `--conversation` dispatch, `~/.atlas/sessions/<uuid>/`, `/history off`, `/compact`, `/clear`, `/tokens`, and `Esc`/`Ctrl+C` handling.
+2. **TUI Shell, Branding & Sessions:** `rich` + `prompt_toolkit` in `pyproject.toml`, `src/atlas/tui/branding.py` (5-row ANSI Lungisi crest logo + easy rebrand constants), bare `atlas` / `atlas chat` / `-c` / `--resume` / `--conversation` dispatch, `~/.atlas/sessions/<uuid>/`, `/history off`, `/compact`, `/clear`, `/tokens`, and `Esc`/`Ctrl+C` handling.
 3. **Spec Writer & `/build` Bridge:** `@specs/` and slug resolution, Sonnet structured spec writer with `specs/TEMPLATE.md` validation and no-overwrite check, `/spec` and `/build`, `config/harness.yaml` default in chat, worker-thread `run_build` with queue-backed `ask_fn` + clean cancel, inline `RunEventBus` progress, and ledger recording.
 4. **Shared Gemma 4 DIY Driver & Approvals:** Extract shared workspace tool loop from `local_openai.py` with `workspace_root`, diff/command approval prompts, `glob`/`grep` search tools, and credential-file deny rules.
 5. **Parallel Supervision, Harness Hand-off & `/model` Switcher:** Read-only parallel `Sonnet || Neon Medium` (`--tools Read,Grep,Glob` and `--mode plan --sandbox` + hash check), Neon Medium consolidation (always), failure-signal escalation ladder, scratch-worktree hand-off (`Sonnet` $\rightarrow$ `Neon Medium` with diff approval), opt-in OpenRouter gate, and `/model` driver switching.

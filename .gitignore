@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 .DS_Store
 .env
 .env.*
@@ -16,3 +18,6 @@ app/*
 dist/
 build/
 *.egg-info/
+# Local clarification answers (personal data) and agent worktrees stay out of git.
+answers.json
+.worktrees/

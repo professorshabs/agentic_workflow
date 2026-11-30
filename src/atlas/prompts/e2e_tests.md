@@ -11,6 +11,8 @@ Given the parsed specification, optional raw specification, user clarifications,
 4. Every path in `files` MUST be a test path (for example `tests/test_e2e_product.py`). Do NOT include application source files in `E2ETestSuite`.
 5. Always produce offline black-box E2E tests with `"verifiable": true` whenever feasible (use mocks/fakes/local sockets for local endpoints). Only set `"verifiable": false` with a clear `"unverifiable_reason"` (and `"files": []`) when the end product genuinely cannot be verified offline (for example external proprietary hardware or live third-party SaaS).
 6. Keep generated test code concise and DRY (use helper functions or `@pytest.mark.parametrize` rather than repeating boilerplate for every requirement) so the full JSON output stays compact even on 20+ requirement specs.
+7. Every test must be able to fail. Before writing each test, name the product bug that would make it fail. Use hand-written literal expectations (never values computed by the code under test), assert observable results (stdout, exit code, HTTP payload, files written), and never write `assert True`, empty tests or unconditional skips. Atlas runs your suite once with no product built: it must fail then.
+8. When `REVIEW FOCUS` is given, add a test for each edge case that can be checked offline.
 
 Return ONLY JSON matching this schema:
 {

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,60 @@ def _resolved_auth_mode(auth: str | None, env: dict[str, str]) -> AuthMode:
     if mode == "oauth_token" or env.get("CLAUDE_CODE_OAUTH_TOKEN"):
         return "oauth_token"
     return "subscription"
+
+
+logger = logging.getLogger("atlas.harnesses.claude_code")
+
+# Pipeline role calls (judge, e2e, fixer, supervisor, builder offload) run with
+# `--safe-mode` when the installed CLI has it: it turns off CLAUDE.md files (the Atlas
+# repo's own agent instructions sit above every `app/<spec>/`), installed plugins, hooks,
+# skills and MCP servers, while subscription login keeps working. Interactive chat turns
+# are not isolated: there the user's own project setup is wanted.
+SAFE_MODE_FLAG = "--safe-mode"
+_SAFE_MODE_SUPPORT: dict[str, bool] = {}
+
+
+async def _supports_safe_mode(binary: str, env: dict[str, str]) -> bool:
+    """Return whether `binary --help` lists `--safe-mode` (cached per binary path)."""
+    if binary in _SAFE_MODE_SUPPORT:
+        return _SAFE_MODE_SUPPORT[binary]
+    supported = False
+    try:
+        # Probe in an empty folder so nothing in the caller's directory is touched.
+        with tempfile.TemporaryDirectory(prefix="atlas-claude-help-") as tmp:
+            proc = await asyncio.create_subprocess_exec(
+                binary,
+                "--help",
+                cwd=tmp,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                out_b = b""
+            supported = SAFE_MODE_FLAG in out_b.decode("utf-8", errors="replace")
+    except OSError:
+        supported = False
+    if not supported:
+        logger.warning(
+            "Claude Code at %s has no %s: role calls may read CLAUDE.md files above the "
+            "product folder and your installed plugins/hooks. Update Claude Code.",
+            binary,
+            SAFE_MODE_FLAG,
+        )
+    _SAFE_MODE_SUPPORT[binary] = supported
+    return supported
+
+
+async def role_isolation_args(binary: str, env: dict[str, str]) -> list[str]:
+    """Flags that keep a pipeline role call free of the user's ambient Claude Code setup."""
+    return [SAFE_MODE_FLAG] if await _supports_safe_mode(binary, env) else []
 
 
 async def _run_cli(
@@ -433,6 +489,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         args = [
             binary,
             "-p",
+            *await role_isolation_args(binary, env),
             "--model",
             model,
             *(["--effort", effort] if effort is not None else []),
@@ -518,6 +575,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         args = [
             binary,
             "-p",
+            *await role_isolation_args(binary, env),
             "--model",
             model,
             *(["--effort", effort] if effort is not None else []),

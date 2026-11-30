@@ -162,6 +162,23 @@ backends:
         timeout_seconds: 420
         fallback: router
         router_model: openrouter/google/gemini-4-neon
+    # One tier up for a failure that survived a round, and for the last round: Claude Opus
+    # (read-only `claude`, subscription), OpenRouter only if `claude` errors.
+    escalate:
+      type: harness
+      provider: claude_code
+      model: opus
+      read_only: true
+      auth: subscription
+      max_budget_usd: 3.00
+      timeout_seconds: 420
+      fallback: router
+      router_model: openrouter/anthropic/claude-opus-5.5
+
+# Product history and fix-loop limits (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.5-3.6).
+pipeline:
+  product_history: true              # git history inside app/<spec>/: a commit per build and fix round
+  stuck_after_rounds: 2              # same failure in 2 rounds in a row -> escalate once, then stop
 
 skills:
   sources:
@@ -215,6 +232,8 @@ verification:
   require_requirement_tests: true
   require_product_contract: true
   require_e2e_tests: true
+  e2e_red_check: true                # new E2E tests must compile and must fail before the build
+  test_hygiene: true                 # fail skipped, empty or constant-only product tests
 
 chat:
   driver: gemma                    # gemma | sonnet | opus | neon-medium | neon-high | <openrouter-id>
@@ -237,3 +256,13 @@ chat:
     repeat_failure: 2
     idle_seconds: 120
     request_timeout_seconds: 600
+
+knowledge:
+  qdrant_url: http://localhost:6333
+  qdrant_collections: [knowledge_base, ee_playbooks__active]
+  embedding_model: gemini-embedding-2-preview
+  embedding_dim: 768
+  brain_path: ~/Documents/brain/open_brain
+  auto_context: true
+  max_results: 5
+  timeout_seconds: 15

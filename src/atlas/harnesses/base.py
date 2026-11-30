@@ -132,9 +132,17 @@ def scoped_subprocess_env(
 
 
 def _find_git_root(path: Path) -> Path | None:
+    """Nearest enclosing repository, skipping product histories Atlas created itself.
+
+    Products keep their own git history (`pipeline/fixloop.py`); the escape guard must still
+    watch the repository around them, or a builder could write outside its folder unseen.
+    """
     cur = path.resolve()
     for candidate in (cur, *cur.parents):
-        if (candidate / ".git").exists():
+        git_dir = candidate / ".git"
+        if git_dir.exists():
+            if (git_dir / "atlas-product-repo").is_file():
+                continue
             return candidate
     return None
 

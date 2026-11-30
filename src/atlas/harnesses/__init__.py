@@ -114,6 +114,8 @@ async def run_doctor(
         for entry in cfg.get("rotate") or []:
             if isinstance(entry, dict):
                 _collect_backend_deps(entry)
+        if isinstance(cfg.get("escalate"), dict):
+            _collect_backend_deps(cfg["escalate"])
 
     if not backends:
         cloud_providers.add("openrouter")
@@ -135,7 +137,13 @@ async def run_doctor(
 
     for provider, auth_cfg in sorted(harness_configs, key=lambda item: (item[0], item[1] or "")):
         status = await get_harness_adapter(provider).check_auth(auth=auth_cfg)
-        checks.append(status.model_dump(mode="json"))
+        status_dump = status.model_dump(mode="json")
+        if provider == "claude_code" and status.available and status.binary_path:
+            from .claude_code import _claude_env, role_isolation_args
+
+            flags = await role_isolation_args(status.binary_path, _claude_env(auth_cfg))
+            status_dump["role_isolation"] = " ".join(flags) or None
+        checks.append(status_dump)
         if not (status.available and status.authenticated):
             all_ok = False
 

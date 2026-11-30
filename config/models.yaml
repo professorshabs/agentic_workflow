@@ -53,7 +53,34 @@ limits:
   max_total_tokens: null
   max_cost_usd: 2.0  # Per-run USD safety cap; set to null for unlimited
 
+# The fixer's stronger model for a failure that survived a round, and for the last round.
+backends:
+  fixer:
+    type: openrouter
+    escalate:
+      type: openrouter
+      model: openrouter/anthropic/claude-opus-5.5
+
+# Product history and fix-loop limits (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.5-3.6).
+pipeline:
+  product_history: true   # git history inside app/<spec>/: a commit per build and fix round
+  stuck_after_rounds: 2   # same failure in 2 rounds in a row -> escalate once, then stop
+
 verification:
   # Fail verification (and send it to the fixer) when a functional requirement from the
   # parsed spec has no test file mentioning its ID, e.g. "R002".
   require_requirement_tests: true
+  # New E2E tests (when generated) must compile and must fail before the product exists.
+  e2e_red_check: true
+  # Fail verification on unconditionally skipped, empty or constant-only product tests.
+  test_hygiene: true
+
+knowledge:
+  qdrant_url: http://localhost:6333
+  qdrant_collections: [knowledge_base, ee_playbooks__active]
+  embedding_model: gemini-embedding-2-preview
+  embedding_dim: 768
+  brain_path: ~/Documents/brain/open_brain
+  auto_context: true
+  max_results: 5
+  timeout_seconds: 15

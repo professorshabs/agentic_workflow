@@ -39,6 +39,7 @@ from atlas.schemas import (
     Plan,
     Review,
     ReviewerVerdict,
+    ReviewFinding,
     SupervisorOutput,
     VerificationRound,
     WorkspaceBuildResult,
@@ -328,6 +329,16 @@ def _format_e2e_contract(
     )
 
 
+def _plan_payload(plan: Plan, decisions_payload: list[dict[str, Any]]) -> dict[str, Any]:
+    """Decisions and tasks, plus the plan's Global Constraints and Review Focus when present."""
+    payload: dict[str, Any] = {"decisions": decisions_payload, "tasks": plan.tasks}
+    if plan.global_constraints:
+        payload["global_constraints"] = plan.global_constraints
+    if plan.review_focus:
+        payload["review_focus"] = plan.review_focus
+    return payload
+
+
 def _format_compact_spec(spec: ParsedSpec) -> str:
     payload = {
         "summary": spec.summary,
@@ -370,7 +381,7 @@ async def build_app(
         ]
         parts.append(
             "ENGINEERING PLAN DECISIONS & TASKS:\n"
-            + json.dumps({"decisions": decisions_payload, "tasks": plan.tasks}, indent=2)
+            + json.dumps(_plan_payload(plan, decisions_payload), indent=2)
         )
     if e2e_suite is not None:
         parts.append(_format_e2e_contract(e2e_suite))
@@ -386,13 +397,25 @@ async def build_app(
     return generated
 
 
+def fixer_escalation_available(router: ModelRouter) -> bool:
+    """Whether `backends.fixer.escalate` names a stronger fixer for stuck failures."""
+    entry = router.backend_for("fixer").get("escalate")
+    return isinstance(entry, (dict, str)) and bool(entry)
+
+
 def fixer_target_for_round(
-    router: ModelRouter, fix_round: int
+    router: ModelRouter, fix_round: int, *, escalate: bool = False
 ) -> tuple[str, dict[str, Any] | None, str]:
-    """Return `(fallback_model, backend_override, display_label)` for `fix_round` (1-based)."""
+    """Return `(fallback_model, backend_override, display_label)` for `fix_round` (1-based).
+
+    With `escalate`, the round uses `backends.fixer.escalate` (one model tier up) instead of
+    the rotation.
+    """
     bcfg = router.backend_for("fixer")
     rotate = bcfg.get("rotate")
     default_fb = _resolve_model(router, "fixer", ("builder", "judge"))
+    if escalate and fixer_escalation_available(router):
+        rotate = [bcfg["escalate"]]
     if isinstance(rotate, list) and rotate:
         entry = rotate[(max(1, fix_round) - 1) % len(rotate)]
         if isinstance(entry, dict):
@@ -411,9 +434,9 @@ def fixer_target_for_round(
     return default_fb, None, role_target_label(router, "fixer", fallback_model=default_fb)
 
 
-def fixer_model_for_round(router: ModelRouter, fix_round: int) -> str:
+def fixer_model_for_round(router: ModelRouter, fix_round: int, *, escalate: bool = False) -> str:
     """Display target or model string for `fix_round` (1-based)."""
-    return fixer_target_for_round(router, fix_round)[2]
+    return fixer_target_for_round(router, fix_round, escalate=escalate)[2]
 
 
 async def fix_app(
@@ -426,9 +449,15 @@ async def fix_app(
     fix_round: int = 1,
     previous_diagnoses: list[str] | None = None,
     protected_files: list[str] | None = None,
+    escalate: bool = False,
+    stuck_failures: list[str] | None = None,
 ) -> PatchResult:
     """Diagnose failing verification checks and generate file patches."""
-    model, backend_override, target = fixer_target_for_round(router, fix_round)
+    model, backend_override, target = (
+        fixer_target_for_round(router, fix_round, escalate=True)
+        if escalate
+        else fixer_target_for_round(router, fix_round)
+    )
 
     failing_checks = [
         {
@@ -455,6 +484,13 @@ async def fix_app(
     }
     if previous_diagnoses:
         payload["previous_diagnoses"] = previous_diagnoses
+    if stuck_failures:
+        payload["stuck_failures"] = stuck_failures
+    if escalate:
+        payload["escalation"] = (
+            "Prior attempt(s) did not resolve these failures. Re-derive the root cause from "
+            "scratch from the failing output; do not repeat an approach in previous_diagnoses."
+        )
     if protected_files:
         payload["protected_files"] = sorted(protected_files)
     if partial_files:
@@ -496,6 +532,11 @@ async def fix_app(
     return patch
 
 
+def patch_lacks_evidence(patch: PatchResult) -> bool:
+    """True when a fixer patched without naming the root cause and the evidence for it."""
+    return not (patch.root_cause.strip() and any(e.strip() for e in patch.evidence))
+
+
 def _merge_tagged_items(pairs: list[tuple[str, str]]) -> list[str]:
     """Deduplicate strings case-insensitively while tagging which reviewer(s) raised each."""
     ordered_keys: list[str] = []
@@ -516,6 +557,50 @@ def _merge_tagged_items(pairs: list[tuple[str, str]]) -> list[str]:
         f"[{', '.join(reviewers_by_key[k])}] {text_by_key[k]}"
         for k in ordered_keys
     ]
+
+
+def _regrade(finding: ReviewFinding) -> ReviewFinding:
+    """A finding tied to a requirement is at least Important, whatever the reviewer said."""
+    if finding.severity == "minor" and finding.requirement_id:
+        return finding.model_copy(update={"severity": "important"})
+    return finding
+
+
+def _verdict_from_output(
+    reviewer: str, model: str, harness: str, out: SupervisorOutput
+) -> ReviewerVerdict:
+    """Atlas, not the reviewer, decides what blocks: only Critical/Important findings do.
+
+    Minor findings are deferred to the report and never reopen the fix loop. A reviewer that
+    returns no graded findings (older prompt or model) keeps its own approve/reject verdict.
+    """
+    findings = [_regrade(f) for f in out.findings]
+    blocking = [f for f in findings if f.severity != "minor"]
+    minors = [f.label() for f in findings if f.severity == "minor"]
+    if findings:
+        approved = not blocking
+        issues = [f.label() for f in blocking]
+        plan_items = (
+            [] if approved else (out.improvement_plan or [f.fix or f.problem for f in blocking])
+        )
+    else:
+        approved = out.approved
+        issues = list(out.issues)
+        plan_items = list(out.improvement_plan)
+    return ReviewerVerdict(
+        reviewer=reviewer,
+        model=model,
+        harness=harness,
+        approved=approved,
+        summary=out.summary,
+        issues=issues,
+        improvement_plan=plan_items,
+        requirement_notes=out.requirement_notes,
+        findings=findings,
+        strengths=out.strengths,
+        declined_to_judge=out.declined_to_judge,
+        deferred_minors=minors,
+    )
 
 
 def merge_supervisor_reviews(
@@ -539,6 +624,8 @@ def merge_supervisor_reviews(
             improvement_plan=plan_items,
             requirement_notes=dict(only.requirement_notes),
             reviewers=[only],
+            deferred_minors=list(only.deferred_minors),
+            declined_to_judge=list(only.declined_to_judge),
         )
 
     approved = (
@@ -583,6 +670,12 @@ def merge_supervisor_reviews(
         improvement_plan=_merge_tagged_items(plan_pairs),
         requirement_notes=merged_notes,
         reviewers=list(verdicts),
+        deferred_minors=_merge_tagged_items(
+            [(v.reviewer, m) for v in verdicts for m in v.deferred_minors]
+        ),
+        declined_to_judge=_merge_tagged_items(
+            [(v.reviewer, d) for v in verdicts for d in v.declined_to_judge]
+        ),
     )
 
 
@@ -600,8 +693,15 @@ async def supervise_app(
     verification_round: VerificationRound,
     *,
     plan: Plan | None = None,
+    open_findings: list[str] | None = None,
+    fix_diff: str | None = None,
+    fix_diagnosis: str | None = None,
 ) -> Review:
-    """Run strictly read-only parallel Supervisor acceptance reviews inside `app_dir`."""
+    """Run strictly read-only parallel Supervisor acceptance reviews inside `app_dir`.
+
+    With `open_findings` (a re-review after a fix wave), reviewers judge only whether those
+    findings are resolved and whether the fix diff broke something, not the whole product.
+    """
     cfg = router.backend_for("supervisor")
     reviewers = router.supervisor_reviewers()
     mode = str(cfg.get("mode") or "unanimous")
@@ -620,6 +720,17 @@ async def supervise_app(
         "selected_tools": {d.requirement_id: d.pick for d in plan.decisions} if plan else {},
         "file_list": sorted(files_snapshot.keys()),
     }
+    if plan is not None and plan.review_focus:
+        base_req["review_focus"] = plan.review_focus
+    if plan is not None and plan.global_constraints:
+        base_req["global_constraints"] = plan.global_constraints
+    if open_findings:
+        base_req["review_scope"] = "re-review"
+        base_req["open_findings"] = open_findings
+        if fix_diagnosis:
+            base_req["fix_diagnosis"] = fix_diagnosis
+        if fix_diff:
+            base_req["fix_diff"] = fix_diff
     full_req = {**base_req, "current_files": files_snapshot}
 
     async def _run_one(rcfg: dict[str, Any]) -> ReviewerVerdict:
@@ -696,16 +807,7 @@ async def supervise_app(
                     use_harness=False,
                 )
                 return _finish_verdict(
-                    ReviewerVerdict(
-                        reviewer=reviewer_name,
-                        model=used_model,
-                        harness="openrouter",
-                        approved=out.approved,
-                        summary=out.summary,
-                        issues=out.issues,
-                        improvement_plan=out.improvement_plan,
-                        requirement_notes=out.requirement_notes,
-                    )
+                    _verdict_from_output(reviewer_name, used_model, "openrouter", out)
                 )
 
             repair_attempts = max(
@@ -784,16 +886,7 @@ async def supervise_app(
                 try:
                     out = SupervisorOutput.model_validate(extract_json_object(res.text))
                     return _finish_verdict(
-                        ReviewerVerdict(
-                            reviewer=reviewer_name,
-                            model=res.used_model,
-                            harness=res.harness,
-                            approved=out.approved,
-                            summary=out.summary,
-                            issues=out.issues,
-                            improvement_plan=out.improvement_plan,
-                            requirement_notes=out.requirement_notes,
-                        )
+                        _verdict_from_output(reviewer_name, res.used_model, res.harness, out)
                     )
                 except (ValidationError, ValueError) as exc:
                     last_parse_exc = exc
@@ -830,16 +923,7 @@ async def supervise_app(
             use_harness=False,
         )
         return _finish_verdict(
-            ReviewerVerdict(
-                reviewer=reviewer_name,
-                model=used_model,
-                harness=rtype,
-                approved=out.approved,
-                summary=out.summary,
-                issues=out.issues,
-                improvement_plan=out.improvement_plan,
-                requirement_notes=out.requirement_notes,
-            )
+            _verdict_from_output(reviewer_name, used_model, rtype, out)
         )
 
     outcomes = await asyncio.gather(*(_run_one(r) for r in reviewers), return_exceptions=True)
@@ -953,7 +1037,7 @@ def _build_workspace_prompt(
             ]
             parts.append(
                 "ENGINEERING PLAN DECISIONS & TASKS:\n"
-                + json.dumps({"decisions": decisions_payload, "tasks": plan.tasks}, indent=2)
+                + json.dumps(_plan_payload(plan, decisions_payload), indent=2)
             )
     if e2e_suite is not None:
         parts.append(

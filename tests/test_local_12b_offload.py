@@ -760,6 +760,10 @@ def test_every_harness_stage_falls_back_to_openrouter():
             if isinstance(entry, dict) and entry.get("type") == "harness":
                 assert entry.get("fallback") == "router", f"{role}.rotate[{idx}] missing fallback"
                 assert str(entry.get("router_model", "")).startswith("openrouter/")
+        escalate = cfg.get("escalate")
+        if isinstance(escalate, dict) and escalate.get("type") == "harness":
+            assert escalate.get("fallback") == "router", f"{role}.escalate missing fallback"
+            assert str(escalate.get("router_model", "")).startswith("openrouter/")
     for reviewer in router.supervisor_reviewers():
         if reviewer.get("type") == "harness":
             assert reviewer.get("fallback") == "router", reviewer["name"]
@@ -985,7 +989,12 @@ def test_shipped_e2e_uses_claude_code_sonnet_high(monkeypatch):
             "product_interface": "CLI: python main.py",
             "verifiable": True,
             "files": [
-                {"path": "tests/test_e2e_product.py", "content": "def test_ok(): assert True\n"}
+                {
+                    "path": "tests/test_e2e_product.py",
+                    # Fails until main.py exists: the shipped config runs the pre-build red check.
+                    "content": "from pathlib import Path\n\n\ndef test_ok():\n"
+                    "    assert Path('main.py').is_file()\n",
+                }
             ],
         }
     )

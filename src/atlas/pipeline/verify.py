@@ -529,6 +529,33 @@ _README_NAMES = {"readme.md", "readme.rst", "readme.txt", "readme"}
 _DEP_FILES = {"pyproject.toml", "requirements.txt", "package.json"}
 
 
+def _is_runnable_product(root: Path) -> bool:
+    """A CLI or service people run (so it needs a Dockerfile), not a library or static page."""
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+        if (data.get("project") or {}).get("scripts"):
+            return True
+    package_json = root / "package.json"
+    if package_json.is_file():
+        try:
+            pkg = json.loads(package_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pkg = {}
+        if isinstance(pkg, dict) and (
+            pkg.get("bin") or (isinstance(pkg.get("scripts"), dict) and pkg["scripts"].get("start"))
+        ):
+            return True
+    for path in _iter_source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if path.name == "__main__.py" and not _TEST_PATH_RE.search(rel):
+            return True
+    return False
+
+
 def check_product_contract(app_dir: Path) -> CheckResult:
     """Verify the built product is self-contained (README, deps, tests, no `import atlas`)."""
     started = time.monotonic()
@@ -539,6 +566,8 @@ def check_product_contract(app_dir: Path) -> CheckResult:
     has_deps = bool(top_names & _DEP_FILES)
 
     has_tests = False
+    runnable = _is_runnable_product(root)
+    has_dockerfile = "dockerfile" in top_names
     atlas_imports: list[str] = []
     for path in _iter_source_files(app_dir):
         rel = path.relative_to(root).as_posix()
@@ -561,6 +590,11 @@ def check_product_contract(app_dir: Path) -> CheckResult:
         )
     if not has_tests:
         issues.append("No test files found inside the product directory.")
+    if runnable and not has_dockerfile:
+        issues.append(
+            "Runnable app without a Dockerfile: add a minimal Dockerfile at the product root "
+            "(pinned slim base image, non-root USER) and a .dockerignore so it can be deployed."
+        )
     if atlas_imports:
         issues.append(
             "Product must stand on its own without importing Atlas: "
@@ -572,6 +606,8 @@ def check_product_contract(app_dir: Path) -> CheckResult:
         f"readme={has_readme}",
         f"deps={has_deps}",
         f"tests={has_tests}",
+        f"runnable={runnable}",
+        f"dockerfile={has_dockerfile}",
         f"atlas_imports={len(atlas_imports)}",
     ]
     return CheckResult(
@@ -666,6 +702,189 @@ def unconditional_skip_lines(path: str, text: str) -> list[int]:
             return found
         return [text.count("\n", 0, m.start()) + 1 for m in _E2E_SKIP_RE.finditer(text)]
     return [text.count("\n", 0, m.start()) + 1 for m in _JS_SKIP_RE.finditer(text)]
+
+
+_JS_TEST_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts")
+_JS_HYGIENE_SKIP_RE = re.compile(
+    r"\b(?:it|test|describe)\.skip\s*\(|(?<![\w.$])x(?:it|test|describe)\s*\(",
+    flags=re.MULTILINE,
+)
+_JS_TEST_CALL_RE = re.compile(r"(?<![\w.$])(?:it|test)\s*\(\s*(['\"`])", flags=re.MULTILINE)
+_JS_LITERAL = r"(?:true|false|null|undefined|-?\d+(?:\.\d+)?|'[^'\n]*'|\"[^\"\n]*\")"
+_JS_CONSTANT_ASSERT_RE = re.compile(
+    rf"^(?:assert(?:\.(?:ok|equal|strictEqual|deepEqual|deepStrictEqual))?\s*\(\s*{_JS_LITERAL}"
+    rf"(?:\s*,\s*{_JS_LITERAL})*\s*\)|expect\s*\(\s*{_JS_LITERAL}\s*\)\s*\.\s*"
+    rf"(?:toBe|toEqual|toStrictEqual|toBeTruthy|toBeFalsy|toBeNull|toBeDefined)\s*\(\s*"
+    rf"(?:{_JS_LITERAL})?\s*\))$"
+)
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    """True for expressions built only from literals (`True`, `1 == 1`, `not False`, ...)."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return _is_constant_expr(node.operand)
+    if isinstance(node, ast.BoolOp):
+        return all(_is_constant_expr(v) for v in node.values)
+    if isinstance(node, ast.Compare):
+        return _is_constant_expr(node.left) and all(_is_constant_expr(c) for c in node.comparators)
+    if isinstance(node, ast.BinOp):
+        return _is_constant_expr(node.left) and _is_constant_expr(node.right)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_constant_expr(e) for e in node.elts)
+    return False
+
+
+def _is_unittest_skip(node: ast.AST) -> bool:
+    target = node.func if isinstance(node, ast.Call) else node
+    return (
+        isinstance(target, ast.Attribute)
+        and target.attr == "skip"
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "unittest"
+    )
+
+
+def _python_hygiene_issues(text: str) -> list[tuple[int, str]]:
+    """(line, problem) for Python tests that can never fail; [] when the file doesn't parse."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    issues: list[tuple[int, str]] = []
+    for line in _unconditional_python_skips(text) or []:
+        issues.append((line, "unconditional skip"))
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test"):
+            continue
+        for deco in node.decorator_list:
+            if _is_unittest_skip(deco):
+                issues.append((deco.lineno, f"{node.name}: unconditional skip"))
+        body = list(node.body)
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]
+        meaningful = [
+            stmt
+            for stmt in body
+            if not isinstance(stmt, ast.Pass)
+            and not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+        ]
+        if not meaningful:
+            issues.append((node.lineno, f"{node.name}: empty test body"))
+        elif all(
+            isinstance(stmt, ast.Assert) and _is_constant_expr(stmt.test) for stmt in meaningful
+        ):
+            issues.append((node.lineno, f"{node.name}: constant-only assertion (cannot fail)"))
+    return sorted(set(issues))
+
+
+def _js_balanced_body(text: str, open_idx: int) -> str | None:
+    """Text between the `{` at `open_idx` and its matching `}` (strings skipped)."""
+    depth = 0
+    quote: str | None = None
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _js_hygiene_issues(text: str) -> list[tuple[int, str]]:
+    def line_of(idx: int) -> int:
+        return text.count("\n", 0, idx) + 1
+
+    issues = [(line_of(m.start()), "skipped test") for m in _JS_HYGIENE_SKIP_RE.finditer(text)]
+    for match in _JS_TEST_CALL_RE.finditer(text):
+        quote = match.group(1)
+        name_end = text.find(quote, match.end())
+        if name_end < 0:
+            continue
+        # The callback: first `=>` or `function` after the name, then its `{`.
+        rest = text[name_end + 1 : name_end + 400]
+        fn = re.match(
+            r"\s*,\s*(?:async\s*)?(?:function\s*\w*\s*\([^)]*\)|\([^)]*\)\s*=>|\w+\s*=>)\s*\{",
+            rest,
+        )
+        if fn is None:
+            continue
+        body = _js_balanced_body(text, name_end + 1 + fn.end() - 1)
+        if body is None:
+            continue
+        cleaned = re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.DOTALL)
+        statements = [s.strip() for s in re.split(r"[;\n]", cleaned) if s.strip()]
+        if not statements:
+            issues.append((line_of(match.start()), "empty test body"))
+        elif all(_JS_CONSTANT_ASSERT_RE.match(s) for s in statements):
+            issues.append((line_of(match.start()), "constant-only assertion (cannot fail)"))
+    return sorted(set(issues))
+
+
+def check_test_hygiene(app_dir: Path, *, exclude: Sequence[str] = ()) -> CheckResult:
+    """Fail on product tests that can never fail: unconditional skips, empty bodies, `assert True`.
+
+    Static and conservative: a skip inside a condition, or a constant assert next to real
+    code, passes. Files in `exclude` (the authoritative E2E files, which have their own
+    `e2e-product-tests` check and can't be edited by the fixer) are not inspected.
+    """
+    started = time.monotonic()
+    root = app_dir.resolve() if app_dir.is_dir() else app_dir
+    excluded = {normalize_rel_path(p).casefold() for p in exclude}
+    problems: list[str] = []
+    files_checked = 0
+    for path in sorted(_iter_source_files(app_dir)):
+        rel = path.relative_to(root).as_posix()
+        if not _TEST_PATH_RE.search(rel) or rel.casefold() in excluded:
+            continue
+        if path.suffix == ".py":
+            analyzer = _python_hygiene_issues
+        elif path.name.endswith(_JS_TEST_EXTS):
+            analyzer = _js_hygiene_issues
+        else:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        files_checked += 1
+        problems.extend(f"{rel}:{line}: {problem}" for line, problem in analyzer(text))
+    passed = not problems
+    stderr = "\n".join(problems)
+    if problems:
+        stderr += (
+            "\nEvery test must be able to fail: remove unconditional skips, and assert on the "
+            "product's real behavior (output, return value, exit code, files written)."
+        )
+    return CheckResult(
+        name="test-hygiene",
+        command="static test hygiene check (no skipped, empty or constant-only tests)",
+        passed=passed,
+        exit_code=0 if passed else 1,
+        duration_ms=round((time.monotonic() - started) * 1000, 1),
+        stdout=f"test_files={files_checked} problems={len(problems)}",
+        stderr=stderr,
+    )
 
 
 def normalize_rel_path(path: str) -> str:

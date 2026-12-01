@@ -820,7 +820,8 @@ def main() -> None:
             if not deploy_report["passed"]:
                 sys.exit(1)
         elif args.cmd == "doctor":
-            router = ModelRouter(args.config)
+            cfg_path = resolve_chat_config(args.config or getattr(args, "top_config", None))
+            router = ModelRouter(cfg_path)
             doctor_kwargs: dict[str, Any] = {"live": args.live}
             if args.conformance:
                 doctor_kwargs["conformance"] = True
@@ -869,6 +870,15 @@ def main() -> None:
                 if skills_info.get("configured"):
                     resolved = ", ".join(skills_info.get("resolved") or []) or "(none)"
                     print(f"Skills allowlist resolved: {resolved}")
+                term = report.get("terminal") or {}
+                if term:
+                    term_name = term.get("term_program") or term.get("term") or "unknown"
+                    print(
+                        f"Terminal: {term_name} · {term.get('color_depth')} · "
+                        f"clipboard={term.get('clipboard')} · editor={term.get('editor')}"
+                    )
+                    for hint in term.get("hints") or []:
+                        print(f"  hint: {hint}")
             if not report["healthy"]:
                 sys.exit(1)
         elif args.cmd == "detect-local":

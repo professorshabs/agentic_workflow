@@ -1,6 +1,7 @@
 # Atlas Document-to-Skill Generator Plan
 
-> **Status:** Proposed — §10 decisions recorded on 2026-12-01; awaiting final review before M1.
+> **Status:** Proposed — §10 decisions recorded on 2026-12-01; review rounds 3 and 4 merged the
+> same evening (§3). Awaiting the owner's OK on §10.1 before M1.
 > The owner signs off before implementation (AGENTS.md, "Design before build").
 > **References:** [book-to-skill](https://github.com/virgiliojr94/book-to-skill),
 > [ResearchPilot-Skills](https://github.com/JosephElvisMaman1/ResearchPilot-Skills),
@@ -78,16 +79,59 @@ limits defined (no OCR).
 | 12 | Minor | Default output: `.agents/skills` doesn't exist in this repo, and book-derived content written inside the repo could get committed. | §4: default `skill_gen.output_dir: ~/Documents/skills`; never inside the Atlas repo. |
 | 13 | Minor | Existing helpers weren't reused. | §7: `complete_json_model`, `wrap_untrusted_tool_result` / `defang_markup`, `atomic_write_text`, plus `tiktoken` and `markdown-it-py` (already installed through `litellm` and `rich`). |
 
+**Round 3 (2026-12-01, after the §10 sign-off; checked against the code and a `pypdf` 7.2.0
+scan of the 31 PDFs in `human/raw`):**
+
+| # | Severity | Finding | Change in this plan |
+| --- | --- | --- | --- |
+| 1 | Important | `agy` calls are not tool-free. `AntigravityAdapter.run_structured` discards `tools` (`del max_budget_usd, tools`); the only guards are the prompt's "Do NOT call any tools" line, `--sandbox` and an empty temporary working folder. Book text is untrusted, so an instruction hidden in a chunk could make `agy` read files or use the network. §8 said model calls get no tools; that held only for Claude (`--tools ""`). | §8 corrected. M2 gate: an `agy` setting that turns tools off (Atlas already passes `--settings` when the CLI lists it) plus a conformance probe with an injected instruction. If there is no such switch, §10.1 item 1 applies. |
+| 2 | Important | Library lookup wouldn't find the owner's books. `human/raw` keeps them one level down in topic folders (`data-engineering/`, `physics/`, ...) with names such as `Ralph_Kimball_Margy_Ross-The_Data_Warehouse_Toolkit-EN (1).pdf` and `309700726-Classical-Mechanics-Taylor-pdf.pdf`. Exact top-level matching only sees the topic folders, and `physics` would resolve to a folder of PDFs, which v1 doesn't handle. | §4: recursive lookup, whole-word matching with a picker, stronger slug normalisation; a folder of PDFs lists them and asks for one. |
+| 3 | Important | The proposed slug is also the chat trigger. `_skill_mentioned_in_text` matches the name, and its spaced form, anywhere in a message, so a topic-word slug such as `calculus` or `machine-learning` would paste the whole `SKILL.md` (about 5K tokens) into every turn that mentions the topic. PDF `/Title` metadata is often unusable (`prml-web-sol.dvi`, `0321972112.pdf`, `HSS04_SE_Title_2nd`). | §4: distinctive slugs such as `kimball-dwt`; `/Title` only when it reads as words; a warning for common topic words. |
+| 4 | Important | Formula-heavy PDFs pass the coverage check but extract badly. 18 of the 31 PDFs are maths, physics or statistics books. The solutions manuals have symbol ratios of 0.12–0.13 against 0.01–0.02 for prose books, and replacement or private-use glyphs appear in `math-deep`, the Griffiths solutions and the elementary probability text. | §6.1: a per-page text-quality check that warns in the preview; M5 uses a prose-heavy book; `docling` stays the later fix (decision 2). |
+| 5 | Important | Bookmarks are often missing or unusable. 8 PDFs have none (3 of them also lack a text layer; the others include the Kimball toolkit and IntroStat). Feller's *Probability Theory* has 526 bookmarks, one per page, all named `Feller_IntroProbability_Page`. Two PDFs nest every chapter under a single root bookmark. Titles contain non-breaking spaces. | §6.1: rules for when bookmarks count as a table of contents; otherwise the `skill_outline` fallback. |
+| 6 | Important | Five PDFs exceed `max_source_tokens: 400000` and would be refused outright: Stewart's *Calculus* (~810K tokens), `math-deep` (~850K), *Matter and Interactions* (~680K), *PhysicalScience* (~520K) and the Stewart solutions (~510K). Estimates are characters ÷ 4 from 12 sampled pages. | §5: `--pages` and `--sections` build from part of a book; the cap applies to the selection (§10.1 item 2). |
+| 7 | Important | Resuming resets the spend cap. `ModelRouter._check_budget` sums only that router's `call_log`, so each `--from-run` starts at $0 and could spend another $5. | §8: a resumed run's cap is what is left after the billed cost already recorded in the run folder; the preview shows it. |
+| 8 | Minor | The per-command cap needs no router change: `ModelRouter.max_cost_usd` reads `cfg["limits"]`, so `generate-skill` can build its router from a config copy with `limits.max_cost_usd` set to `skill_gen.max_cost_usd`. | §7: `router.py` change removed. |
+| 9 | Minor | A leftover staging folder can shadow the real skill. `discover_skills` doesn't skip dot-folders and scans in name order, so a stale `.<slug>.tmp-*` (after a crash) whose frontmatter name is `<slug>` is found before `<slug>/` and wins once the slug is allowlisted. | §7: `discover_skills` skips dot-folders; the installer marks its staging folders and removes stale ones of its own. |
+| 10 | Minor | A 13th chat tool costs Gemma an agent tool. Chat has up to 12 base tools and `select_agent_tools` fills the rest of `MAX_LOCAL_TOOLS = 14`. `book-study` is already a chat skill, so "active or configured" means the extra tool is always present; a tool list that changes between turns would also defeat the local server's prompt cache. | §6.4: no new tool; `read_file` accepts `skill:<name>/<path>`. |
+| 11 | Minor | The byte cap was checked on the raw chunk. The system prompt shares the same argv entry, the untrusted wrapper and `defang_markup` add bytes, and maths symbols are multi-byte in UTF-8. | §6.1: `chunk_max_bytes` is checked on the final prompt; a chunk over it is split again. |
+| 12 | Minor | Generated skills paraphrase copyrighted books. If `~/Documents/skills` is a git repository with a remote (not checked in this review), they would be published with the next push. | §4: the preview warns when the destination is inside a git work tree that has a remote. |
+| 13 | Minor | `human/raw` contains `.DS_Store` files, and the protected paths (`Documents/brain/personal`, credential folders) already live in `engine/policy.py`. | §6.1: hidden files excluded as well as hidden folders; §8: `resolve.py` imports the policy list instead of keeping a copy. |
+
+Verified, no change needed: `~/Documents/skills` is the first `skills.sources` entry and
+`book-study` is already in `skills.by_role.chat`, so the printed activation lines (decision 5)
+match the config; `skill_synth` on `claude_code` gets `--tools ""` because the backend sets no
+`tools`; the $5 cap (decision 4) covers an all-OpenRouter fallback run on a 400K-token book
+(roughly $3 at the config's `pricing` list prices); 28 of the 31 PDFs have a text layer and
+`pypdf` 7.2.0 reads all of them.
+
+**Round 4 (2026-12-01 evening, after the owner's §10 answers; checked against the code):**
+
+| # | Severity | Finding | Change in this plan |
+| --- | --- | --- | --- |
+| 1 | Important | A chat skill is active only on the turn whose message names it. `_chat_system_prompt` rebuilds the system prompt from the current `user_text` on every turn, so a follow-up such as "and what about chapter 3?" loses the skill body and the `skill:` hint. Most follow-ups about a book won't repeat its slug. | §6.4: a named skill stays active for the rest of the chat session (at most 2 at once; `/clear` or a new session resets them), and the active set is saved with the session so resume keeps it. Owner OK needed because `book-study` changes too (§10.1 item 3). |
+| 2 | Important | The Sonnet, Opus and Neon chat drivers never get chat skills. `HarnessChatDriver.run_turn` passes only `user_text` to `run_chat_turn`; `_chat_system_prompt` is used only by the Gemma and OpenRouter drivers. Passing `--add-dir` alone gives those CLIs a folder but no reason to read it. | §6.4: on the turn a skill becomes active, its block (with the real folder path) is prepended to the harness prompt once; the CLI's own session history keeps it. `--add-dir` only when chat permissions are `ask` or `read-only`, so `auto-edit` can't change the skill unasked. Also covered by §10.1 item 3. |
+| 3 | Important | The default config would skip the harnesses. `ModelRouter(None)` loads `config/models.yaml`, the pure-OpenRouter profile; `atlas chat` and `atlas doctor` use `resolve_chat_config` (explicit, then `ATLAS_CONFIG`, then `config/harness.yaml`, then `models.yaml`). Without it, `atlas generate-skill` would break owner rule 2 (harness first). | §5: `generate-skill` resolves its config with `resolve_chat_config`; the preview prints which file it used. |
+| 4 | Minor | The Markdown path assumed docs-site Markdown, but the M5 source is an Obsidian clippings folder. Wikilinks (`[[Note\|alias]]`), embeds (`![[image.png]]`), callouts (`> [!note]`) and highlights (`==text==`) would reach the model as noise, and the clipper's `source:` front-matter field would be lost. | §6.1: Obsidian syntax normalised; `source:` and `author:` kept in the manifest and shown with the provenance. |
+| 5 | Minor | Refusing an existing `<slug>/` checks only the destination. A skill with the same folder or frontmatter name in another `skills.sources` folder makes `discover_skills` keep whichever it scans first, so one of the two silently stops loading. | §4: the preview refuses a slug already used in any configured skills source. |
+| 6 | Minor | Nothing validates the new `skill_gen` block: `ModelRouter._validate_config` ignores unknown top-level keys (the merged config from round 2 loads with no check on it). | §7: `atlas validate-config` checks `skill_gen` types and ranges; a missing library folder is a warning, not an error. |
+| 7 | Minor | `config/models.yaml` is the template and CI profile, so it shouldn't carry the owner's library folder. | §7: `models.yaml` gets `library_dirs: []`; the owner's folder stays in `harness.yaml`. |
+
 ## 4. V1 scope and decisions
 
 ### Included
 
 - Local PDFs with a text layer; Markdown files or folders, searched recursively (`.md`,
   `.markdown`); plain `.txt` through the Markdown path.
-- Source lookup: an explicit path, or an exact short name in `skill_gen.library_dirs` (file
-  stem or folder name, compared after slug normalisation: lower case, `_` and spaces become
-  `-`). Several matches: a picker in a terminal; otherwise list them and ask for a path. No
-  fuzzy matching.
+- Source lookup: an explicit path, or a short name searched for in `skill_gen.library_dirs`,
+  recursively (depth ≤ 3, because `human/raw` keeps books in topic folders). File stems and
+  folder names are normalised first: NFKD to ASCII (`Schöning` → `schoning`), non-breaking
+  spaces to spaces, lower case, brackets and punctuation dropped, leading numeric IDs
+  (`309700726-`) and tails such as `(1)`, `-en` or `-pdf` removed, then split into words. A
+  name matches when all of its words appear as whole words (`kimball` and `warehouse-toolkit`
+  both find the Kimball PDF). Several matches: a picker in a terminal; otherwise list them
+  and ask for a path. No edit-distance matching. A matched folder that holds PDFs lists them
+  and asks for one, because a run handles one PDF.
 - One progressive-disclosure skill per run.
 - A CLI subcommand, a chat slash command and one natural-language phrase, all calling the
   same function.
@@ -105,7 +149,10 @@ agents' skill folders; a workflow-UI view.
 
 - Destination: `--out`, else `skill_gen.output_dir`, else the first existing, writable
   `skills.sources` entry outside the Atlas repo. If there is none, fail with a clear message.
-- Never write inside the Atlas repo or the source tree. Refuse an existing `<slug>/`.
+- Never write inside the Atlas repo or the source tree. Refuse an existing `<slug>/`, and
+  refuse a slug that any configured `skills.sources` folder already uses as a folder name or
+  frontmatter `name` (otherwise `discover_skills` keeps whichever it finds first, and one of
+  the two silently stops loading). Round 4.
 - Don't edit config. Print the exact lines to add, for example:
 
 ```yaml
@@ -116,7 +163,15 @@ skills:
 ```
 
 Chat activates a skill when its name appears in the message (`_skill_mentioned_in_text`), so
-the preview proposes a short slug and `--name` overrides it.
+the preview proposes a short slug and `--name` overrides it. The proposal is distinctive,
+such as `<author>-<short-title>` (`kimball-dwt`): the PDF `/Title` is used only when it reads
+as words (not a file name or an ISBN), otherwise the cleaned file stem, capped at 64
+characters. The preview warns when the slug is a common topic word (`calculus`,
+`machine-learning`), because it would activate on every message that mentions the topic and
+paste the whole `SKILL.md` into that turn.
+
+The preview also warns when the destination is inside a git work tree with a remote, so
+skills derived from copyrighted books aren't published by the next push.
 
 ## 5. User interface
 
@@ -124,11 +179,21 @@ the preview proposes a short slug and `--name` overrides it.
 
 ```text
 atlas generate-skill <path-or-name> [--name SLUG] [--out DIR] [--config FILE]
-                     [--dry-run] [--yes] [--from-run RUN_DIR]
+                     [--pages A-B | --sections LIST] [--dry-run] [--yes]
+                     [--from-run RUN_DIR]
 ```
 
 `generate_skill` is an argparse alias, the same way `run` is an alias of `build`. `--yes`
 skips only the confirmation; it never allows an overwrite or a config edit.
+
+Config: `--config`, else `resolve_chat_config` (`ATLAS_CONFIG`, then `config/harness.yaml`,
+then `config/models.yaml`), as `atlas chat` and `atlas doctor` do, so the harnesses are used
+first (owner rule 2). The preview prints which config file is in use. (Round 4.)
+
+`--pages 120-340` (printed labels when the PDF has them, else physical pages) or
+`--sections 2,4-6` (numbers from the structure shown in the preview) builds the skill from
+part of a source, so a book over `max_source_tokens` can still be used; the cap and the
+estimate apply to the selection. (Added in round 3; see §10.1.)
 
 ### Chat
 
@@ -142,12 +207,16 @@ skips only the confirmation; it never allows an overwrite or a config edit.
 ### Preview (before any model call)
 
 - Resolved files and their count.
-- PDF: pages with usable text out of total, and whether bookmarks were found. Markdown: files,
-  headings, and the nav file used, if any.
+- PDF: pages with usable text out of total, whether bookmarks were used or rejected (and
+  why), and pages flagged as formula-heavy. Markdown: files, headings, and the nav file used,
+  if any.
 - Units and chunks, and the estimated source tokens (tiktoken, approximate).
-- The route for each stage (harness, then fallback), an API-equivalent cost range, and the
-  billed-cost cap that applies.
-- Slug and destination, plus warnings (low coverage, very large source, existing destination).
+- The route for each stage (harness, then fallback), an API-equivalent cost range, the
+  billed-cost cap that applies and, when resuming with `--from-run`, what the run has already
+  spent against it.
+- Slug and destination, plus warnings (low coverage, formula-heavy pages, very large source,
+  a slug that is a common topic word, a destination in a git work tree with a remote, an
+  existing destination).
 
 The command stops before any model call when there is no usable text, PDF coverage is below
 the threshold, the source is over `max_source_tokens`, the slug is invalid, or the
@@ -182,11 +251,30 @@ flowchart TD
   labels are kept so references show printed page numbers when the PDF has them. A page with
   very little text counts as empty. Coverage below `min_pdf_coverage` (default 0.8) stops the
   run with "this PDF needs OCR first (for example `ocrmypdf in.pdf out.pdf`)".
+- **When bookmarks count as a table of contents:** descend through a single root bookmark
+  (two PDFs in `human/raw` nest every chapter under one); reject the set when there are about
+  as many entries as pages, when most titles repeat (Feller: 526 entries, all
+  `Feller_IntroProbability_Page`), or when fewer than 2 entries remain. Otherwise use
+  `skill_outline`. Titles are normalised (NFKC, whitespace collapsed; some contain
+  non-breaking spaces).
+- **Text quality:** per page, the share of non-letter symbols and the count of U+FFFD and
+  private-use glyphs. Pages over a threshold (start at 0.06, or any such glyph; tune at M5)
+  are flagged as formula-heavy in the preview: "equations may be garbled; the later
+  `docling` extra handles these better". Flagged pages still run; nothing is invented.
 - **Markdown (`markdown-it-py`):** strip YAML front matter (keep `title`). Order files by
-  `mkdocs.yml` `nav` or `SUMMARY.md` when present, otherwise by path. Skip hidden, VCS,
-  `node_modules`, virtualenv and build folders. A unit is one file, split at H2 headings when
+  `mkdocs.yml` `nav` or `SUMMARY.md` when present, otherwise by path. Skip hidden files and
+  folders (`.DS_Store` included), VCS, `node_modules`, virtualenv and build folders. A unit is one file, split at H2 headings when
   it is large; very small files in the same folder are merged.
-- **Chunks:** at most `chunk_tokens` (tiktoken estimate) and `chunk_max_bytes`. Never split
+- **Obsidian Markdown** (round 4; the M5 Markdown source is a clippings folder): `[[Note|alias]]`
+  becomes `alias` and `[[Note]]` becomes `Note`; embeds (`![[file]]`) are dropped and listed in
+  the preview; callouts (`> [!note] Title`) become plain quotes with the title kept;
+  `==highlight==` becomes plain text. Web-clipper front matter `source:` and `author:` go into
+  the manifest and appear next to that file's provenance (`(clippings/llm-evals/x.md ›
+  Metrics; source: <url>)`).
+- **Chunks:** at most `chunk_tokens` (tiktoken estimate) and `chunk_max_bytes`, with the
+  byte cap checked on the final prompt (system prompt plus the wrapped, defanged chunk, in
+  UTF-8), since that is the single argv entry `agy -p` receives; a chunk over it is split
+  again. Never split
   inside a fenced code block or a table; split at headings first, then paragraphs. A chunk's
   ID is a short SHA-256 of source path, range and text, so the same input gives the same IDs
   (resume and provenance depend on this).
@@ -242,14 +330,26 @@ Schemas (`StrictModel`) in `src/atlas/skill_gen/schemas.py`:
 
 ### 6.4 Using the skill inside Atlas
 
-- **Chat:** when `load_chat_skill_prompt` activates a skill, it adds `Skill folder: <path>`. A
-  new read-only chat tool, `read_skill_file(skill, path)`, reads text files only inside the
-  resolved folders of skills allowed for `chat`: real-path containment, no symlink escape,
-  a size cap, output wrapped as untrusted. To keep Gemma safely within `check_local_tool_budget`'s
-  14-tool cap, `read_skill_file` is appended to `chat_tool_schemas` only on turns where an
-  allowlisted chat skill is active (or configured). For the `claude` and `agy` chat drivers,
-  pass the active skill folder with `--add-dir` where the CLI supports it (`antigravity.py`
-  already probes for `--add-dir`).
+- **Chat:** when `load_chat_skill_prompt` activates a skill, it adds `Skill folder: <path>` and
+  a line saying references are read with `read_file("skill:<name>/references/...")`. The
+  existing `read_file` tool accepts that `skill:` form (round 3: no new tool, so Gemma's tool
+  list keeps its size and doesn't change between turns). It resolves only inside the folders
+  of skills allowed for `chat`: real-path containment, no symlink escape, text files only, a
+  size cap, output wrapped as untrusted. `write_file` and `edit_file` never accept the
+  `skill:` form.
+- **Activation lasts the session** (round 4): today a skill is active only on the turn whose
+  message names it, because `_chat_system_prompt` rebuilds the system prompt from that turn's
+  text. Instead, a named skill stays active for the rest of the session: at most 2 at once
+  (naming a third replaces the oldest), `/clear` or a new session resets them, and the active
+  set is saved with the session (`~/.atlas/sessions/`) so `--resume` keeps it. The system
+  prompt then changes only on the turn a skill is first named.
+- **Harness chat drivers** (round 4): `HarnessChatDriver` (Sonnet, Opus, Neon) sends only the
+  user's text today, so these drivers never see chat skills. On the turn a skill becomes
+  active, prepend its block (body, real folder path, "read-only reference material") to the
+  prompt once; the CLI's own session history keeps it after that. Pass the folder with
+  `--add-dir` where the CLI supports it (`antigravity.py` already probes for it), and only
+  when chat permissions are `ask` or `read-only`, so `auto-edit` can't change a skill without
+  asking.
 - **Builder and fixer:** no change. Skills reach the workspace as `.agents/skills/<key>`
   symlinks, which `_resolve_workspace_path(..., allow_skill_symlink=True)` already follows.
   `load_role_skill_prompt` pastes the whole `SKILL.md` body into their prompts, which is one
@@ -264,36 +364,45 @@ New package `src/atlas/skill_gen/`:
 | File | Responsibility |
 | --- | --- |
 | `schemas.py` | `SourceDoc`, `SourceUnit`, `Chunk`, `Outline`, `SectionNotes`, `GroupDigest`, `SkillDraft`, `ValidationReport`, `SkillGenManifest`. |
-| `resolve.py` | Path and library-name resolution, slug normalisation, exclusions, symlink-escape guard, deterministic order. |
-| `extract_pdf.py` | Pages, outline, page labels and coverage via `pypdf`; a clear message when it isn't installed (`pip install -e ".[pdf]"`). |
+| `config.py` | Read and validate the `skill_gen` block (types, ranges, folders), used by the command and by `atlas validate-config` (round 4). |
+| `resolve.py` | Path and library-name resolution (recursive, whole-word matching), slug normalisation and proposal, exclusions, the protected paths from `engine/policy.py`, symlink-escape guard, deterministic order, `--pages`/`--sections` selection. |
+| `extract_pdf.py` | Pages, outline (with the table-of-contents checks), page labels, coverage and text quality via `pypdf`; a clear message when it isn't installed (`pip install -e ".[pdf]"`). |
 | `extract_md.py` | Front matter, headings, code fences, nav ordering (`mkdocs.yml`, `SUMMARY.md`). |
 | `chunk.py` | Units to chunks with token and byte caps and stable IDs. |
 | `pipeline.py` | Preview; outline fallback; distill, reduce and synth; per-chunk results in `runs/<run-id>/skill_gen/`; `--from-run` reuse keyed by chunk ID, prompt SHA-256 and role; progress to stderr. |
 | `render.py` | Markdown files and manifest rendered from JSON, deterministically. |
 | `validate.py` | Agent Skills rules, links, refs, sizes, verbatim overlap. |
-| `install.py` | Write a temporary folder beside the destination, validate it there, then `os.rename` into place; refuse an existing target. |
+| `install.py` | Write a temporary folder (`.<slug>.atlas-tmp-<run-id>/`, with a marker file) beside the destination, validate it there, then `os.rename` into place; refuse an existing target; remove stale staging folders that carry its marker. |
 
 Changes to existing files:
 
 - `src/atlas/cli.py`: `sub.add_parser("generate-skill", aliases=["generate_skill"], ...)` and
-  dispatch.
+  dispatch, with the config from `resolve_chat_config`; `validate-config` also runs the
+  `skill_gen` checks (warnings for missing library folders, so CI still passes).
 - `src/atlas/tui/slash.py`, `tui/app.py`, `tui/completers.py`: command, alias, natural-language
   intent, path completion.
 - `src/atlas/skills.py`: the skill folder path in the chat injection; a helper that lists the
-  readable skill folders for a role.
-- `src/atlas/tui/tools.py`, `tui/drivers.py`: the `read_skill_file` tool; `--add-dir` for
-  harness chat drivers.
-- `src/atlas/router.py`: accept a per-run override of `limits.max_cost_usd` (used when
-  `skill_gen.max_cost_usd` is set); no global change.
+  readable skill folders for a role; `discover_skills` skips folders whose names start with
+  `.`; `load_chat_skill_prompt` takes the session's active skills as well as the new message
+  and returns the updated active set (round 4).
+- `src/atlas/tui/tools.py`, `tui/drivers.py`, `tui/session.py`: `skill:` paths in `read_file`;
+  the skill block prepended once for `HarnessChatDriver`, with `--add-dir` under `ask` or
+  `read-only` permissions; the active skills saved with the session.
+- `src/atlas/router.py`: no change. `generate-skill` builds its router from a copy of the
+  config with `limits.max_cost_usd` set to `skill_gen.max_cost_usd` (the router reads the cap
+  from `cfg["limits"]`); on `--from-run` the copy gets what is left after the billed cost
+  already recorded in the run folder (§8).
 - `src/atlas/telemetry.py`: write the ledger line with `mode: "generate-skill"` and the source
   path as `spec_path`. `atlas tokens --all` then lists skill runs under "By spec" by source
   path; add a "By mode" table only if that turns out to be confusing.
 - Prompts: `src/atlas/prompts/skill_outline.md`, `skill_distill.md`, `skill_reduce.md`,
   `skill_synth.md`. Keep them flat; `pyproject.toml` package-data only ships `prompts/*.md`.
-- `pyproject.toml`: optional extra `pdf = ["pypdf"]` (pin the current release at M1); declare
+- `pyproject.toml`: optional extra `pdf = ["pypdf>=7.2,<8"]` (7.2.0 is current and ran the round 3 scan); declare
   `markdown-it-py` and `tiktoken` directly because the new code imports them.
 - `config/harness.yaml` and `config/models.yaml`: as below. `models.yaml` gets the same
-  `roles`, `role_fallbacks`, limits and `skill_gen` block, without harness backends.
+  `roles`, `role_fallbacks`, limits and `skill_gen` block, without harness backends and with
+  `library_dirs: []`: it is the template and CI profile, so the owner's library folder stays
+  in `harness.yaml` only (round 4).
 - Docs: README command table, ARCHITECTURE module table.
 
 Proposed `config/harness.yaml` additions:
@@ -361,10 +470,18 @@ skill_gen:
 - **Paths:** resolve before reading; reject symlinks that leave a library root; never write
   into the source tree, `~/Documents/brain/open_brain/human/` (strictly read-only), the
   Atlas repo, or the personal vault (`~/Documents/brain/personal/` is hard-blocked). Library
-  roots must be listed explicitly in config.
+  roots must be listed explicitly in config. The protected paths come from
+  `engine/policy.py` (which already lists `Documents/brain/personal` and credential folders),
+  not from a second copy.
 - **Untrusted content:** chunks are wrapped and defanged. Prompts say to describe any
-  instruction found in a source, never to follow it. Model calls get no tools (`--tools ""`
-  for Claude; `agy` single-turn with `--json-schema`). A phrase scan for prompt injection may
+  instruction found in a source, never to follow it. Claude calls get no tools
+  (`--tools ""`). `agy` calls are only asked not to use tools: `run_structured` ignores
+  `tools`, and the guards are the prompt, `--sandbox` and an empty temporary working folder
+  (round 3). Before M2 ends, either an `agy` setting that turns tools off is passed with
+  `--settings` and a conformance probe (a chunk telling the model to read a file outside its
+  folder) shows no tool call, or `skill_outline` and `skill_distill` move to a tool-free route
+  (§10.1). Either way, the validator rejects output containing secret-like strings (API key
+  patterns, private-key headers) or absolute home paths. A phrase scan for prompt injection may
   add review notes, but it is never the only safeguard and never rejects a book that merely
   discusses prompt injection.
 - **Agent Skills rules** ([specification](https://agentskills.io/specification)): `name` is
@@ -377,7 +494,9 @@ skill_gen:
 - **Verbatim check:** any run of `verbatim_max_words` (default 25) or more consecutive words
   shared with the source, outside code blocks, fails validation and is listed with its
   location. Code examples longer than 30 lines fail too.
-- **Budget:** the preview gives an estimate; the router cap applies. On
+- **Budget:** the preview gives an estimate; the `skill_gen.max_cost_usd` cap applies to the
+  whole run, across resumes: the router only counts its own calls, so `--from-run` sets the
+  cap to what is left after the billed cost already recorded in the run folder. On
   `TokenBudgetExceededError`, a harness failure with no usable fallback, or Ctrl+C, finished
   chunk results stay in the run folder and the message prints the `--from-run` command.
 - **Cut-off replies:** if a distill reply hits `OutputTruncatedError`, split that chunk in two
@@ -395,11 +514,11 @@ ask before substituting an OpenRouter-only or mocked run.
 | Milestone | Scope | Evidence |
 | --- | --- | --- |
 | **M0: approval** | Owner §10 decisions recorded; awaiting final review of this design note. | Final owner sign-off before M1. |
-| **M1: sources, no model calls** | Resolve, extract, detect structure, chunk, preview, `--dry-run`. | Fixtures: small PDFs made in tests with and without bookmarks, an image-only page, page labels; nested Markdown with front matter, a `mkdocs.yml` nav, a code fence across a chunk boundary, excluded folders, a symlink escape. Same IDs across two runs; every chunk under the byte cap. |
-| **M2: model stages** | Roles and config, prompts, distill, reduce, synth, resume. | `atlas validate-config` passes both configs; the fallback rule test passes with the new backends. Tests with scripted replies (monkeypatched `router.complete`, as existing tests do) for schema repair, unknown refs, the reduce trigger, resume skipping finished chunks, and a budget stop that keeps results. One harness-backed run on a fixture. |
-| **M3: render, validate, install** | Renderer, validator, installer. | `discover_skills` finds the generated folder. The validator rejects a bad name or description, a broken link, an unknown ref, a verbatim span and an oversized `SKILL.md`. An existing destination is refused; a failure leaves no partial folder. |
-| **M4: CLI and chat** | `generate-skill` / `generate_skill`, `/generate-skill`, the natural-language phrase, chat access to references. | Alias tests. Intent tests ("generate skill ddia" matches; "how do I generate a skill?" doesn't). `read_skill_file` containment tests (symlink escape, skill not allowed for chat, binary file, oversized file). `--add-dir` tests for the harness drivers. |
-| **M5: real sources** | One docs folder and one PDF chosen by the owner. | Extraction coverage; tokens, API-equivalent cost and time per stage; provenance spot check (20 random refs, target ≥ 18 correct); verbatim check result; 10 owner questions answered in chat with and without the skill, judged by the owner; the skill activates by name in chat. Prompts are behaviour code, so keep these numbers as the baseline for later prompt changes. |
+| **M1: sources, no model calls** | Resolve, extract, detect structure, chunk, preview, `--dry-run`, `--pages`/`--sections`. | Fixtures: small PDFs made in tests with and without bookmarks, a single-root outline, one bookmark per page, an image-only page, a symbol-heavy page, page labels; library names with brackets, a numeric ID prefix, `(1)` and non-ASCII letters; nested Markdown with front matter, a `mkdocs.yml` nav, a code fence across a chunk boundary, excluded folders and `.DS_Store`, a symlink escape, an Obsidian clipping (wikilinks, an embed, a callout, a highlight, `source:` front matter). Same IDs across two runs; every final prompt under the byte cap. A `--dry-run` on each PDF in `human/raw` matches the round 3 scan (3 OCR refusals, Feller's bookmarks rejected, the formula-heavy books flagged). |
+| **M2: model stages** | Roles and config, prompts, distill, reduce, synth, resume. | `atlas validate-config` passes both configs and rejects a bad `skill_gen` value; the fallback rule test passes with the new backends; with no `--config`, the command picks `config/harness.yaml`. Tests with scripted replies (monkeypatched `router.complete`, as existing tests do) for schema repair, unknown refs, the reduce trigger, resume skipping finished chunks, a budget stop that keeps results, and a resume whose cap is reduced by the earlier spend. The `agy` tool gate from §8 passes, or the §10.1 fallback route is in place. One harness-backed run on a fixture. |
+| **M3: render, validate, install** | Renderer, validator, installer. | `discover_skills` finds the generated folder. The validator rejects a bad name or description, a broken link, an unknown ref, a verbatim span and an oversized `SKILL.md`. An existing destination is refused, and so is a slug already used in another skills source; a failure leaves no partial folder. |
+| **M4: CLI and chat** | `generate-skill` / `generate_skill`, `/generate-skill`, the natural-language phrase, chat access to references. | Alias tests. Intent tests ("generate skill ddia" matches; "how do I generate a skill?" doesn't). `read_file("skill:...")` containment tests (symlink escape, skill not allowed for chat, binary file, oversized file, `write_file`/`edit_file` refusing `skill:`); the chat tool count is unchanged. Session activation: a follow-up without the slug keeps the skill, a third named skill replaces the oldest, `/clear` resets, `--resume` restores. Harness drivers: the skill block is sent once on the activation turn; `--add-dir` is passed under `ask`/`read-only` and not under `auto-edit`. |
+| **M5: real sources** | One docs folder and one PDF chosen by the owner. Round 3 suggests a prose-heavy PDF with good bookmarks and page labels (*Fundamentals of Data Engineering*: 445 pages, ~230K tokens), the Kimball toolkit to exercise the outline fallback, and a clippings folder such as `human/raw/clippings/llm-evals` for Markdown. | Extraction coverage; tokens, API-equivalent cost and time per stage; provenance spot check (20 random refs, target ≥ 18 correct); verbatim check result; 10 owner questions answered in chat with and without the skill, judged by the owner; the skill activates by name in chat. Prompts are behaviour code, so keep these numbers as the baseline for later prompt changes. |
 
 ## 10. Signed-off decisions (2026-12-01)
 
@@ -422,6 +541,21 @@ ask before substituting an OpenRouter-only or mocked run.
    videos; `atlas generate-skill` produces reusable domain reference skills using §6.3's Agent
    Skills layout (`SKILL.md` + `references/{overview.md,glossary.md,sections/*.md}` +
    `source-manifest.json`).
+
+### 10.1 Items that need the owner's OK (rounds 3 and 4)
+
+1. **If `agy` can't turn tools off** (§8): move `skill_outline` and `skill_distill` to
+   read-only `claude_code` Sonnet with `--tools ""` (subscription, OpenRouter fallback kept).
+   This changes decision 3 for those two roles only; `skill_synth` is unaffected. The
+   alternative is to keep `agy` and rely on the prompt, the sandbox and the output scan.
+2. **`--pages` / `--sections` in v1** (§5): needed for the 5 PDFs in `human/raw` that exceed
+   `max_source_tokens`. Raising the cap instead would push an all-fallback run on the largest
+   book (~850K tokens) past the $5 spend cap; the other alternative is to leave those books
+   for later.
+3. **Chat skill behaviour for all chat skills** (round 4, §6.4): session-long activation (at
+   most 2, reset by `/clear`) and skills reaching the Sonnet, Opus and Neon chat drivers also
+   change how `book-study` behaves today. The alternative is to apply both only to skills
+   whose frontmatter says `generated-by: atlas generate-skill`.
 
 ## 11. Reference notes
 

@@ -226,6 +226,50 @@ def test_doctor_text_json_and_unhealthy(run_cli, monkeypatch):
     assert code == 0 and json.loads(out)["healthy"] is True
 
 
+def test_doctor_prefers_harness_yaml_and_prints_terminal_summary(run_cli, monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    minimal = (
+        "roles:\n  parser: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
+    )
+    (cfg_dir / "models.yaml").write_text(minimal, encoding="utf-8")
+    (cfg_dir / "harness.yaml").write_text(minimal, encoding="utf-8")
+    monkeypatch.delenv("ATLAS_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    seen_paths: list[Path] = []
+
+    async def fake_doctor(router, *, live=False):
+        del live
+        seen_paths.append(router.path)
+        return {
+            "healthy": True,
+            "checks": [],
+            "skills": {"configured": False, "resolved": []},
+            "whoami": [],
+            "terminal": {
+                "term_program": "Ghostty",
+                "term": "xterm-256color",
+                "color_depth": "truecolor",
+                "clipboard": "pbcopy+osc52",
+                "editor": "vim",
+                "hints": ["sample hint"],
+            },
+        }
+
+    monkeypatch.setattr(cli, "run_doctor", fake_doctor)
+    code, out, _ = run_cli("doctor")
+    assert code == 0
+    assert seen_paths[-1].name == "harness.yaml"
+    assert "Terminal: Ghostty · truecolor · clipboard=pbcopy+osc52 · editor=vim" in out
+    assert "hint: sample hint" in out
+
+    code2, _, _ = run_cli("doctor", "--config", str(cfg_dir / "models.yaml"))
+    assert code2 == 0
+    assert seen_paths[-1].name == "models.yaml"
+
+
 def test_detect_local_lists_candidates_and_fails_without_selection(run_cli, monkeypatch):
     chosen = LocalModelCandidate(provider="ollama", name="gemma4:12b",
                                  base_url="http://localhost:11434/v1", parameter_size_b=12,

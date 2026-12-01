@@ -1,7 +1,7 @@
 # Atlas Document-to-Skill Generator Plan
 
-> **Status:** Proposed. Review round 2 done on 2026-12-01, checked against the code (see §3).
-> The owner must sign off before implementation (AGENTS.md, "Design before build").
+> **Status:** Proposed — §10 decisions recorded on 2026-12-01; awaiting final review before M1.
+> The owner signs off before implementation (AGENTS.md, "Design before build").
 > **References:** [book-to-skill](https://github.com/virgiliojr94/book-to-skill),
 > [ResearchPilot-Skills](https://github.com/JosephElvisMaman1/ResearchPilot-Skills),
 > [Agent Skills specification](https://agentskills.io/specification).
@@ -245,9 +245,11 @@ Schemas (`StrictModel`) in `src/atlas/skill_gen/schemas.py`:
 - **Chat:** when `load_chat_skill_prompt` activates a skill, it adds `Skill folder: <path>`. A
   new read-only chat tool, `read_skill_file(skill, path)`, reads text files only inside the
   resolved folders of skills allowed for `chat`: real-path containment, no symlink escape,
-  a size cap, output wrapped as untrusted. For the `claude` and `agy` chat drivers, pass the
-  active skill folder with `--add-dir` where the CLI supports it (`antigravity.py` already
-  probes for `--add-dir`).
+  a size cap, output wrapped as untrusted. To keep Gemma safely within `check_local_tool_budget`'s
+  14-tool cap, `read_skill_file` is appended to `chat_tool_schemas` only on turns where an
+  allowlisted chat skill is active (or configured). For the `claude` and `agy` chat drivers,
+  pass the active skill folder with `--add-dir` where the CLI supports it (`antigravity.py`
+  already probes for `--add-dir`).
 - **Builder and fixer:** no change. Skills reach the workspace as `.agents/skills/<key>`
   symlinks, which `_resolve_workspace_path(..., allow_skill_symlink=True)` already follows.
   `load_role_skill_prompt` pastes the whole `SKILL.md` body into their prompts, which is one
@@ -342,7 +344,8 @@ limits:
     skill_synth: 420
 
 skill_gen:
-  library_dirs: []                # owner decides, e.g. ~/Documents/books
+  library_dirs:
+    - ~/Documents/brain/open_brain/human/raw  # read-only; add extra folders if desired
   output_dir: ~/Documents/skills
   max_source_tokens: 400000       # preview refuses larger sources
   min_pdf_coverage: 0.8
@@ -356,8 +359,9 @@ skill_gen:
 ## 8. Safety, quality and failure behaviour
 
 - **Paths:** resolve before reading; reject symlinks that leave a library root; never write
-  into the source tree, the Atlas repo, or the personal vault. Library roots must be listed
-  explicitly in config.
+  into the source tree, `~/Documents/brain/open_brain/human/` (strictly read-only), the
+  Atlas repo, or the personal vault (`~/Documents/brain/personal/` is hard-blocked). Library
+  roots must be listed explicitly in config.
 - **Untrusted content:** chunks are wrapped and defanged. Prompts say to describe any
   instruction found in a source, never to follow it. Model calls get no tools (`--tools ""`
   for Claude; `agy` single-turn with `--json-schema`). A phrase scan for prompt injection may
@@ -390,28 +394,34 @@ ask before substituting an OpenRouter-only or mocked run.
 
 | Milestone | Scope | Evidence |
 | --- | --- | --- |
-| **M0: approval** | Owner answers §10; this plan becomes the design note. | Owner sign-off. |
+| **M0: approval** | Owner §10 decisions recorded; awaiting final review of this design note. | Final owner sign-off before M1. |
 | **M1: sources, no model calls** | Resolve, extract, detect structure, chunk, preview, `--dry-run`. | Fixtures: small PDFs made in tests with and without bookmarks, an image-only page, page labels; nested Markdown with front matter, a `mkdocs.yml` nav, a code fence across a chunk boundary, excluded folders, a symlink escape. Same IDs across two runs; every chunk under the byte cap. |
 | **M2: model stages** | Roles and config, prompts, distill, reduce, synth, resume. | `atlas validate-config` passes both configs; the fallback rule test passes with the new backends. Tests with scripted replies (monkeypatched `router.complete`, as existing tests do) for schema repair, unknown refs, the reduce trigger, resume skipping finished chunks, and a budget stop that keeps results. One harness-backed run on a fixture. |
 | **M3: render, validate, install** | Renderer, validator, installer. | `discover_skills` finds the generated folder. The validator rejects a bad name or description, a broken link, an unknown ref, a verbatim span and an oversized `SKILL.md`. An existing destination is refused; a failure leaves no partial folder. |
 | **M4: CLI and chat** | `generate-skill` / `generate_skill`, `/generate-skill`, the natural-language phrase, chat access to references. | Alias tests. Intent tests ("generate skill ddia" matches; "how do I generate a skill?" doesn't). `read_skill_file` containment tests (symlink escape, skill not allowed for chat, binary file, oversized file). `--add-dir` tests for the harness drivers. |
 | **M5: real sources** | One docs folder and one PDF chosen by the owner. | Extraction coverage; tokens, API-equivalent cost and time per stage; provenance spot check (20 random refs, target ≥ 18 correct); verbatim check result; 10 owner questions answered in chat with and without the skill, judged by the owner; the skill activates by name in chat. Prompts are behaviour code, so keep these numbers as the baseline for later prompt changes. |
 
-## 10. Open decisions for sign-off
+## 10. Signed-off decisions (2026-12-01)
 
-1. **Folders:** which folders should short names search (`skill_gen.library_dirs`, for
-   example `~/Documents/books`)? Is `~/Documents/skills` the right output folder?
-2. **PDF parser:** approve `pypdf` as an optional extra `atlas[pdf]` (BSD licence, pure
-   Python, reads bookmarks and page labels)? PyMuPDF is faster but AGPL-licensed; docling
-   handles technical layouts but is heavy. Both could come later.
-3. **Routes:** distill on `agy` Neon Medium with 3 in parallel and synthesis on Claude Opus
-   (proposed), or Claude Sonnet for distill as well?
-4. **Spend cap:** keep the global `limits.max_cost_usd: 2.0` for this command, or set
-   `skill_gen.max_cost_usd` (proposed 5.0)?
-5. **Activation:** print the config lines (proposed), or add `--enable chat` in v1?
-6. **`book-study`:** the chat allowlist already has a `book-study` skill. Should generated book
-   skills follow its layout or be designed to work alongside it? (`~/Documents/skills` isn't
-   visible from this review.)
+1. **Folders:** `skill_gen.library_dirs: [~/Documents/brain/open_brain/human/raw]` (read-only;
+   extra book folders such as `~/Documents/books` can be added anytime);
+   `skill_gen.output_dir: ~/Documents/skills` (matches `skills.sources` in `config/harness.yaml`).
+2. **PDF parser:** Approved `pypdf` as optional extra `atlas[pdf]` for v1 (BSD licence, pure
+   Python, reads bookmarks and printed page labels); `docling` deferred as a later optional
+   extra for formula/table-heavy technical PDFs.
+3. **Routes:** Keep proposed — `agy` Gemini 4 Neon Medium (`max_parallel: 3`) for
+   `skill_outline` and `skill_distill`, and read-only `claude_code` Opus for `skill_synth`
+   (subscription-backed with OpenRouter fallback).
+4. **Spend cap:** Dedicated `skill_gen.max_cost_usd: 5.0` for `generate-skill`, keeping
+   global `limits.max_cost_usd: 2.0` unchanged for normal builds.
+5. **Activation:** Print the exact YAML lines to paste in v1 (no automatic edits to
+   `config/harness.yaml`).
+6. **`book-study` relationship:** Work alongside `book-study`, not mirroring its layout.
+   `book-study` is a study-workflow skill producing Obsidian wiki notes
+   (`open_brain/machine/wiki/books/`), Mermaid diagrams, `.canvas` maps, and optional Manim
+   videos; `atlas generate-skill` produces reusable domain reference skills using §6.3's Agent
+   Skills layout (`SKILL.md` + `references/{overview.md,glossary.md,sections/*.md}` +
+   `source-manifest.json`).
 
 ## 11. Reference notes
 

@@ -6,6 +6,7 @@ import hashlib
 import os
 import subprocess
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,33 @@ class AuthStatus(StrictModel):
     version: str | None = None
     details: str = ""
     login_hint: str = ""
+    # Where the credential actually comes from, masked (`whoami`), e.g.
+    # "subscription (claude auth login)" or "env:GEMINI_API_KEY (AIza…wxyz)".
+    auth_source: str | None = None
+    # Set when an environment variable silently takes precedence over the login the
+    # config asks for (for example a paid API key shadowing a subscription).
+    env_override_warning: str | None = None
+
+
+def mask_secret(value: str | None) -> str:
+    """Show only enough of a credential to recognise it: a short prefix and the last 4.
+
+    Values shorter than 12 characters are fully masked, so a short token never leaks.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return "(empty)"
+    if len(text) < 12:
+        return "****"
+    prefix = text[:4]
+    return f"{prefix}…{text[-4:]}"
+
+
+def env_credential_source(name: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """`env:NAME (masked)` when `NAME` is set to a non-blank value, else None."""
+    env = os.environ if environ is None else environ
+    value = str(env.get(name) or "").strip()
+    return f"env:{name} ({mask_secret(value)})" if value else None
 
 
 class HarnessInvocationResult(StrictModel):
@@ -193,13 +221,14 @@ def find_git_changes_outside_app(app_dir: Path, before: tuple[Path, set[str]] | 
 
 
 def snapshot_file_hashes(
-    app_dir: Path, *, skip_escaping_symlinks: bool = False
+    app_dir: Path, *, skip_escaping_symlinks: bool = False, include_ignored: bool = False
 ) -> dict[str, str]:
-    """Return `{rel_path: sha256}` for all non-ignored files inside `app_dir`.
+    """Return `{rel_path: sha256}` for files inside `app_dir`.
 
     A symlink that points outside `app_dir` raises (a builder must not escape its app folder)
     unless `skip_escaping_symlinks` is set: interactive chat works in the user's own folders,
-    where links to data elsewhere are normal, so it skips them instead.
+    where links to data elsewhere are normal, so it skips them instead. `include_ignored` is
+    reserved for complete read-only snapshots; it includes caches and VCS metadata too.
     """
     if not app_dir.is_dir():
         return {}
@@ -207,9 +236,9 @@ def snapshot_file_hashes(
     hashes: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root)
-        if any(part in _WORKSPACE_IGNORED_DIRS for part in rel.parts):
+        if not include_ignored and any(part in _WORKSPACE_IGNORED_DIRS for part in rel.parts):
             continue
-        if path.name == ".gitkeep":
+        if path.name == ".gitkeep" and not include_ignored:
             continue
         if path.is_symlink():
             target = path.resolve()
@@ -218,7 +247,11 @@ def snapshot_file_hashes(
             continue
         if not path.is_file():
             continue
-        rel_str = _validate_relative_app_path(rel.as_posix())
+        rel_str = (
+            rel.as_posix()
+            if include_ignored
+            else _validate_relative_app_path(rel.as_posix())
+        )
         hashes[rel_str] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
 

@@ -1,0 +1,1155 @@
+"""Wave 4 chat commands: `/plan /context /rewind /fork /grill-me /goal /learn /btw /diff
+/artifact` (ADR 0002 A11, B9, C7, D3, D4).
+
+They live here, not in `app.py`, so the session loop stays readable: `handle_slash`
+forwards any name in `ERGONOMIC_COMMANDS` to `SessionErgonomics.handle`.
+
+- `/plan [topic]`: one read-only turn writes a plan, saved as `.atlas/artifacts/plan.md`
+  with its SHA-256; you then proceed (the approval is bound to that hash), revise, or cancel.
+- `/context`: estimated tokens per part of the prompt against the context window.
+- `/rewind [n|event_id]` (`/undo`): step the conversation back; files are not reverted.
+- `/fork [name]`: copy the active branch into a new session and switch to it.
+- `/grill-me [topic]`: a design interview, one question at a time with a recommended
+  answer; saved as `design.md`, optionally drafted into a spec by the spec writer.
+- `/goal [--check CMD] [--max N] [--no-changes] <objective>`: keep working until the
+  structural critics pass (and `CMD`, which Atlas runs itself, exits 0).
+- `/learn [@file] [note]`: propose a lesson; saved to `.atlas/lessons.json` only if you say yes.
+- `/btw <question>`: a side question on a copy of the context; the conversation, the
+  transcript and the trajectory are not touched.
+- `/diff [--stat]`: uncommitted changes (git), or the files this session touched.
+- `/artifact [name]`: list saved artifacts or show one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import os
+import re
+import shlex
+import stat
+from collections.abc import Awaitable, Callable
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from atlas.artifacts import ArtifactStore, workspace_artifacts_dir
+from atlas.engine.agent_tools import agent_tool_schemas, select_agent_tools
+from atlas.engine.capabilities import resolve_model_capabilities
+from atlas.engine.condenser import SUMMARY_OPEN, estimate_tokens
+from atlas.engine.critics import (
+    AgentFinishedCritic,
+    CriticBase,
+    CriticContext,
+    EmptyPatchCritic,
+    ScopeCritic,
+    VerifyExitCritic,
+)
+from atlas.engine.goal import GoalController
+from atlas.engine.policy import PolicyRailSecurityAnalyzer
+from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
+from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter, HarnessError
+from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
+from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_rel_path
+from atlas.rules import discover_hierarchy_rules, render_rules_block
+
+from .clipboard import copy_text, write_private_text
+from .drivers import _GEMMA_CHAT_SYSTEM, HarnessChatDriver, invocation_to_call_dict
+from .pickers import PickerOption
+from .session import active_branch
+from .spec_writer import (
+    draft_spec_with_harness,
+    next_available_spec_path,
+    validate_spec_markdown,
+    write_spec_file,
+)
+from .tools import chat_tool_schemas
+
+if TYPE_CHECKING:
+    from .app import AtlasInteractiveSession
+
+ERGONOMIC_COMMANDS: frozenset[str] = frozenset(
+    {
+        "plan",
+        "context",
+        "rewind",
+        "fork",
+        "grill-me",
+        "goal",
+        "learn",
+        "btw",
+        "diff",
+        "artifact",
+    }
+)
+DEFAULT_CONTEXT_WINDOW = 49_152
+MAX_GRILL_QUESTIONS = 8
+MAX_PLAN_REVISIONS = 3
+MAX_DIFF_CHARS = 60_000
+
+# `(system, messages, max_tokens) -> answer`: a tool-free completion for side questions.
+OneShotFn = Callable[[str, list[dict[str, Any]], int], Awaitable[str]]
+
+_PLAN_PROMPT = """\
+PLAN MODE (read-only). Do not create, edit or delete files and do not run commands that
+change anything. Explore the workspace with the read-only tools, then write an
+implementation plan for:
+
+{topic}
+{feedback}
+Use exactly these Markdown headings:
+## Goal
+## Approach (2-3 options considered; the chosen one and why)
+## Files (to create or change)
+## Steps (small steps; each names the test that proves it)
+## Risks and open questions
+"""
+
+_IMPLEMENT_PROMPT = """\
+The plan in .atlas/artifacts/plan.md (sha256 {sha}) is approved. Implement it now, step by
+step, in order. Run the tests each step names before moving on, and report what changed.
+"""
+
+_GRILL_SYSTEM = """\
+You interview a developer to pin down a design before anything is built. Ask exactly ONE
+question at a time, the most important open decision first. Offer 2-4 concrete options and
+recommend one. Reply with JSON only:
+{"question": "...", "options": ["...", "..."], "recommended": 0, "why": "...", "done": false}
+Set "done": true (and leave the other fields empty) once the design is clear enough to
+write a spec."""
+
+_LEARN_SYSTEM = """\
+From the conversation, propose ONE durable lesson a future developer working on this code
+should know (a gotcha, a convention, a decision and its reason). Reply with JSON only:
+{"title": "3-8 words", "explanation": "1-3 sentences"}"""
+
+_EXIT_RE = re.compile(r"exit_code=(-?\d+)")
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    """The first JSON object in a model reply (models wrap JSON in prose or fences)."""
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        for idx in range(start, len(text)):
+            if text[idx] == "{":
+                depth += 1
+            elif text[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        parsed = json.loads(text[start : idx + 1])
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(parsed, dict):
+                        return parsed
+                    break
+        start = text.find("{", start + 1)
+    return {}
+
+
+def _text_tokens(text: str) -> int:
+    return estimate_tokens([{"role": "user", "content": text}]) if text else 0
+
+
+def _last_assistant(history: list[dict[str, Any]]) -> str:
+    for msg in reversed(history):
+        if msg.get("role") == "assistant":
+            return str(msg.get("content") or "")
+    return ""
+
+
+MAX_SNAPSHOT_FILES = 50_000
+
+
+def _stat_snapshot(root: Path) -> dict[str, tuple[int, int]] | None:
+    """`{rel_path: (size, mtime_ns)}` for the workspace, skipping dependency folders.
+
+    Cheap (no file reads), and an edit to a file that was already dirty still changes its
+    mtime. Returns None past `MAX_SNAPSHOT_FILES` files, so a huge folder never stalls /goal.
+    """
+    out: dict[str, tuple[int, int]] = {}
+    base = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _WORKSPACE_IGNORED_DIRS]
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            out[path.relative_to(base).as_posix()] = (st.st_size, st.st_mtime_ns)
+            if len(out) > MAX_SNAPSHOT_FILES:
+                return None
+    return out
+
+
+def _split_flags(tokens: list[str]) -> tuple[dict[str, str | bool | list[str]], list[str]]:
+    """`--check CMD --max 3 --scope 'src/**' --no-changes rest...` -> ({...}, rest)."""
+    flags: dict[str, str | bool | list[str]] = {}
+    scopes: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--check", "--max") and i + 1 < len(tokens):
+            flags[tok[2:]] = tokens[i + 1]
+            i += 2
+        elif tok == "--scope" and i + 1 < len(tokens):
+            for part in tokens[i + 1].split(","):
+                if part.strip():
+                    scopes.append(part.strip())
+            i += 2
+        elif tok == "--no-changes":
+            flags["no-changes"] = True
+            i += 1
+        else:
+            rest.append(tok)
+            i += 1
+    if scopes:
+        flags["scope"] = scopes
+    return flags, rest
+
+
+def _strip_dot_slash(raw: str) -> str:
+    """Normalize separators and strip only explicit leading `./` segments (never bare dots)."""
+    path = raw.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _is_sensitive_or_unsafe_path(clean: str) -> bool:
+    """True for absolute paths, parent traversals, and `.git` / `.env` files at any depth."""
+    if not clean or clean.startswith("/"):
+        return True
+    parts = PurePosixPath(clean).parts
+    if ".." in parts:
+        return True
+    return any(part == ".git" or part == ".env" or part.startswith(".env.") for part in parts)
+
+
+def _matches_scope(rel: str, raw_pat: str) -> bool:
+    pat = _strip_dot_slash(raw_pat).rstrip("/")
+    if not pat:
+        return True
+    if rel == pat or rel.startswith(pat + "/"):
+        return True
+    if fnmatch.fnmatch(rel, pat) or PurePosixPath(rel).match(pat):
+        return True
+    if pat.endswith("/**") and (rel == pat[:-3] or rel.startswith(pat[:-2])):
+        return True
+    return False
+
+
+def _find_out_of_scope(
+    files: list[str], *, scope_patterns: list[str], expects_changes: bool
+) -> list[str]:
+    """Files edited outside explicit `--scope` patterns, `--no-changes`, or unsafe paths."""
+    out: list[str] = []
+    for raw in files:
+        clean = _strip_dot_slash(raw)
+        if not clean:
+            continue
+        if not expects_changes:
+            out.append(raw)
+            continue
+        if _is_sensitive_or_unsafe_path(clean):
+            out.append(raw)
+            continue
+        if scope_patterns and not any(_matches_scope(clean, pat) for pat in scope_patterns):
+            out.append(raw)
+    return out
+
+
+class SessionErgonomics:
+    """Handlers for the Wave 4 commands, bound to one interactive session."""
+
+    def __init__(
+        self,
+        session: AtlasInteractiveSession,
+        *,
+        one_shot: OneShotFn | None = None,
+        claude_adapter: ClaudeCodeAdapter | None = None,
+        agy_adapter: AntigravityCLIAdapter | None = None,
+    ) -> None:
+        self.s = session
+        self._one_shot_override = one_shot
+        self._claude = claude_adapter
+        self._agy = agy_adapter
+        self.session_files: list[str] = []
+
+    # -- shared helpers -------------------------------------------------------------------
+
+    @property
+    def artifacts(self) -> ArtifactStore:
+        return ArtifactStore(workspace_artifacts_dir(self.s.workspace), root=self.s.workspace)
+
+    def note_files(self, files: list[str]) -> None:
+        for rel in files:
+            if rel not in self.session_files:
+                self.session_files.append(rel)
+
+    async def one_shot(self, system: str, messages: list[dict[str, Any]], max_tokens: int) -> str:
+        """A tool-free answer: local Gemma when ready, else the active harness model."""
+        if self._one_shot_override is not None:
+            return await self._one_shot_override(system, messages, max_tokens)
+        boot = self.s.bootstrap_result
+        if (
+            self.s.meta.driver == "gemma"
+            and boot is not None
+            and boot.ready
+            and boot.candidate is not None
+        ):
+            cand = boot.candidate
+            caps = resolve_model_capabilities(cand.name, provider=cand.provider)
+            chat_dict = self.s.router.chat_config() or {}
+            effort = chat_dict.get("reasoning_effort", "none")
+            payload: dict[str, Any] = {
+                "model": cand.name,
+                "messages": [{"role": "system", "content": system}, *messages],
+                **caps.token_limit_kwargs(max_tokens),
+            }
+            if effort is not None:
+                payload["reasoning_effort"] = str(effort)
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(
+                    f"{cand.base_url.rstrip('/')}/chat/completions", json=payload
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            usage = data.get("usage") or {}
+            ptok = int(usage.get("prompt_tokens") or 0)
+            ctok = int(usage.get("completion_tokens") or 0)
+            if ptok or ctok:
+                self.s._record_calls([{
+                    "role": "chat_side",
+                    "requested_model": cand.name,
+                    "used_model": f"{cand.provider}/{cand.name}",
+                    "harness": "local_openai",
+                    "auth_mode": "local",
+                    "prompt_tokens": ptok,
+                    "completion_tokens": ctok,
+                    "total_tokens": ptok + ctok,
+                    "cost_usd": 0.0,
+                    "cost_source": "local_free",
+                    "api_cost_usd": 0.0,
+                }])
+            choices = data.get("choices") or []
+            message = choices[0].get("message") if choices else {}
+            return str((message or {}).get("content") or "").strip()
+        transcript = "\n\n".join(
+            f"{str(m.get('role') or 'user').upper()}: {str(m.get('content') or '')[:2000]}"
+            for m in messages
+        )[-24_000:]
+        provider, model = HarnessChatDriver.MODEL_MAP.get(
+            self.s.meta.driver, ("claude_code", "sonnet")
+        )
+        if provider == "agy":
+            adapter = self._agy or AntigravityCLIAdapter()
+            res = await adapter.run_structured(
+                role="chat_side",
+                model=model,
+                system=system,
+                user=transcript,
+                timeout_seconds=180.0,
+            )
+        else:
+            claude = self._claude or ClaudeCodeAdapter()
+            res = await claude.run_structured(
+                role="chat_side",
+                model=model,
+                system=system,
+                user=transcript,
+                timeout_seconds=180.0,
+            )
+        self.s._record_calls(
+            [invocation_to_call_dict("chat_side", res, self.s.router.pricing())]
+        )
+        return res.text.strip()
+
+    # -- dispatch -------------------------------------------------------------------------
+
+    async def handle(self, name: str, args: list[str], raw_arg: str) -> str:
+        handler = {
+            "plan": self.plan,
+            "context": self.context,
+            "rewind": self.rewind,
+            "fork": self.fork,
+            "grill-me": self.grill_me,
+            "goal": self.goal,
+            "learn": self.learn,
+            "btw": self.btw,
+            "diff": self.diff,
+            "artifact": self.artifact,
+            "copy": self.copy,
+            "export": self.export,
+        }[name]
+        try:
+            await handler(args, raw_arg)
+        except HarnessError as exc:
+            self.s.renderer.render_error(f"/{name}: {exc}")
+        except httpx.HTTPError as exc:
+            self.s.renderer.render_error(f"/{name}: local model request failed: {exc}")
+        return "continue"
+
+    # -- /plan ----------------------------------------------------------------------------
+
+    async def plan(self, args: list[str], raw_arg: str) -> None:
+        del args
+        topic = raw_arg.strip() or self.s.last_prompt.strip()
+        if not topic:
+            self.s.renderer.render_error("Usage: /plan <what to plan>")
+            return
+        feedback = ""
+        for _ in range(MAX_PLAN_REVISIONS):
+            previous = self.s.meta.permissions
+            self.s.meta.permissions = "read-only"
+            try:
+                await self.s.handle_chat_turn(
+                    _PLAN_PROMPT.format(
+                        topic=topic,
+                        feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
+                        if feedback else "",
+                    )
+                )
+            finally:
+                self.s.meta.permissions = previous
+            plan_text = _last_assistant(self.s.history).strip()
+            if not plan_text:
+                self.s.renderer.render_error("No plan came back; nothing saved.")
+                return
+            meta = self.artifacts.write_artifact(
+                "plan.md",
+                f"# Plan: {topic}\n\n{plan_text}\n",
+                summary=f"Plan: {topic}",
+                request_feedback=True,
+            )
+            self.s.renderer.render_notice(
+                f"Saved .atlas/artifacts/plan.md (sha256 {meta.sha256[:12]}).", style="cyan"
+            )
+            answer = (
+                await self.s._ask("[p]roceed / [r]evise / [c]ancel: ", default="c")
+            ).lower()
+            if answer.startswith("p"):
+                approval = self.artifacts.record_approval("plan.md")
+                self.s.renderer.render_notice(
+                    f"Plan approved (sha256 {approval['sha256'][:12]}); implementing.",
+                    style="green",
+                )
+                await self.s.handle_chat_turn(_IMPLEMENT_PROMPT.format(sha=approval["sha256"]))
+                return
+            if answer.startswith("r"):
+                feedback = await self.s._ask("What should change? ", default="")
+                if not feedback:
+                    self.s.renderer.render_notice("No feedback given; plan kept as is.")
+                    return
+                continue
+            self.s.renderer.render_notice("Plan kept in .atlas/artifacts/plan.md; nothing changed.")
+            return
+        self.s.renderer.render_notice(
+            f"Stopped after {MAX_PLAN_REVISIONS} revisions; the last plan is saved."
+        )
+
+    # -- /context -------------------------------------------------------------------------
+
+    def context_rows(self) -> tuple[list[tuple[str, int]], int, list[str]]:
+        """Rows `(label, tokens)`, the window size, and notes about what is not loaded."""
+        s = self.s
+        notes: list[str] = []
+        rows: list[tuple[str, int]] = []
+        driver = s.meta.driver
+        boot = s.bootstrap_result
+        window = DEFAULT_CONTEXT_WINDOW
+        if boot is not None and boot.candidate is not None and boot.candidate.context_length:
+            window = int(boot.candidate.context_length)
+        else:
+            lb = (s.router.chat_config() or {}).get("local_bootstrap") or {}
+            window = int(lb.get("lm_studio_context") or DEFAULT_CONTEXT_WINDOW)
+        native = driver == "gemma" or driver not in ("sonnet", "opus", "neon-medium",
+                                                     "neon-high", "neon")
+        if native:
+            shell_hint = ", `run_command`" if s.meta.permissions != "read-only" else ""
+            rows.append(("System prompt", _text_tokens(_GEMMA_CHAT_SYSTEM.format(
+                shell_hint=shell_hint))))
+            tools = chat_tool_schemas(allow_shell=s.meta.permissions != "read-only",
+                                      include_consult=driver == "gemma")
+            model = boot.candidate.name if (boot and boot.candidate) else driver
+            caps = resolve_model_capabilities(
+                model, provider=boot.candidate.provider if (boot and boot.candidate) else ""
+            )
+            if s.agent_state is not None:
+                tools = [*tools, *agent_tool_schemas(
+                    select_agent_tools(caps=caps, base_count=len(tools)))]
+            rows.append((f"Tool schemas ({len(tools)} tools)", _text_tokens(json.dumps(tools))))
+        else:
+            notes.append(f"{driver} keeps its own context in its harness; only Atlas's "
+                         "side is shown.")
+        summary = [m for m in s.history if str(m.get("content") or "").startswith(SUMMARY_OPEN)]
+        convo = [m for m in s.history if m not in summary]
+        if summary:
+            rows.append(("Summary (/compact)", estimate_tokens(summary)))
+        rows.append((f"Conversation ({len(convo)} messages)", estimate_tokens(convo)))
+        if s.pending_knowledge_context:
+            rows.append(("Knowledge excerpts (next turn)",
+                         _text_tokens("\n\n".join(s.pending_knowledge_context[-3:]))))
+        rules = discover_hierarchy_rules(s.workspace, s.workspace)
+        if rules:
+            notes.append(
+                f"Project rules: ~{_text_tokens(render_rules_block(rules, root=s.workspace)):,} "
+                "tokens (loaded in builds, not in chat)."
+            )
+        if s.agent_state is not None and s.agent_state.tracking_block():
+            notes.append("Live plan (pinned into summaries):\n" + s.agent_state.tracking_block())
+        return rows, window, notes
+
+    async def context(self, args: list[str], raw_arg: str) -> None:
+        del args, raw_arg
+        rows, window, notes = self.context_rows()
+        self.s.renderer.render_context_breakdown(rows, window)
+        for note in notes:
+            self.s.renderer.render_notice(note, style="cyan")
+
+    # -- /rewind and /fork ----------------------------------------------------------------
+
+    def _branch(self) -> list[dict[str, Any]]:
+        sid = self.s.meta.session_id
+        entries = self.s.store.read_transcript(sid)
+        return active_branch(
+            entries,
+            self.s.store.leaf_event_id(sid),
+            head_is_empty=self.s.store.is_head_empty(sid),
+        )
+
+    async def rewind(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        sid = self.s.meta.session_id
+        branch = self._branch()
+        target = args[0] if args else "1"
+        if not args and self.s._use_interactive_picker():
+            users = [e for e in branch if e.get("kind") == "user" and e.get("event_id")]
+            if not users:
+                # History off (`/history off`): no transcript, but the turns are in memory.
+                users = [
+                    {"text": m.get("content"), "event_id": ""}
+                    for m in self.s.history
+                    if m.get("role") == "user"
+                    and not str(m.get("content") or "").startswith(SUMMARY_OPEN)
+                ]
+            if not users:
+                self.s.renderer.render_notice("No turns to rewind in this conversation.")
+                return
+            turn_opts: list[PickerOption] = []
+            for offset, u_evt in enumerate(reversed(users), 1):
+                snippet = " ".join(str(u_evt.get("text") or "").split())[:72]
+                turn_opts.append(
+                    PickerOption(
+                        value=str(offset),
+                        label=f"Rewind {offset} turn(s): {snippet}",
+                        description=str(u_evt.get("event_id") or "")[:8],
+                    )
+                )
+            picked = await self.s._pick_option(
+                "Rewind Conversation (files are untouched)",
+                turn_opts,
+                allow_filter=True,
+                allow_hotkeys=True,
+            )
+            if picked is None:
+                return
+            target = picked.value
+        has_ids = any(e.get("event_id") for e in branch)
+        dropped: list[dict[str, Any]] = []
+        is_event_prefix = len(target) >= 4 and any(
+            str(e.get("event_id") or "").startswith(target) for e in branch
+        )
+        if target.isdigit() and not is_event_prefix:
+            n = int(target)
+            if n < 1:
+                self.s.renderer.render_error("Usage: /rewind [n|event_id]  (n >= 1)")
+                return
+            user_idx = [
+                i for i, m in enumerate(self.s.history)
+                if m.get("role") == "user"
+                and not str(m.get("content") or "").startswith(SUMMARY_OPEN)
+            ]
+            users = [e for e in branch if e.get("kind") == "user" and e.get("event_id")]
+            available = len(users) if has_ids and users else len(user_idx)
+            if available < n:
+                self.s.renderer.render_error(
+                    f"Only {available} turn(s) to rewind in this conversation."
+                )
+                return
+            if has_ids and users:
+                cut = users[-n]
+                pos = branch.index(cut)
+                dropped = branch[pos:]
+                kept = branch[:pos]
+                parent = cut.get("parent_id")
+                self._move_leaf(sid, str(parent) if parent else None, cut.get("ts"))
+                if len(user_idx) >= n:
+                    self.s.history = self.s.history[: user_idx[-n]]
+                else:
+                    self.s._hydrate_history(kept)
+            else:
+                self.s.history = self.s.history[: user_idx[-n]]
+        else:
+            ids = [str(e.get("event_id")) for e in branch if e.get("event_id")]
+            matches = [i for i in ids if i.startswith(target)]
+            if len(matches) != 1:
+                self.s.renderer.render_error(
+                    f"No single event on this branch starts with {target!r}."
+                )
+                return
+            pos = ids.index(matches[0])
+            kept_ids = set(ids[: pos + 1])
+            dropped = [e for e in branch if e.get("event_id") and e["event_id"] not in kept_ids]
+            kept = [e for e in branch if not e.get("event_id") or e["event_id"] in kept_ids]
+            self._move_leaf(sid, matches[0], kept[-1].get("ts") if kept else None)
+            self.s._hydrate_history(kept)
+            while self.s.history and self.s.history[-1].get("role") == "user":
+                self.s.history.pop()
+        self.s.store.save_metadata(self.s.meta)
+        touched = sorted({f for e in dropped for f in (e.get("files_touched") or [])})
+        msg = f"Rewound to {len(self.s.history)} message(s); the next turn starts a new branch."
+        self.s.renderer.render_notice(msg, style="cyan")
+        if touched:
+            self.s.renderer.render_notice(
+                "Files changed in the rewound turns were NOT reverted: "
+                + ", ".join(touched[:12]) + ". Review them with /diff."
+            )
+
+    def _move_leaf(self, sid: str, leaf: str | None, ts: Any) -> None:
+        self.s.store.navigate_to(sid, leaf)
+        log = self.s.store.trajectory(sid)
+        if not len(log):
+            return
+        # The engine trajectory follows: its newest event written before that point.
+        stamp = str(ts or "")
+        earlier = [e for e in log.rebuild_view() if stamp and e.timestamp <= stamp]
+        log.navigate_to(earlier[-1].event_id if earlier else None)
+
+    async def fork(self, args: list[str], raw_arg: str) -> None:
+        del args
+        old = self.s.meta
+        child = self.s.store.fork_session(old, self._branch(), title=raw_arg.strip())
+        self.s.meta = child
+        self.s.renderer.render_notice(
+            f"Forked {old.session_id[:8]} -> {child.session_id[:8]} ({child.title}); "
+            "you are now in the fork.",
+            style="green",
+        )
+        self.s.renderer.render_resume_hint(child.session_id)
+
+    # -- /grill-me --------------------------------------------------------------------------
+
+    async def grill_me(self, args: list[str], raw_arg: str) -> None:
+        del args
+        topic = raw_arg.strip() or self.s.last_prompt.strip()
+        if not topic:
+            self.s.renderer.render_error("Usage: /grill-me <what you want to design>")
+            return
+        qa: list[tuple[str, str, str]] = []
+        for number in range(1, MAX_GRILL_QUESTIONS + 1):
+            asked = "\n".join(f"Q: {q}\nA: {a}" for q, a, _ in qa) or "(none yet)"
+            reply = await self.one_shot(
+                _GRILL_SYSTEM,
+                [{"role": "user",
+                  "content": f"Topic: {topic}\n\nDecided so far:\n{asked}\n\nNext question?"}],
+                600,
+            )
+            data = _json_object(reply)
+            if data.get("done") or not str(data.get("question") or "").strip():
+                break
+            question = str(data["question"]).strip()
+            options = [str(o) for o in (data.get("options") or []) if str(o).strip()][:4]
+            rec_idx = data.get("recommended")
+            recommended = (
+                options[rec_idx]
+                if isinstance(rec_idx, int) and 0 <= rec_idx < len(options)
+                else (options[0] if options else "")
+            )
+            lines = [f"**Q{number}. {question}**", ""]
+            for i, opt in enumerate(options, 1):
+                tag = "  *(recommended)*" if opt == recommended else ""
+                lines.append(f"{i}. {opt}{tag}")
+            if data.get("why"):
+                lines += ["", f"_Why recommended: {data['why']}_"]
+            self.s.renderer.render_markdown("\n".join(lines))
+            raw = await self.s._ask(
+                "Answer (number, your own words, Enter = recommended, 'done' to stop): ",
+                default="",
+            )
+            if raw.lower() in ("done", "stop", "q"):
+                break
+            if not raw and not self.s._interactive:
+                break
+            answer = (
+                options[int(raw) - 1]
+                if raw.isdigit() and 1 <= int(raw) <= len(options)
+                else (raw or recommended)
+            )
+            qa.append((question, answer, recommended))
+        if not qa:
+            self.s.renderer.render_notice("No decisions recorded.")
+            return
+        brief = "\n".join(
+            [f"# Design brief: {topic}", "", "## Decisions", ""]
+            + [
+                f"{i}. **{q}** — {a}" + (f" (recommended: {r})" if r and r != a else "")
+                for i, (q, a, r) in enumerate(qa, 1)
+            ]
+        ) + "\n"
+        meta = self.artifacts.write_artifact(
+            "design.md", brief, summary=f"Design: {topic}", request_feedback=True
+        )
+        self.s.renderer.render_notice(
+            f"Saved .atlas/artifacts/design.md ({len(qa)} decisions, sha256 "
+            f"{meta.sha256[:12]}).",
+            style="cyan",
+        )
+        if await self.s._confirm_yes_no("Draft a spec from this design now?"):
+            await self._draft_spec(brief)
+
+    async def _draft_spec(self, description: str) -> None:
+        chat_cfg = self.s.router.chat_config() or {}
+        self.s.renderer.render_notice("Drafting spec...", style="cyan")
+        generated, usage, notice = await draft_spec_with_harness(
+            description=description,
+            workspace=self.s.workspace,
+            conversation_context="",
+            spec_writer=str(chat_cfg.get("spec_writer") or "sonnet"),
+        )
+        if notice:
+            self.s.renderer.render_notice(notice)
+        missing = validate_spec_markdown(generated.markdown)
+        if missing:
+            self.s.renderer.render_notice(
+                "Drafted spec missing recommended section(s): " + ", ".join(missing)
+            )
+        path = write_spec_file(
+            next_available_spec_path(self.s.workspace, generated.slug), generated.markdown
+        )
+        self.s._record_calls(
+            [invocation_to_call_dict("chat_spec_writer", usage, self.s.router.pricing())]
+        )
+        self.s.renderer.render_notice(
+            f"Saved spec to {path}. Run /build @{path.relative_to(self.s.workspace)} to build.",
+            style="green",
+        )
+
+    # -- /goal ----------------------------------------------------------------------------
+
+    async def _git(self, *argv: str) -> tuple[int, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git", "--no-optional-locks", "-C", str(self.s.workspace), *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        except (OSError, TimeoutError):
+            return 127, ""
+        return int(proc.returncode or 0), out.decode("utf-8", errors="replace")
+
+    async def _run_check(self, command: str) -> tuple[int | None, str]:
+        """Run the `/goal --check` command through the toolkit (permissions apply)."""
+        verdict = PolicyRailSecurityAnalyzer().analyze(
+            "run_command", {"command": command}, workspace_root=self.s.workspace
+        )
+        if verdict.hard_deny:
+            self.s.renderer.render_error(
+                f"Check command refused ({verdict.rule_id}): {'; '.join(verdict.reasons)}"
+            )
+            return None, ""
+        toolkit = self.s._last_toolkit or self.s._make_toolkit()
+        out = await toolkit.dispatch(
+            "run_command", json.dumps({"command": command, "timeout_seconds": 900})
+        )
+        clean_out = unwrap_untrusted_tool_result(out)
+        if clean_out.startswith(("Denied:", "Error:")):
+            self.s.renderer.render_error(clean_out)
+            return None, ""
+        code = parse_command_exit_code(clean_out)
+        if code is None:
+            found = _EXIT_RE.search(clean_out)
+            code = int(found.group(1)) if found else None
+        return code, clean_out
+
+    async def goal(self, args: list[str], raw_arg: str) -> None:
+        try:
+            tokens = shlex.split(raw_arg) if raw_arg.strip() else []
+        except ValueError:
+            tokens = list(args)
+        flags, rest = _split_flags(tokens)
+        objective = " ".join(rest).strip()
+        if not objective:
+            self.s.renderer.render_error(
+                "Usage: /goal [--check 'pytest -q'] [--max N] [--scope 'src/**'] "
+                "[--no-changes] <objective>"
+            )
+            return
+        check = str(flags.get("check") or "").strip() or None
+        max_raw = str(flags.get("max") or "4")
+        max_iter = max(1, min(10, int(max_raw))) if max_raw.isdigit() else 4
+        expects_changes = not bool(flags.get("no-changes"))
+        raw_scope = flags.get("scope")
+        scope_patterns = list(raw_scope) if isinstance(raw_scope, list) else []
+        scope_hint = (
+            f"\nKeep file edits strictly inside: {', '.join(scope_patterns)}."
+            if scope_patterns
+            else ""
+        )
+        native = self.s.meta.driver == "gemma" or self.s.meta.driver not in (
+            "sonnet", "opus", "neon-medium", "neon-high", "neon"
+        )
+        critics: list[CriticBase] = [EmptyPatchCritic(), ScopeCritic()]
+        if check or native:
+            critics[1:1] = [AgentFinishedCritic(), VerifyExitCritic()]
+        else:
+            self.s.renderer.render_notice(
+                f"{self.s.meta.driver} runs its own tools, so Atlas can't see its test runs. "
+                "Add --check '<test command>' to have Atlas verify each step."
+            )
+        controller = GoalController(critics=critics)
+        step_no = [0]
+
+        async def run_step(prompt: str) -> CriticContext:
+            step_no[0] += 1
+            self.s.renderer.render_notice(f"Goal step {step_no[0]}/{max_iter}", style="cyan")
+            before = await asyncio.to_thread(_stat_snapshot, self.s.workspace)
+            await self.s.handle_chat_turn(
+                prompt if step_no[0] > 1
+                else f"Goal: {objective}{scope_hint}\nWork until it is done; run the relevant "
+                "tests before you finish."
+            )
+            toolkit = self.s._last_toolkit
+            files = list(toolkit.files_touched) if toolkit is not None else []
+            after = await asyncio.to_thread(_stat_snapshot, self.s.workspace)
+            if before is not None and after is not None:
+                changed = {
+                    p for p in (set(before) | set(after)) if before.get(p) != after.get(p)
+                }
+                files = sorted(set(files) | changed)
+            out_of_scope = _find_out_of_scope(
+                files, scope_patterns=scope_patterns, expects_changes=expects_changes
+            )
+            ctx = CriticContext(
+                objective=objective,
+                final_text=_last_assistant(self.s.history),
+                files_changed=files,
+                out_of_scope_files=out_of_scope,
+                expects_changes=expects_changes,
+            )
+            if check:
+                code, verify_out = await self._run_check(check)
+                if code is None:
+                    raise HarnessError("the check command could not run")
+                return ctx.model_copy(update={
+                    "last_verify_command": check,
+                    "last_verify_exit_code": code,
+                    "last_verify_output": verify_out,
+                })
+            if toolkit is not None:
+                return ctx.model_copy(update={
+                    "last_verify_command": toolkit.last_verify_command,
+                    "last_verify_exit_code": toolkit.last_verify_exit_code,
+                    "last_verify_output": getattr(toolkit, "last_verify_output", ""),
+                    "edited_after_verify": toolkit.mutated_since_last_verify,
+                    "tool_errors": toolkit.tool_error_streak,
+                })
+            return ctx
+
+        result = await controller.run_until_done(
+            objective=objective, max_iterations=max_iter, run_step=run_step
+        )
+        last = result.verdicts[-1] if result.verdicts else None
+        if result.status == "done":
+            self.s.renderer.render_notice(
+                f"Goal met after {result.iterations} step(s): {objective}", style="green"
+            )
+        else:
+            missing = "; ".join(last.missing) if last and last.missing else "unknown"
+            self.s.renderer.render_notice(
+                f"Goal not met after {result.iterations} step(s). Still missing: {missing}"
+            )
+
+    # -- /learn ---------------------------------------------------------------------------
+
+    async def learn(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        rel: str | None = None
+        words: list[str] = []
+        for tok in args:
+            candidate = tok.lstrip("@")
+            if rel is None and (tok.startswith("@") or (self.s.workspace / candidate).is_file()):
+                rel = candidate
+            else:
+                words.append(tok)
+        if rel is None:
+            rel = self.session_files[-1] if self.session_files else WORKSPACE_KEY
+        try:
+            rel = normalize_rel_path(self.s.workspace, rel)
+        except ValueError as exc:
+            self.s.renderer.render_error(str(exc))
+            return
+        if rel != WORKSPACE_KEY and not (self.s.workspace / rel).is_file():
+            self.s.renderer.render_error(f"No such file in the workspace: {rel}")
+            return
+        note = " ".join(words).strip()
+        if note:
+            title = " ".join(note.split()[:6])
+            explanation = note
+        else:
+            reply = await self.one_shot(
+                _LEARN_SYSTEM,
+                [*self.s.history[-8:],
+                 {"role": "user", "content": f"Propose the lesson (file: {rel})."}],
+                300,
+            )
+            data = _json_object(reply)
+            title = str(data.get("title") or "").strip()
+            explanation = str(data.get("explanation") or "").strip()
+            if not explanation:
+                self.s.renderer.render_error("No lesson proposed; try /learn <your note>.")
+                return
+            title = title or " ".join(explanation.split()[:6])
+        where = "the whole workspace" if rel == WORKSPACE_KEY else rel
+        self.s.renderer.render_markdown(f"**Lesson for {where}:** {title}\n\n{explanation}")
+        if not await self.s._confirm_yes_no("Save this lesson to .atlas/lessons.json?"):
+            self.s.renderer.render_notice("Lesson not saved.")
+            return
+        try:
+            LessonStore().upsert(
+                self.s.workspace, rel, LessonSection(title=title, explanation=explanation)
+            )
+        except (ValueError, OSError) as exc:
+            self.s.renderer.render_error(f"Lesson not saved: {exc}")
+            return
+        self.s.renderer.render_notice(
+            f"Saved. It is shown with {where} until that file changes.", style="green"
+        )
+
+    # -- /btw -----------------------------------------------------------------------------
+
+    async def btw(self, args: list[str], raw_arg: str) -> None:
+        del args
+        question = raw_arg.strip()
+        if not question:
+            self.s.renderer.render_error("Usage: /btw <question>")
+            return
+        # Same system prompt and history prefix as the main conversation (so a local
+        # server's prompt cache still matches), on a copy: nothing is appended anywhere.
+        shell_hint = ", `run_command`" if self.s.meta.permissions != "read-only" else ""
+        messages = [
+            *[dict(m) for m in self.s.history],
+            {"role": "user", "content": f"(Side question; answer briefly, no tools.) {question}"},
+        ]
+        answer = await self.one_shot(_GEMMA_CHAT_SYSTEM.format(shell_hint=shell_hint),
+                                     messages, 800)
+        self.s.renderer.render_assistant_response(answer or "(no answer)", label="BTW")
+
+    # -- /diff ----------------------------------------------------------------------------
+
+    async def diff(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        code, _ = await self._git("rev-parse", "--is-inside-work-tree")
+        if code != 0:
+            touched = self.session_files
+            if not touched:
+                self.s.renderer.render_notice("Not a git repository and no files touched yet.")
+                return
+            self.s.renderer.render_notice(
+                "Not a git repository. Files touched this session: " + ", ".join(touched)
+            )
+            return
+        _, stat = await self._git("diff", "--stat", "HEAD")
+        _, status = await self._git("status", "--porcelain", "--untracked-files=all")
+        untracked = [line[3:] for line in status.splitlines() if line.startswith("??")]
+        if "--stat" in args:
+            body = stat.strip() or "(no changes to tracked files)"
+            if untracked:
+                body += "\nUntracked: " + ", ".join(untracked[:30])
+            self.s.renderer.render_markdown(f"```\n{body}\n```")
+            return
+        _, full = await self._git("diff", "HEAD")
+        if len(full) > MAX_DIFF_CHARS:
+            full = full[:MAX_DIFF_CHARS] + "\n... [diff truncated; use /diff --stat]"
+        self.s.renderer.render_diff(full, title="Uncommitted changes")
+        if untracked:
+            self.s.renderer.render_notice("Untracked: " + ", ".join(untracked[:30]))
+
+    # -- /artifact ------------------------------------------------------------------------
+
+    async def artifact(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        store = self.artifacts
+        if not args:
+            items = store.list_artifacts()
+            if not items:
+                self.s.renderer.render_notice("No artifacts yet (/plan and /grill-me save them).")
+                return
+            lines = ["| Artifact | Summary | Saved | sha256 |", "|---|---|---|---|"]
+            lines += [
+                f"| {m.name} | {m.summary} | {m.created_at[:16].replace('T', ' ')} "
+                f"| {m.sha256[:12]} |"
+                for m in items
+            ]
+            self.s.renderer.render_markdown("\n".join(lines))
+            return
+        try:
+            meta, text = store.read_artifact(args[0])
+        except (ValueError, FileNotFoundError) as exc:
+            self.s.renderer.render_error(str(exc))
+            return
+        self.s.renderer.render_markdown(text)
+        self.s.renderer.render_notice(f"{meta.name} · sha256 {meta.sha256[:12]}", style="cyan")
+
+    # -- /copy and /export ----------------------------------------------------------------
+
+    async def _write_user_file(
+        self, target: Path, text: str, *, atlas_owned: bool = False
+    ) -> bool:
+        """Write a file the user named. An existing file is overwritten only after a yes and
+        keeps its mode (a script stays executable); new files are private (0600)."""
+        rel = target.relative_to(self.s.workspace.resolve()).as_posix()
+        if (
+            not atlas_owned
+            and os.path.lexists(target)
+            and not await self.s._confirm_yes_no(f"{rel} already exists. Overwrite it?")
+        ):
+            self.s.renderer.render_notice("Nothing written.")
+            return False
+        try:
+            write_private_text(
+                target, text, root=self.s.workspace, force_private=atlas_owned
+            )
+        except (ValueError, OSError) as exc:
+            self.s.renderer.render_error(str(exc))
+            return False
+        return True
+
+    def _resolve_workspace_output(self, raw_path: str) -> Path:
+        root = self.s.workspace.resolve()
+        cand = Path(raw_path).expanduser()
+        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Output path {raw_path!r} escapes the workspace root ({root}).")
+        return target
+
+    async def copy(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        nth = 1
+        out_path_arg: str | None = None
+        for tok in args:
+            if tok.isdigit() and nth == 1 and out_path_arg is None:
+                nth = max(1, int(tok))
+            elif out_path_arg is None:
+                out_path_arg = tok
+            else:
+                self.s.renderer.render_error("Usage: /copy [n] [path]")
+                return
+
+        branch = self._branch()
+        replies = [
+            str(e.get("text") or "")
+            for e in branch
+            if e.get("kind") == "assistant" and e.get("text")
+        ]
+        if not replies:
+            replies = [
+                str(m.get("content") or "")
+                for m in self.s.history
+                if m.get("role") == "assistant" and str(m.get("content") or "").strip()
+            ]
+        if not replies:
+            self.s.renderer.render_notice("No assistant response to copy yet.")
+            return
+        if nth > len(replies):
+            self.s.renderer.render_error(
+                f"Only {len(replies)} assistant response(s) in this branch (requested #{nth})."
+            )
+            return
+
+        masked = self.s.secret_registry.mask_text(replies[-nth])
+        if out_path_arg is not None:
+            try:
+                target = self._resolve_workspace_output(out_path_arg)
+            except ValueError as exc:
+                self.s.renderer.render_error(str(exc))
+                return
+            written = await self._write_user_file(target, masked)
+            if written:
+                rel = target.relative_to(self.s.workspace.resolve()).as_posix()
+                self.s.renderer.render_notice(f"Wrote reply #{nth} to {rel}.", style="green")
+            return
+
+        try:
+            result = copy_text(masked, workspace=self.s.workspace)
+        except (ValueError, OSError) as exc:
+            self.s.renderer.render_error(f"/copy: {exc}")
+            return
+        try:
+            rel_backup = result.backup_path.relative_to(self.s.workspace.resolve()).as_posix()
+        except ValueError:
+            rel_backup = str(result.backup_path)
+        self.s.renderer.render_notice(
+            f"Copied reply #{nth} via {result.route} (backup: {rel_backup}).", style="green"
+        )
+
+    async def export(self, args: list[str], raw_arg: str) -> None:
+        del raw_arg
+        sid = self.s.meta.session_id
+        default_rel = f".atlas/exports/{sid[:12]}.md"
+        raw_out = args[0] if args else default_rel
+        try:
+            target = self._resolve_workspace_output(raw_out)
+        except ValueError as exc:
+            self.s.renderer.render_error(str(exc))
+            return
+
+        branch = self._branch()
+        lines: list[str] = [
+            f"# Atlas Session {sid}",
+            "",
+            f"- **Driver:** {self.s.meta.driver}",
+            f"- **Permissions:** {self.s.meta.permissions}",
+            "",
+        ]
+        turns = [
+            e
+            for e in branch
+            if e.get("kind") in ("user", "assistant") and str(e.get("text") or "").strip()
+        ]
+        if not turns:
+            turns = [
+                {"kind": m.get("role"), "text": m.get("content")}
+                for m in self.s.history
+                if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+            ]
+        for item in turns:
+            if item.get("kind") == "user":
+                role_hdr = "## You"
+            else:
+                # Each reply names the driver that wrote it (sessions can switch drivers).
+                who = str(item.get("model") or item.get("driver") or self.s.meta.driver)
+                role_hdr = f"## Atlas ({who})"
+            body = self.s.secret_registry.mask_text(str(item.get("text") or "").strip())
+            lines.extend([role_hdr, "", body, ""])
+            touched = [str(f) for f in (item.get("files_touched") or [])]
+            if touched:
+                lines.extend([f"_Files changed: {', '.join(touched)}_", ""])
+
+        default_target = not args
+        if await self._write_user_file(
+            target, "\n".join(lines).rstrip() + "\n", atlas_owned=default_target
+        ):
+            rel = target.relative_to(self.s.workspace.resolve()).as_posix()
+            self.s.renderer.render_notice(f"Exported conversation to {rel}.", style="green")
+
+
+__all__ = ["ERGONOMIC_COMMANDS", "OneShotFn", "SessionErgonomics"]

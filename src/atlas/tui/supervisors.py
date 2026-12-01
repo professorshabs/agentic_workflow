@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from atlas.engine.delegation import FilteredRollout
 from atlas.harnesses import (
     AntigravityCLIAdapter,
     ClaudeCodeAdapter,
@@ -231,12 +232,20 @@ async def consult_supervisors_parallel(
     if not selected:
         return None
 
+    # Supervisors get a filtered rollout (C3): intent, files, failing checks, summary.
+    rollout = FilteredRollout(
+        user_intent=question,
+        files_touched=list(relevant_files or []),
+        failing_checks=[str(e)[:600] for e in list(last_errors or [])[-5:]],
+        last_summary=context_summary[-4000:],
+    )
     brief = {
         "question": question,
         "workspace": str(resolved_ws),
         "relevant_files": list(relevant_files or []),
         "recent_errors": list(last_errors or [])[-5:],
         "context": context_summary[-4000:],
+        "rollout": rollout.to_markdown(max_tokens=2000),
     }
     user_prompt = json.dumps(brief, indent=2)
 

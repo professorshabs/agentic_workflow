@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import posixpath
@@ -15,8 +14,72 @@ from typing import Any
 
 import httpx
 
+from atlas.engine.agent_tools import (
+    AgentToolState,
+    agent_tool_schemas,
+    register_agent_tools,
+    select_agent_tools,
+)
+from atlas.engine.capabilities import (
+    ModelCapabilities,
+    is_context_window_exceeded,
+    resolve_model_capabilities,
+)
+from atlas.engine.condenser import (
+    AutoCondenserMiddleware,
+    LLMSummarizingCondenser,
+    ObservationMaskingCondenser,
+    PipelineCondenser,
+)
+from atlas.engine.edit import (
+    EditError,
+    FileHistoryManager,
+    atomic_write_text,
+    resolve_unique_edit,
+)
+from atlas.engine.hooks import HookDispatcher
+from atlas.engine.loop import (
+    DispatchToolExecutor,
+    GuardedToolExecutor,
+    LoopEngine,
+    LoopResult,
+    RegistryToolExecutor,
+    ToolExecutor,
+    empty_totals,
+    merge_usage,
+)
+from atlas.engine.metrics import RunMetrics
+from atlas.engine.middleware import StuckDetector, TruncationGuardMiddleware, TurnMiddleware
+from atlas.engine.policy import NeverConfirm
+from atlas.engine.prompts import CacheTier, PromptRegistry, TextSection
+from atlas.engine.sandbox import (
+    SeatbeltConfig,
+    cleanup_sandbox_temp,
+    seatbelt_active,
+    wrap_command_with_sandbox,
+)
+from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
+from atlas.engine.tools import (
+    TERMINAL_RESOURCE,
+    ToolAnnotations,
+    ToolRegistry,
+    ToolSpec,
+    check_local_tool_budget,
+    file_resource,
+)
+from atlas.engine.trajectory import TrajectoryLog
+from atlas.engine.transport import (
+    OpenAICompatTransport,
+    TransportError,
+    extract_usage,
+    has_repetition_loop,
+)
+from atlas.engine.truncate import wrap_untrusted_tool_result
+from atlas.events import current_run_dir, publish
 from atlas.local_models import LocalModelCandidate
 from atlas.pipeline.verify import credential_free_env
+from atlas.repo_map import LOOKUP_REPO_MAP_SCHEMA, build_or_load_repo_map, lookup_repo_map
+from atlas.rules import discover_hierarchy_rules, render_rules_block
 from atlas.schemas import WorkspaceBuildResult
 
 from .antigravity import _cancel_quietly, _wait_for_stall
@@ -162,7 +225,10 @@ def _tool_schemas(*, allow_shell: bool) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace the first exact occurrence of old_text with new_text.",
+                "description": (
+                    "Replace old_text with new_text. old_text must match exactly one place; "
+                    "include surrounding lines if it is not unique."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -313,12 +379,16 @@ def _write_file_tool(
     content: str,
     *,
     protected_lower: set[str] | None = None,
+    history: FileHistoryManager | None = None,
 ) -> str:
     if not isinstance(content, str):
         raise ValueError("'content' must be a string.")
     target, rel_posix = _resolve_workspace_path(resolved_app_dir, raw_path, for_write=True)
     if protected_lower and rel_posix.lower() in protected_lower:
         return _protected_error(rel_posix)
+    if history is not None and target.is_file():
+        with contextlib.suppress(OSError):
+            history.record(target, target.read_text(encoding="utf-8", errors="replace"))
     target.parent.mkdir(parents=True, exist_ok=True)
     encoded = content.encode("utf-8")
     target.write_bytes(encoded)
@@ -334,6 +404,7 @@ def _edit_file_tool(
     new_text: str,
     *,
     protected_lower: set[str] | None = None,
+    history: FileHistoryManager | None = None,
 ) -> str:
     if not isinstance(old_text, str) or not old_text:
         raise ValueError("'old_text' must be a non-empty string.")
@@ -345,40 +416,63 @@ def _edit_file_tool(
     if not target.is_file():
         return f"Error: file not found: {rel_posix}"
     original = target.read_text(encoding="utf-8", errors="replace")
-    if old_text not in original:
-        return f"Error: old_text not found in {rel_posix}. Read the file to verify exact text."
-    updated = original.replace(old_text, new_text, 1)
-    target.write_text(updated, encoding="utf-8")
-    logger.info("[build] local edit_file: %s (%d bytes)", rel_posix, len(updated.encode("utf-8")))
-    return f"Edited {rel_posix} ({len(updated.encode('utf-8'))} bytes)."
+    try:
+        resolution = resolve_unique_edit(original, old_text, new_text)
+    except EditError as exc:
+        return f"Error: {exc} (in {rel_posix}). Read the file to verify the exact text."
+    updated = resolution.new_content
+    if history is not None:
+        with contextlib.suppress(OSError):
+            history.record(target, original)
+    atomic_write_text(target, updated)
+    size = len(updated.encode("utf-8"))
+    logger.info("[build] local edit_file: %s (%d bytes)", rel_posix, size)
+    fuzzy = "" if resolution.stage.value == "exact" else f", matched {resolution.stage.value}"
+    return f"Edited {rel_posix} ({size} bytes{fuzzy})."
 
 
 async def _run_command_tool(
-    resolved_app_dir: Path, command: str, *, timeout_seconds: int = 60
+    resolved_app_dir: Path,
+    command: str,
+    *,
+    timeout_seconds: int = 60,
+    sandbox_cfg: SeatbeltConfig | None = None,
 ) -> str:
+    """Run `command` in the workspace with a credential-free environment.
+
+    With `sandbox_cfg` (macOS), the command runs under Seatbelt: writes only inside the
+    workspace and a private temp folder, no reads of credential folders, no network.
+    """
     if not isinstance(command, str) or not command.strip():
         raise ValueError("'command' must be a non-empty string.")
     timeout = float(min(max(int(timeout_seconds or 60), 5), 120))
-    proc = await asyncio.create_subprocess_exec(
-        "/bin/sh",
-        "-c",
-        command,
-        cwd=str(resolved_app_dir),
-        env=credential_free_env(),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    env = credential_free_env()
+    argv = ["/bin/sh", "-c", command]
+    temp_dir: Path | None = None
+    if sandbox_cfg is not None:
+        argv, env, temp_dir = wrap_command_with_sandbox(command, cfg=sandbox_cfg, env=env)
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        return f"Error: command timed out after {timeout:.0f}s."
-    except asyncio.CancelledError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        raise
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(resolved_app_dir),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            return f"Error: command timed out after {timeout:.0f}s."
+        except asyncio.CancelledError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            raise
+    finally:
+        if temp_dir is not None:
+            cleanup_sandbox_temp(temp_dir)
     out = stdout_b.decode("utf-8", errors="replace")
     err = stderr_b.decode("utf-8", errors="replace")
     combined = f"exit_code={proc.returncode}\n"
@@ -391,195 +485,52 @@ async def _run_command_tool(
     return combined.strip()
 
 
-def _extract_usage(usage_obj: Any) -> dict[str, int]:
-    if not isinstance(usage_obj, dict):
-        return {}
-    prompt = int(usage_obj.get("prompt_tokens") or 0)
-    completion = int(usage_obj.get("completion_tokens") or 0)
-    total = int(usage_obj.get("total_tokens") or (prompt + completion))
-    p_details = usage_obj.get("prompt_tokens_details") or {}
-    c_details = usage_obj.get("completion_tokens_details") or {}
-    cached = int((p_details.get("cached_tokens") if isinstance(p_details, dict) else 0) or 0)
-    reasoning = int(
-        (c_details.get("reasoning_tokens") if isinstance(c_details, dict) else 0)
-        or usage_obj.get("reasoning_tokens")
-        or 0
-    )
-    return {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "cached_tokens": cached,
-        "reasoning_tokens": reasoning,
-        "total_tokens": total,
-    }
+# Re-exported for callers and tests written before the engine existed.
+_extract_usage = extract_usage
+_merge_usage = merge_usage
+_has_repetition_loop = has_repetition_loop
 
 
-def _merge_usage(totals: dict[str, Any], turn_usage: dict[str, int]) -> None:
-    if not turn_usage:
-        return
-    totals["usage_reported"] = True
-    for key in (
-        "prompt_tokens",
-        "completion_tokens",
-        "cached_tokens",
-        "reasoning_tokens",
-        "total_tokens",
-    ):
-        totals[key] = int(totals.get(key) or 0) + int(turn_usage.get(key) or 0)
-
-
-def _has_repetition_loop(text: str) -> bool:
-    """Return True when the tail of a stream is stuck in a repeating >=12-char cycle."""
-    if len(text) < 96:
-        return False
-    tail = text[-1000:]
-    max_period = min(80, len(tail) // 8)
-    for period in range(12, max_period + 1):
-        unit = tail[-period:]
-        if not unit.strip() or len(set(unit)) < 3:
-            continue
-        if tail.endswith(unit * 8):
-            return True
-    return False
-
-
-async def _stream_chat_completion(
-    client: httpx.AsyncClient,
-    url: str,
-    payload: dict[str, Any],
+def make_local_summarizer(
+    base_url: str,
+    model: str,
+    caps: ModelCapabilities,
     *,
-    turn_index: int,
-    on_usage: Callable[[dict[str, int]], None] | None = None,
-    on_text_delta: Callable[[str], None] | None = None,
-    idle_seconds: float | None = None,
-    cancel_event: asyncio.Event | None = None,
-) -> tuple[str, list[dict[str, Any]], str | None, dict[str, int]]:
-    """Send one `/chat/completions` request (SSE streaming with JSON fallback)."""
-    content_parts: list[str] = []
-    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
-    finish_reason: str | None = None
-    turn_usage: dict[str, int] = {}
-    stream_tail = ""
-    chars_since_check = 0
+    reasoning_effort: str | None = None,
+) -> Callable[[str], Awaitable[str]]:
+    """Summarize a prompt via the local OpenAI server, falling back extractively on error."""
 
-    async with client.stream("POST", url, json=payload) as resp:
-        if resp.status_code >= 400:
-            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-            raise HarnessError(
-                f"Local model HTTP {resp.status_code} from {url}: {raw_err[:400]}"
+    async def _summarize(prompt: str) -> str:
+        transport = OpenAICompatTransport(
+            base_url,
+            model,
+            timeout_seconds=60.0,
+            reasoning_effort=reasoning_effort,
+            max_completion_tokens=900,
+            max_retries=1,
+        )
+        try:
+            resp = await transport.complete(
+                [
+                    {"role": "system", "content": "Summarize this coding session concisely."},
+                    {"role": "user", "content": prompt},
+                ],
+                [],
+                caps=caps,
             )
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "application/json" in ctype and "text/event-stream" not in ctype:
-            raw = await resp.aread()
-            data = json.loads(raw.decode("utf-8"))
-            turn_usage = _extract_usage(data.get("usage"))
-            if turn_usage and on_usage is not None:
-                on_usage(turn_usage)
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            finish_reason = choice.get("finish_reason")
-            content = str(msg.get("content") or "")
-            if content and on_text_delta is not None:
-                on_text_delta(content)
-            raw_tcs = msg.get("tool_calls") or []
-            parsed_tcs: list[dict[str, Any]] = []
-            for idx, tc in enumerate(raw_tcs):
-                fn = tc.get("function") or {}
-                parsed_tcs.append(
-                    {
-                        "id": str(tc.get("id") or f"call_{turn_index}_{idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": str(fn.get("name") or ""),
-                            "arguments": str(fn.get("arguments") or ""),
-                        },
-                    }
-                )
-            return content, parsed_tcs, finish_reason, turn_usage
+            if resp.content.strip():
+                return resp.content.strip()
+        except Exception as exc:
+            if is_context_window_exceeded(exc):
+                raise
+        finally:
+            await transport.aclose()
+        marker = "<transcript>"
+        tail = prompt.split(marker, 1)[1] if marker in prompt else prompt
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        return "\n".join(lines[-12:])[:1500] or "Earlier turns compacted."
 
-        broke_loop = False
-        line_iter = resp.aiter_lines().__aiter__()
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise asyncio.CancelledError("Cancelled by user")
-            try:
-                if idle_seconds is not None and idle_seconds > 0:
-                    line = await asyncio.wait_for(line_iter.__anext__(), timeout=idle_seconds)
-                else:
-                    line = await line_iter.__anext__()
-            except StopAsyncIteration:
-                break
-            except TimeoutError:
-                raise HarnessError(
-                    f"Local stream stalled: no tokens received for {idle_seconds:.0f}s."
-                ) from None
-            stripped = line.strip()
-            if not stripped or not stripped.startswith("data:"):
-                continue
-            data_str = stripped[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if "usage" in chunk and isinstance(chunk["usage"], dict):
-                parsed_u = _extract_usage(chunk["usage"])
-                if parsed_u:
-                    turn_usage = parsed_u
-                    if on_usage is not None:
-                        on_usage(parsed_u)
-            added_parts: list[str] = []
-            for choice in chunk.get("choices") or []:
-                if choice.get("finish_reason") is not None:
-                    finish_reason = str(choice["finish_reason"])
-                delta = choice.get("delta") or {}
-                piece = delta.get("content")
-                if isinstance(piece, str) and piece:
-                    content_parts.append(piece)
-                    added_parts.append(piece)
-                    if on_text_delta is not None:
-                        on_text_delta(piece)
-                for tc_delta in delta.get("tool_calls") or []:
-                    idx = tc_delta.get("index")
-                    if idx is None:
-                        idx = max(len(tool_calls_by_idx) - 1, 0)
-                    idx = int(idx)
-                    entry = tool_calls_by_idx.setdefault(
-                        idx,
-                        {
-                            "id": f"call_{turn_index}_{idx}",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if tc_delta.get("id"):
-                        entry["id"] = str(tc_delta["id"])
-                    fn_delta = tc_delta.get("function") or {}
-                    if fn_delta.get("name"):
-                        entry["function"]["name"] += str(fn_delta["name"])
-                    if fn_delta.get("arguments"):
-                        arg_piece = str(fn_delta["arguments"])
-                        entry["function"]["arguments"] += arg_piece
-                        added_parts.append(arg_piece)
-            if added_parts:
-                added = "".join(added_parts)
-                stream_tail = (stream_tail + added)[-1200:]
-                chars_since_check += len(added)
-                if chars_since_check >= 256:
-                    chars_since_check = 0
-                    if _has_repetition_loop(stream_tail):
-                        finish_reason = "repetition_loop"
-                        broke_loop = True
-                        break
-        if broke_loop:
-            logger.warning(
-                "[build] Aborted local turn %d stream after detecting repetition loop.",
-                turn_index + 1,
-            )
-
-    ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
-    return "".join(content_parts), ordered_tcs, finish_reason, turn_usage
+    return _summarize
 
 
 async def run_openai_tool_loop(
@@ -588,7 +539,7 @@ async def run_openai_tool_loop(
     model: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
-    dispatch_tool: Callable[[str, str], Awaitable[str]],
+    dispatch_tool: Callable[[str, str], Awaitable[str]] | None = None,
     timeout_seconds: float = 600.0,
     idle_seconds: float | None = None,
     reasoning_effort: str | None = None,
@@ -602,206 +553,223 @@ async def run_openai_tool_loop(
     totals: dict[str, Any] | None = None,
     log_prefix: str = "[build]",
     on_repetition: Callable[[], None] | None = None,
+    caps: ModelCapabilities | None = None,
+    middlewares: list[TurnMiddleware] | None = None,
+    metrics: RunMetrics | None = None,
+    secrets: SecretRegistry | None = None,
+    temperature: float | None = 0.2,
+    result_sink: list[LoopResult] | None = None,
+    tool_executor: ToolExecutor | None = None,
+    trajectory: TrajectoryLog | None = None,
+    hooks: HookDispatcher | None = None,
+    on_turn: Callable[[Any, Any], None] | None = None,
+    on_activity: Callable[[Any], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Shared streaming OpenAI `/chat/completions` tool loop for builds and DIY chat."""
-    url = f"{base_url.rstrip('/')}/chat/completions"
+    """Streaming OpenAI `/chat/completions` tool loop for builds and DIY chat.
+
+    A thin facade over `atlas.engine.loop.LoopEngine` that keeps the original signature.
+    The default middleware is the truncation guard; pass `middlewares` to add stuck
+    detection or verify-on-stop. `result_sink`, when given, receives the `LoopResult`.
+    """
     if totals is None:
-        totals = {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cached_tokens": 0,
-            "reasoning_tokens": 0,
-            "total_tokens": 0,
-            "usage_reported": False,
-        }
-    final_text = ""
-    effective_max_turns = max(1, int(max_turns))
-    client_timeout = httpx.Timeout(
-        connect=15.0,
-        read=max(float(timeout_seconds), 60.0),
-        write=30.0,
-        pool=15.0,
+        totals = empty_totals()
+    if tool_executor is None:
+        if dispatch_tool is None:
+            raise ValueError("run_openai_tool_loop needs dispatch_tool or tool_executor.")
+        tool_executor = DispatchToolExecutor(dispatch_tool, on_tool_call=on_tool_call)
+    resolved_caps = caps or resolve_model_capabilities(model, provider="local")
+    transport = OpenAICompatTransport(
+        base_url,
+        model,
+        timeout_seconds=timeout_seconds,
+        idle_seconds=idle_seconds,
+        reasoning_effort=reasoning_effort,
+        max_completion_tokens=max_completion_tokens,
+        temperature=temperature,
+        secrets=secrets,
     )
-    rep_hint = repetition_recovery_hint or (
-        "Your `{names}` call entered a repeating output loop (e.g. inventing long base64 "
-        "data) and was stopped. Call `write_file` again using the tiny 1x1 JPEG data URI "
-        "from your instructions (`data:image/jpeg;base64,...` under 200 chars), never a large "
-        "base64 blob."
+    engine = LoopEngine(
+        transport=transport,
+        tools=tool_executor,
+        tool_schemas=tools,
+        caps=resolved_caps,
+        middlewares=middlewares if middlewares is not None else [TruncationGuardMiddleware()],
+        max_turns=max_turns,
+        metrics=metrics,
+        totals=totals,
+        on_text_delta=on_text_delta,
+        on_repetition=on_repetition,
+        repetition_recovery_hint=repetition_recovery_hint,
+        truncated_text_hint=truncated_text_hint,
+        log_prefix=log_prefix,
+        trajectory=trajectory,
+        hooks=hooks,
+        on_turn=on_turn,
+        on_activity=on_activity,
     )
-    text_hint = truncated_text_hint or (
-        "Your response stopped before calling a file tool. Call `write_file` directly with "
-        "concise content and continue."
+    try:
+        result = await engine.run(messages, cancel_event=cancel_event)
+    except TransportError as exc:
+        usage = dict(totals) if totals.get("usage_reported") else None
+        raise HarnessError(str(exc), usage=usage) from exc
+    finally:
+        await transport.aclose()
+    if result_sink is not None:
+        result_sink.append(result)
+    return result.final_text, totals
+
+
+def _build_tool_registry(
+    resolved_app_dir: Path,
+    *,
+    allow_shell: bool,
+    protected_lower: set[str] | None,
+    sandbox_cfg: SeatbeltConfig | None = None,
+    repo_map: bool = False,
+    history: FileHistoryManager | None = None,
+    include_undo: bool = False,
+) -> ToolRegistry:
+    """The build tools as a `ToolRegistry`: reads run in parallel, writes take file locks."""
+    registry = ToolRegistry()
+    schemas = {t["function"]["name"]: t["function"] for t in _tool_schemas(allow_shell=True)}
+
+    def spec(name: str, **kw: Any) -> ToolSpec:
+        fn = schemas[name]
+        return ToolSpec(
+            name=name,
+            description=str(fn.get("description") or ""),
+            parameters=dict(fn.get("parameters") or {}),
+            **kw,
+        )
+
+    def file_lock(args: dict[str, Any]) -> list[str]:
+        return [file_resource(str(args.get("path") or "."), resolved_app_dir)]
+
+    async def list_files(path: str = ".", **_extra: Any) -> str:
+        return _list_files_tool(resolved_app_dir, str(path or "."))
+
+    async def read_file(
+        path: str = "", start_line: int = 1, end_line: int = 500, **_extra: Any
+    ) -> str:
+        return _read_file_tool(
+            resolved_app_dir,
+            str(path or ""),
+            start_line=int(start_line or 1),
+            end_line=int(end_line or 500),
+        )
+
+    async def write_file(path: str = "", content: Any = "", **_extra: Any) -> str:
+        return _write_file_tool(
+            resolved_app_dir,
+            str(path or ""),
+            content,
+            protected_lower=protected_lower,
+            history=history,
+        )
+
+    async def edit_file(
+        path: str = "", old_text: Any = "", new_text: Any = "", **_extra: Any
+    ) -> str:
+        return _edit_file_tool(
+            resolved_app_dir,
+            str(path or ""),
+            old_text,
+            new_text,
+            protected_lower=protected_lower,
+            history=history,
+        )
+
+    read_only = ToolAnnotations(read_only_hint=True, idempotent_hint=True)
+    # Workspace files are the model's own work: it must see their exact bytes to edit them,
+    # so file tools are not taint-wrapped. `read_file` paginates itself (28k chars).
+    registry.register(spec("list_files", annotations=read_only, untrusted_output=False),
+                      list_files)
+    registry.register(
+        spec("read_file", annotations=read_only, untrusted_output=False,
+             max_output_chars=_MAX_READ_CHARS + 2_000),
+        read_file,
     )
-    async with httpx.AsyncClient(timeout=client_timeout) as client:
-        for turn in range(effective_max_turns):
-            if cancel_event is not None and cancel_event.is_set():
-                raise asyncio.CancelledError("Cancelled by user")
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "stream": True,
-                "stream_options": {"include_usage": True},
-                "temperature": 0.2,
-            }
-            if reasoning_effort is not None:
-                payload["reasoning_effort"] = reasoning_effort
-            if max_completion_tokens is not None:
-                payload["max_completion_tokens"] = int(max_completion_tokens)
+    registry.register(
+        spec("write_file", is_mutating=True, untrusted_output=False,
+             declared_resources_fn=file_lock),
+        write_file,
+    )
+    registry.register(
+        spec("edit_file", is_mutating=True, untrusted_output=False,
+             declared_resources_fn=file_lock),
+        edit_file,
+    )
+    # `run_command` is always registered so a call to it gets a clear refusal, but its
+    # schema is only offered to the model when the shell is allowed.
+    async def run_command(
+        command: str = "", timeout_seconds: int = 60, **_extra: Any
+    ) -> str:
+        if not allow_shell:
+            return "Error: run_command is disabled; use file tools only."
+        return await _run_command_tool(
+            resolved_app_dir,
+            str(command or ""),
+            timeout_seconds=int(timeout_seconds or 60),
+            sandbox_cfg=sandbox_cfg,
+        )
 
-            turn_counted = False
+    registry.register(
+        spec(
+            "run_command",
+            is_mutating=True,
+            annotations=ToolAnnotations(destructive_hint=True),
+            declared_resources_fn=lambda _args: [TERMINAL_RESOURCE],
+            terminal_output=True,
+        ),
+        run_command,
+    )
+    if repo_map:
 
-            def _on_usage(u: dict[str, int]) -> None:
-                nonlocal turn_counted
-                if not turn_counted:
-                    turn_counted = True
-                    _merge_usage(totals, u)
+        async def lookup(query: str = "", **_extra: Any) -> str:
+            return lookup_repo_map(resolved_app_dir, str(query or ""))
 
-            content, tool_calls, finish_reason, turn_usage = await _stream_chat_completion(
-                client,
-                url,
-                payload,
-                turn_index=turn,
-                on_usage=_on_usage,
-                on_text_delta=on_text_delta,
-                idle_seconds=idle_seconds,
-                cancel_event=cancel_event,
+        fn = LOOKUP_REPO_MAP_SCHEMA["function"]
+        registry.register(
+            ToolSpec(
+                name="lookup_repo_map",
+                description=str(fn["description"]),
+                parameters=dict(fn["parameters"]),
+                annotations=read_only,
+                untrusted_output=False,  # already wrapped by lookup_repo_map
+            ),
+            lookup,
+        )
+    if include_undo and history is not None:
+
+        async def undo_edit(path: str = "", **_extra: Any) -> str:
+            target, rel_posix = _resolve_workspace_path(
+                resolved_app_dir, str(path or ""), for_write=True
             )
-            if turn_usage and not turn_counted:
-                _merge_usage(totals, turn_usage)
-            if finish_reason == "repetition_loop" and on_repetition is not None:
-                on_repetition()
+            if protected_lower and rel_posix.lower() in protected_lower:
+                return _protected_error(rel_posix)
+            try:
+                prev = history.undo(target)
+            except EditError as exc:
+                return f"Error: {exc}"
+            atomic_write_text(target, prev)
+            return f"Restored {rel_posix} ({len(prev.encode('utf-8'))} bytes)."
 
-            if tool_calls:
-                valid_tcs: list[dict[str, Any]] = []
-                bad_names: list[str] = []
-                for tc in tool_calls:
-                    fn = tc.get("function") or {}
-                    tname = str(fn.get("name") or "")
-                    targs = str(fn.get("arguments") or "")
-                    if finish_reason == "repetition_loop":
-                        bad_names.append(tname or "tool")
-                        continue
-                    try:
-                        parsed_args = json.loads(targs) if targs.strip() else {}
-                        if not isinstance(parsed_args, dict):
-                            raise ValueError("arguments must be a JSON object")
-                    except (json.JSONDecodeError, ValueError):
-                        bad_names.append(tname or "tool")
-                        continue
-                    valid_tcs.append(tc)
-
-                if valid_tcs:
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": content or None,
-                            "tool_calls": valid_tcs,
-                        }
-                    )
-                    call_summary: list[str] = []
-                    for tc in valid_tcs:
-                        fn = tc.get("function") or {}
-                        tname = str(fn.get("name") or "")
-                        targs = str(fn.get("arguments") or "")
-                        if on_tool_call is not None:
-                            on_tool_call(tname, targs)
-                        tool_output = await dispatch_tool(tname, targs)
-                        target_hint = ""
-                        with contextlib.suppress(Exception):
-                            parsed = json.loads(targs) if targs.strip() else {}
-                            if isinstance(parsed, dict) and parsed.get("path"):
-                                target_hint = f"({parsed['path']})"
-                        call_summary.append(f"{tname}{target_hint}")
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": str(tc.get("id") or f"call_{turn}"),
-                                "content": tool_output,
-                            }
-                        )
-                    if bad_names and turn + 1 < effective_max_turns:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"Note: truncated/invalid JSON tool call(s) skipped: "
-                                    f"{', '.join(bad_names)}. Retry those cleanly with "
-                                    "shorter valid JSON."
-                                ),
-                            }
-                        )
-                    logger.info(
-                        "%s local turn %d: %s (in=%s out=%s, finish=%s)",
-                        log_prefix,
-                        turn + 1,
-                        ", ".join(call_summary),
-                        turn_usage.get("prompt_tokens", "?"),
-                        turn_usage.get("completion_tokens", "?"),
-                        finish_reason or "stop",
-                    )
-                    continue
-
-                # Every tool call had truncated/invalid JSON or hit repetition_loop.
-                # Never append malformed tool_calls JSON into history (crashes LM Studio).
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": (
-                            content.strip()
-                            or "[Incomplete tool call omitted due to output limit.]"
-                        ),
-                    }
-                )
-                logger.info(
-                    "%s local turn %d: %s recovered (in=%s out=%s, finish=%s)",
-                    log_prefix,
-                    turn + 1,
-                    ", ".join(bad_names),
-                    turn_usage.get("prompt_tokens", "?"),
-                    turn_usage.get("completion_tokens", "?"),
-                    finish_reason or "error",
-                )
-                if turn + 1 >= effective_max_turns:
-                    break
-                if finish_reason == "repetition_loop":
-                    recovery_msg = rep_hint.format(names=", ".join(bad_names))
-                else:
-                    recovery_msg = (
-                        f"Your `{', '.join(bad_names)}` tool call was truncated before "
-                        "producing valid JSON (hit max_completion_tokens). Call "
-                        "the tool again with shorter, valid JSON content."
-                    )
-                messages.append({"role": "user", "content": recovery_msg})
-                continue
-
-            messages.append({"role": "assistant", "content": content or ""})
-            if finish_reason in ("length", "repetition_loop") and (
-                turn + 1 < effective_max_turns
-            ):
-                logger.info(
-                    "%s local turn %d: text %s (in=%s out=%s)",
-                    log_prefix,
-                    turn + 1,
-                    finish_reason,
-                    turn_usage.get("prompt_tokens", "?"),
-                    turn_usage.get("completion_tokens", "?"),
-                )
-                messages.append({"role": "user", "content": text_hint})
-                continue
-
-            logger.info(
-                "%s local turn %d: final summary (in=%s out=%s, finish=%s)",
-                log_prefix,
-                turn + 1,
-                turn_usage.get("prompt_tokens", "?"),
-                turn_usage.get("completion_tokens", "?"),
-                finish_reason or "stop",
-            )
-            final_text = content
-            break
-    return final_text, totals
+        registry.register(
+            ToolSpec(
+                name="undo_edit",
+                description="Restore a file to its content before the last edit or write.",
+                parameters={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                is_mutating=True,
+                untrusted_output=False,
+                declared_resources_fn=file_lock,
+            ),
+            undo_edit,
+        )
+    return registry
 
 
 class LocalOpenAIAdapter:
@@ -839,9 +807,23 @@ class LocalOpenAIAdapter:
         max_completion_tokens: int | None = None,
         max_turns: int = 24,
         protected_files: set[str] | list[str] | tuple[str, ...] | None = None,
+        raise_on_stuck: bool = False,
+        sandbox_allow_localhost: bool = False,
+        repo_map: bool = False,
+        trajectory_path: Path | None = None,
+        hooks: HookDispatcher | None = None,
+        agent_tools: bool = False,
     ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
-        """Run a multi-turn OpenAI tool-calling loop inside `app_dir` without `os.chdir`."""
-        del sandbox, skill_dirs  # skill paths are indexed in prompt_text & readable under .agents/
+        """Run a multi-turn OpenAI tool-calling loop inside `app_dir` without `os.chdir`.
+
+        `sandbox=True` runs `run_command` under macOS Seatbelt (network off unless
+        `sandbox_allow_localhost`). `repo_map=True` adds a frozen repo digest to the
+        system prompt and a `lookup_repo_map` tool. `trajectory_path` records every turn
+        (`runs/<id>/local_turns.jsonl`). `agent_tools=True` offers `update_steps`,
+        `update_focus` and `task_tracker` (a live plan in the workflow UI) within the
+        local tool budget.
+        """
+        del skill_dirs  # skill paths are indexed in prompt_text & readable under .agents/
         app_dir.mkdir(parents=True, exist_ok=True)
         resolved_app_dir = app_dir.resolve()
         before_hashes = snapshot_file_hashes(resolved_app_dir)
@@ -849,10 +831,45 @@ class LocalOpenAIAdapter:
         protected_lower = _normalize_protected_set(before_hashes, protected_files)
 
         shell_hint = ", `run_command`" if allow_shell else ""
-        system_prompt = _SYSTEM_PROMPT_BASE.format(
-            shell_hint=shell_hint, tiny_jpeg_uri=_TINY_JPEG_URI
+        registry_prompt = PromptRegistry("build")
+        registry_prompt.register(
+            TextSection(
+                "role",
+                _SYSTEM_PROMPT_BASE.format(shell_hint=shell_hint, tiny_jpeg_uri=_TINY_JPEG_URI),
+            )
         )
+        rules = discover_hierarchy_rules(resolved_app_dir, resolved_app_dir)
+        if rules:
+            registry_prompt.register(
+                TextSection(
+                    "rules",
+                    render_rules_block(rules, root=resolved_app_dir),
+                    tier=CacheTier.DYNAMIC,
+                )
+            )
+        if repo_map:
+            digest = build_or_load_repo_map(resolved_app_dir)
+            registry_prompt.register(
+                TextSection(
+                    "repo_map",
+                    "<repo_map>\n"
+                    + wrap_untrusted_tool_result(digest.markdown, source="repo_map")
+                    + "\nUse `lookup_repo_map` for details on a file or symbol.\n</repo_map>",
+                    tier=CacheTier.DYNAMIC,
+                )
+            )
+        system_prompt = registry_prompt.render({})
+        caps = resolve_model_capabilities(candidate.name, provider=candidate.provider)
         tools = _tool_schemas(allow_shell=allow_shell)
+        if repo_map:
+            tools = [*tools, LOOKUP_REPO_MAP_SCHEMA]
+        sandbox_cfg = (
+            SeatbeltConfig(
+                workspace_root=resolved_app_dir, allow_localhost_network=sandbox_allow_localhost
+            )
+            if sandbox and allow_shell
+            else None
+        )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -867,53 +884,86 @@ class LocalOpenAIAdapter:
             "usage_reported": False,
         }
 
-        async def _dispatch_tool(name: str, args_raw: str) -> str:
-            try:
-                args = json.loads(args_raw) if args_raw.strip() else {}
-            except json.JSONDecodeError as exc:
-                return (
-                    f"Tool argument JSON error for '{name}': {exc}. "
-                    "Retry with complete valid JSON (and smaller file content if truncated)."
-                )
-            if not isinstance(args, dict):
-                return f"Tool error for '{name}': arguments must be a JSON object."
+        run_base = trajectory_path.parent if trajectory_path is not None else current_run_dir()
+        artifact_dir = (run_base / "artifacts") if run_base is not None else None
+        file_history = (
+            FileHistoryManager(run_base / "file_history") if run_base is not None else None
+        )
+        secrets = SecretRegistry()
+        secrets.register_env(os.environ)
 
-            try:
-                if name == "list_files":
-                    return _list_files_tool(resolved_app_dir, str(args.get("path") or "."))
-                if name == "read_file":
-                    return _read_file_tool(
-                        resolved_app_dir,
-                        str(args.get("path") or ""),
-                        start_line=int(args.get("start_line") or 1),
-                        end_line=int(args.get("end_line") or 500),
-                    )
-                if name == "write_file":
-                    return _write_file_tool(
-                        resolved_app_dir,
-                        str(args.get("path") or ""),
-                        args.get("content", ""),
-                        protected_lower=protected_lower,
-                    )
-                if name == "edit_file":
-                    return _edit_file_tool(
-                        resolved_app_dir,
-                        str(args.get("path") or ""),
-                        args.get("old_text", ""),
-                        args.get("new_text", ""),
-                        protected_lower=protected_lower,
-                    )
-                if name == "run_command":
-                    if not allow_shell:
-                        return "Error: run_command is disabled; use file tools only."
-                    return await _run_command_tool(
-                        resolved_app_dir,
-                        str(args.get("command") or ""),
-                        timeout_seconds=int(args.get("timeout_seconds") or 60),
-                    )
-                return f"Error: unknown tool '{name}'."
-            except Exception as exc:
-                return f"Error executing '{name}': {exc}"
+        # Tool schemas offered to the model are unchanged (prompt-prefix stable); calls run
+        # through the engine's registry (argument repair, parallel reads, file locks).
+        registry = _build_tool_registry(
+            resolved_app_dir,
+            allow_shell=allow_shell,
+            protected_lower=protected_lower,
+            sandbox_cfg=sandbox_cfg,
+            repo_map=repo_map,
+            history=file_history,
+        )
+        agent_state: AgentToolState | None = None
+        if agent_tools:
+            # The registry also holds `run_command` when the shell is off (to refuse it),
+            # so the budget is counted on the schemas the model is actually offered.
+            chosen = select_agent_tools(
+                caps=caps,
+                base_count=len(tools),
+                include=("update_steps", "update_focus", "task_tracker"),
+            )
+            agent_state = AgentToolState(stage="build")
+            register_agent_tools(registry, agent_state, caps=caps,
+                                 include=chosen, max_tools=len(registry) + len(chosen))
+            tools = [*tools, *agent_tool_schemas(chosen)]
+        check_local_tool_budget(len(tools), caps)
+        ctx_window = int(candidate.context_length or caps.max_context_tokens)
+        condenser = AutoCondenserMiddleware(
+            PipelineCondenser(
+                masking=ObservationMaskingCondenser(),
+                summarizer=LLMSummarizingCondenser(
+                    make_local_summarizer(
+                        candidate.base_url,
+                        candidate.name,
+                        caps,
+                        reasoning_effort=reasoning_effort,
+                    ),
+                    task_tracking=agent_state.tracking_block if agent_state is not None else None,
+                ),
+            ),
+            max_context_tokens=ctx_window,
+        )
+        trajectory = (
+            TrajectoryLog(trajectory_path, secrets=secrets) if trajectory_path is not None else None
+        )
+        hook_dispatcher = hooks if hooks is not None else HookDispatcher(
+            workspace_root=resolved_app_dir
+        )
+        # Builds run unattended: no confirmations, but PolicyRail's hard-deny floor holds.
+        executor = GuardedToolExecutor(
+            RegistryToolExecutor(registry, artifact_dir=artifact_dir, secrets=secrets),
+            workspace_root=resolved_app_dir,
+            policy=NeverConfirm(),
+            hooks=hook_dispatcher or None,
+            in_sandbox=sandbox_cfg is not None and seatbelt_active(sandbox_cfg),
+            trajectory=trajectory,
+        )
+
+        def _on_turn(state: Any, resp: Any) -> None:
+            publish(
+                "turn",
+                "build",
+                None,
+                "",
+                turn=int(getattr(state, "turn", 0)) + 1,
+                finish=resp.finish_reason,
+                tool_calls=len(resp.tool_calls),
+                prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
+                completion_tokens=int(resp.usage.get("completion_tokens") or 0),
+                cached_tokens=int(resp.usage.get("cached_tokens") or 0),
+            )
+
+        loop_results: list[LoopResult] = []
+        stuck_detector = StuckDetector()
 
         async def _run_loop() -> str:
             text, _ = await run_openai_tool_loop(
@@ -921,17 +971,26 @@ class LocalOpenAIAdapter:
                 model=candidate.name,
                 messages=messages,
                 tools=tools,
-                dispatch_tool=_dispatch_tool,
+                tool_executor=executor,
+                trajectory=trajectory,
+                hooks=hook_dispatcher or None,
+                on_turn=_on_turn,
                 timeout_seconds=timeout_seconds,
                 reasoning_effort=reasoning_effort,
                 max_completion_tokens=max_completion_tokens,
                 max_turns=max_turns,
                 totals=totals,
                 log_prefix="[build]",
+                caps=caps,
+                secrets=secrets,
+                middlewares=[TruncationGuardMiddleware(), condenser, stuck_detector],
+                result_sink=loop_results,
             )
             return text
 
         started = time.monotonic()
+        prev_secrets = active_secret_registry()
+        set_active_secret_registry(secrets)
         loop_task: asyncio.Future[str] = asyncio.ensure_future(_run_loop())
         watched: set[asyncio.Future[Any]] = {loop_task}
         stall_task: asyncio.Future[float] | None = None
@@ -948,6 +1007,7 @@ class LocalOpenAIAdapter:
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
+            set_active_secret_registry(prev_secrets)
             if stall_task is not None:
                 await _cancel_quietly(stall_task, grace_seconds=1.0)
             if not loop_task.done():
@@ -975,6 +1035,13 @@ class LocalOpenAIAdapter:
             raise HarnessError(
                 f"Local OpenAI build timed out after {timeout_seconds:.0f}s "
                 f"(model={candidate.name}).",
+                usage=dict(totals) if totals.get("usage_reported") else None,
+            )
+
+        if raise_on_stuck and loop_results and loop_results[-1].stuck:
+            raise HarnessError(
+                f"Local OpenAI build stuck ({loop_results[-1].stuck_scenario}) after "
+                f"{loop_results[-1].turns} turns (model={candidate.name}); handing over.",
                 usage=dict(totals) if totals.get("usage_reported") else None,
             )
 

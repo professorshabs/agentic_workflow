@@ -1,0 +1,171 @@
+"""Agent Client Protocol (ACP) wire format and version quirks (ADR 0002 C1).
+
+ACP is JSON-RPC 2.0 over stdio, one JSON object per line. This module holds everything
+protocol-shaped (framing, capability negotiation, update parsing) so `acp.py` only deals
+with processes and policy, and a protocol revision touches one file.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from atlas.schemas import StrictModel
+
+PROTOCOL_VERSION = 1
+
+# Known ACP agents. `claude-agent-acp` and `codex-acp` are Zed's adapters run via npx.
+ACP_PRESETS: dict[str, list[str]] = {
+    "agy": ["agy", "acp"],
+    "claude": ["npx", "-y", "@zed-industries/claude-agent-acp"],
+    "opencode": ["opencode", "acp"],
+    "codex": ["npx", "-y", "@zed-industries/codex-acp"],
+}
+
+# Environment prefixes each preset needs (credentials are still scoped per `auth`).
+ACP_PRESET_ENV_PREFIXES: dict[str, tuple[str, ...]] = {
+    "agy": ("GEMINI_", "GOOGLE_", "ANTIGRAVITY_", "CLOUDSDK_"),
+    "claude": ("ANTHROPIC_", "CLAUDE_", "NPM_", "NODE_"),
+    "opencode": ("OPENCODE_",),
+    "codex": ("OPENAI_", "CODEX_", "NPM_", "NODE_"),
+}
+
+
+class ACPCapabilities(StrictModel):
+    protocol_version: str
+    supports_streaming: bool = True
+    supports_modes: bool = False
+    supports_read_only: bool = False
+    supports_load_session: bool = False
+    supports_images: bool = False
+    auth_methods: list[str] = []
+    agent_name: str | None = None
+    agent_version: str | None = None
+
+
+class ACPProtocolError(RuntimeError):
+    def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+def encode_request(request_id: int, method: str, params: dict[str, Any] | None = None) -> bytes:
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
+    if params is not None:
+        msg["params"] = params
+    return (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def encode_notification(method: str, params: dict[str, Any] | None = None) -> bytes:
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    return (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def encode_response(
+    request_id: Any, *, result: Any = None, error: dict[str, Any] | None = None
+) -> bytes:
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+    if error is not None:
+        msg["error"] = error
+    else:
+        msg["result"] = result
+    return (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def parse_line(line: bytes | str) -> dict[str, Any] | None:
+    """Parse one stdout line; None for blank lines and non-JSON noise (logged by caller)."""
+    text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
+    text = text.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        msg = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
+def initialize_params(*, allow_writes: bool) -> dict[str, Any]:
+    return {
+        "protocolVersion": PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": {"readTextFile": True, "writeTextFile": allow_writes},
+            "terminal": False,
+        },
+    }
+
+
+def negotiate(result: Any) -> ACPCapabilities:
+    """Normalize an `initialize` result across agent versions."""
+    data = result if isinstance(result, dict) else {}
+    caps = data.get("agentCapabilities") or data.get("capabilities") or {}
+    prompt_caps = caps.get("promptCapabilities") or {}
+    version = data.get("protocolVersion", PROTOCOL_VERSION)
+    info = data.get("agentInfo") or {}
+    methods = data.get("authMethods") or []
+    return ACPCapabilities(
+        protocol_version=str(version),
+        supports_streaming=True,
+        supports_modes=bool(caps.get("modes") or data.get("modes")),
+        supports_read_only=bool(caps.get("readOnly")),
+        supports_load_session=bool(caps.get("loadSession")),
+        supports_images=bool(prompt_caps.get("image")),
+        auth_methods=[
+            str(m.get("id") or m.get("name")) for m in methods if isinstance(m, dict)
+        ],
+        agent_name=str(info.get("name")) if info.get("name") else None,
+        agent_version=str(info.get("version")) if info.get("version") else None,
+    )
+
+
+def update_text(params: Any) -> str:
+    """Assistant text carried by a `session/update` notification (else "")."""
+    if not isinstance(params, dict):
+        return ""
+    update = params.get("update") or {}
+    kind = update.get("sessionUpdate") or update.get("type")
+    if kind not in ("agent_message_chunk", "agent_message"):
+        return ""
+    content = update.get("content") or {}
+    if isinstance(content, dict) and content.get("type", "text") == "text":
+        return str(content.get("text") or "")
+    if isinstance(content, list):
+        return "".join(
+            str(c.get("text") or "") for c in content if isinstance(c, dict)
+        )
+    return ""
+
+
+def permission_response(options: Any, *, allow: bool) -> dict[str, Any]:
+    """Pick an option for `session/request_permission` (or cancel when none fits)."""
+    wanted = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
+    for kind in wanted:
+        for opt in options if isinstance(options, list) else []:
+            if isinstance(opt, dict) and opt.get("kind") == kind and opt.get("optionId"):
+                return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def text_prompt(text: str) -> list[dict[str, Any]]:
+    return [{"type": "text", "text": text}]
+
+
+__all__ = [
+    "ACP_PRESETS",
+    "ACP_PRESET_ENV_PREFIXES",
+    "PROTOCOL_VERSION",
+    "ACPCapabilities",
+    "ACPProtocolError",
+    "encode_notification",
+    "encode_request",
+    "encode_response",
+    "initialize_params",
+    "negotiate",
+    "parse_line",
+    "permission_response",
+    "text_prompt",
+    "update_text",
+]

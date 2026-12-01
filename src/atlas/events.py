@@ -10,15 +10,24 @@ rebuilds an approximate timeline from the artifacts of runs made before events e
 from __future__ import annotations
 
 import bisect
+import contextlib
 import json
 import logging
 import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
+
+from atlas.engine.secrets import (
+    REDACTED,
+    SENSITIVE_HEADER_NAMES,
+    active_secret_registry,
+    redact_url_query,
+)
 
 logger = logging.getLogger("atlas.events")
 
@@ -61,8 +70,16 @@ _LOG_PREFIX_RE = re.compile(r"^\[([a-z_0-9]+)\]")
 
 
 def redact(text: str, limit: int = _MAX_TEXT) -> str:
-    """Mask API-key-shaped strings and cap the length of text sent to the browser."""
-    cleaned = _SECRET_RE.sub("[redacted]", text)
+    """Mask secrets and cap the length of text sent to the browser.
+
+    Known secret values (an active `SecretRegistry`) go first, then API-key-shaped
+    strings, then credential query parameters and `user:pass@` in URLs.
+    """
+    registry = active_secret_registry()
+    cleaned = registry.mask_text(text) if registry is not None else text
+    cleaned = _SECRET_RE.sub("[redacted]", cleaned)
+    if "=" in cleaned or "@" in cleaned:
+        cleaned = redact_url_query(cleaned)
     if len(cleaned) > limit:
         cleaned = cleaned[:limit] + " ...[truncated]"
     return cleaned
@@ -79,7 +96,12 @@ def _clean(value: Any, depth: int = 0) -> Any:
     if depth > 5:
         return redact(str(value), 300)
     if isinstance(value, dict):
-        return {str(k): _clean(v, depth + 1) for k, v in list(value.items())[:300]}
+        return {
+            str(k): (
+                REDACTED if str(k).lower() in SENSITIVE_HEADER_NAMES else _clean(v, depth + 1)
+            )
+            for k, v in list(value.items())[:300]
+        }
     if isinstance(value, (list, tuple, set)):
         return [_clean(v, depth + 1) for v in list(value)[:500]]
     return redact(str(value))
@@ -230,6 +252,41 @@ def detach(bus: RunEventBus) -> None:
     with _ACTIVE_LOCK:
         if bus in _ACTIVE:
             _ACTIVE.remove(bus)
+
+
+@contextlib.contextmanager
+def ensure_persistent_bus() -> Iterator[RunEventBus | None]:
+    """Make sure a run writes `runs/<id>/events.jsonl`, with or without `--ui` (B1).
+
+    When a persisting bus is already attached (the live UI, or the chat build view), it
+    is reused, so events are never written twice. Otherwise a headless bus is attached for
+    the duration of the block. Set `ATLAS_EVENTS=0` to turn this off.
+    """
+    if os.environ.get("ATLAS_EVENTS", "").strip() == "0":
+        yield None
+        return
+    with _ACTIVE_LOCK:
+        already = any(getattr(b, "_persist", False) for b in _ACTIVE)
+    if already:
+        yield None
+        return
+    bus = RunEventBus(persist=True)
+    attach(bus)
+    try:
+        yield bus
+    finally:
+        detach(bus)
+        bus.close()
+
+
+def current_run_dir() -> Path | None:
+    """`runs/<id>/` of the run being recorded, when a bus is bound to one."""
+    with _ACTIVE_LOCK:
+        buses = list(_ACTIVE)
+    for bus in buses:
+        if bus.out_dir is not None:
+            return bus.out_dir
+    return None
 
 
 def publishing() -> bool:

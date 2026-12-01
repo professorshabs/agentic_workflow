@@ -298,8 +298,14 @@ async def test_local_openai_adapter_workspace_boundaries_and_skill_symlinks(tmp_
 
     assert not (tmp_path / "pwned.txt").exists()
     assert "escapes workspace directory" in tool_outputs[0]
-    assert "escapes workspace directory" in tool_outputs[1]
-    assert "Modifying files inside '.agents/' is not permitted" in tool_outputs[2]
+    # The PolicyRail floor now refuses the escaping write before the tool even runs.
+    assert "outside the workspace" in tool_outputs[1] or (
+        "escapes workspace directory" in tool_outputs[1]
+    )
+    # `.agents/skills/demo` links outside the workspace, so the policy refuses it first.
+    assert "outside the workspace" in tool_outputs[2] or (
+        "Modifying files inside '.agents/' is not permitted" in tool_outputs[2]
+    )
     assert "# Demo Skill" in tool_outputs[3]
     assert "run_command is disabled" in tool_outputs[4]
 

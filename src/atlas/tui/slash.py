@@ -6,12 +6,45 @@ import re
 import shlex
 from dataclasses import dataclass, field
 
+# Alternative spellings mapped to the command that handles them.
+COMMAND_ALIASES: dict[str, str] = {
+    "undo": "rewind",
+    "quit": "exit",
+    "grillme": "grill-me",
+    "ml": "multiline",
+    "t": "theme",
+}
+
+# Arguments an alias implies when it is typed bare: `/undo` is "rewind one turn" (bare
+# `/rewind` opens the turn picker instead).
+ALIAS_DEFAULT_ARGS: dict[str, tuple[str, ...]] = {"undo": ("1",)}
+
+# Commands handled by the interactive session (aliases resolve to these first).
+KNOWN_COMMANDS: frozenset[str] = frozenset(
+    {
+        "build", "spec", "model", "supervise", "handoff", "qdrant", "brain", "permissions",
+        "local", "tokens", "compact", "clear", "resume", "history", "verify", "doctor",
+        "help", "exit",
+        # Wave 4 (ADR 0002 D3/D4/B9/C7)
+        "plan", "context", "rewind", "fork", "grill-me", "goal", "learn", "btw", "diff",
+        "artifact",
+        # Tier 1 TUI upgrades
+        "edit-prompt", "multiline", "expand", "copy", "export", "theme", "jobs", "stream",
+    }
+)
+
+
+def canonical_command(name: str) -> str:
+    """Lower-case command name with aliases resolved (`undo` -> `rewind`)."""
+    low = name.strip().lower()
+    return COMMAND_ALIASES.get(low, low)
+
 
 @dataclass(frozen=True)
 class ParsedCommand:
-    """Parsed slash command or plain chat message."""
+    """Parsed slash command, `!` shell escape, `?` shortcuts query, or plain chat message."""
 
-    kind: str  # "slash" | "chat"
+    kind: str  # "slash" | "shell" | "shortcuts" | "chat"
     name: str = ""
     args: list[str] = field(default_factory=list)
     raw_arg: str = ""
@@ -46,13 +79,19 @@ def parse_user_input(raw: str) -> ParsedCommand:
     text = raw.strip()
     if not text:
         return ParsedCommand(kind="chat", raw_arg="")
+    if text == "?":
+        return ParsedCommand(kind="shortcuts", name="?", raw_arg="")
+    if text.startswith("!"):
+        return ParsedCommand(kind="shell", name="!", raw_arg=text[1:].strip())
     if text.startswith("/"):
         body = text[1:].strip()
         if not body:
             return ParsedCommand(kind="slash", name="help")
         parts = body.split(None, 1)
-        cmd_name = parts[0].lower()
+        cmd_name = canonical_command(parts[0])
         rest = parts[1].strip() if len(parts) > 1 else ""
+        if not rest and parts[0].lower() in ALIAS_DEFAULT_ARGS:
+            rest = " ".join(ALIAS_DEFAULT_ARGS[parts[0].lower()])
         try:
             tokens = shlex.split(rest) if rest else []
         except ValueError:

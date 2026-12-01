@@ -5,6 +5,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -388,6 +389,11 @@ def main() -> None:
     doctor_parser.add_argument("--config", type=Path, default=None)
     doctor_parser.add_argument("--live", action="store_true", help="run live local smoke check")
     doctor_parser.add_argument("--json", action="store_true")
+    doctor_parser.add_argument(
+        "--conformance",
+        action="store_true",
+        help="run five live probes against each configured harness (uses your subscriptions)",
+    )
 
     detect_parser = sub.add_parser(
         "detect-local", help="probe local Ollama / LM Studio models and verify readiness"
@@ -785,6 +791,8 @@ def main() -> None:
         elif args.cmd == "validate-config":
             router = ModelRouter(args.config)
             print(f"Config valid: {router.path}")
+            for warning in router.deprecated_model_warnings():
+                print(f"  warning: {warning}")
         elif args.cmd == "deploy-check":
             if not args.product_dir.is_dir():
                 raise FileNotFoundError(f"Product folder not found: {args.product_dir}")
@@ -813,7 +821,10 @@ def main() -> None:
                 sys.exit(1)
         elif args.cmd == "doctor":
             router = ModelRouter(args.config)
-            report = asyncio.run(run_doctor(router, live=args.live))
+            doctor_kwargs: dict[str, Any] = {"live": args.live}
+            if args.conformance:
+                doctor_kwargs["conformance"] = True
+            report = asyncio.run(run_doctor(router, **doctor_kwargs))
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
@@ -827,6 +838,10 @@ def main() -> None:
                     ver = f" ({chk['version']})" if chk.get("version") else ""
                     auth_label = f" [auth={chk['auth_mode']}]" if chk.get("auth_mode") else ""
                     print(f"[{badge}] {chk['provider']}{ver}{auth_label}: {chk.get('details', '')}")
+                    if chk.get("auth_source"):
+                        print(f"       using {chk['auth_source']}")
+                    if chk.get("env_override_warning"):
+                        print(f"       WARNING: {chk['env_override_warning']}")
                     if not ok and chk.get("login_hint"):
                         print(f"       hint: {chk['login_hint']}")
                     if "role_isolation" in chk:
@@ -837,6 +852,19 @@ def main() -> None:
                             else "       WARNING: this Claude Code has no --safe-mode; role "
                             "calls can read CLAUDE.md files and your plugins. Update it."
                         )
+                for name, probes in (report.get("conformance") or {}).items():
+                    print(f"Conformance: {name}")
+                    for probe in probes:
+                        mark = "PASS" if probe["passed"] else "FAIL"
+                        print(
+                            f"  [{mark}] {probe['probe']} ({probe['latency_ms']:.0f} ms) "
+                            f"{probe['detail']}"
+                        )
+                whoami = report.get("whoami") or []
+                if whoami:
+                    print("Credentials in this shell (masked):")
+                    for item in whoami:
+                        print(f"  {item['source']}")
                 skills_info = report.get("skills") or {}
                 if skills_info.get("configured"):
                     resolved = ", ".join(skills_info.get("resolved") or []) or "(none)"

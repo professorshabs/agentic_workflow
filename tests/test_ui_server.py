@@ -79,7 +79,12 @@ def test_event_stream_resumes_after_last_event_id(server):
 
 @pytest.mark.parametrize(
     "headers",
-    [{"Host": "evil.example"}, {"Origin": "http://evil.example"}],
+    [
+        {"Host": "evil.example"},
+        {"Origin": "http://evil.example"},
+        {"Host": "127.0.0.1"},
+        {"Origin": "null"},
+    ],
 )
 def test_other_hosts_and_origins_are_refused(server, headers):
     resp, _ = _get(server, "/api/events", headers)

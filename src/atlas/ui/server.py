@@ -22,6 +22,7 @@ from types import TracebackType
 from typing import Any, TextIO
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from atlas.artifacts import ArtifactStore, normalize_artifact_name, run_artifacts_dir
 from atlas.events import (
     RunEventBus,
     UILogHandler,
@@ -30,6 +31,7 @@ from atlas.events import (
     load_run_events_with_offset,
     redact,
 )
+from atlas.net_guard import is_local_client_request, raw_request_target
 
 logger = logging.getLogger("atlas.ui")
 
@@ -247,11 +249,12 @@ def _make_handler(ui: WorkflowUIServer) -> type[BaseHTTPRequestHandler]:
             return
 
         def _allowed(self) -> bool:
-            hosts = {f"127.0.0.1:{ui.port}", f"localhost:{ui.port}"}
-            if self.headers.get("Host", "") not in hosts:
-                return False
-            origin = self.headers.get("Origin")
-            return origin is None or origin in {f"http://{h}" for h in hosts}
+            return is_local_client_request(
+                headers=self.headers,
+                port=ui.port,
+                client_host=str(self.client_address[0]) if self.client_address else None,
+                request_target=raw_request_target(self.requestline, self.path),
+            )
 
         def _send(self, status: int, body: bytes, content_type: str) -> None:
             self.send_response(status)
@@ -289,6 +292,10 @@ def _make_handler(ui: WorkflowUIServer) -> type[BaseHTTPRequestHandler]:
                 self._stream(parse_qs(parts.query))
             elif path.startswith("/api/artifact/"):
                 self._artifact(unquote(path[len("/api/artifact/") :]))
+            elif path == "/api/artifacts":
+                self._artifact_list()
+            elif path.startswith("/api/artifacts/"):
+                self._review_artifact(unquote(path[len("/api/artifacts/") :]))
             else:
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
 
@@ -311,6 +318,37 @@ def _make_handler(ui: WorkflowUIServer) -> type[BaseHTTPRequestHandler]:
                 return
             safe_body = redact(text, limit=MAX_ARTIFACT_BYTES).encode("utf-8")
             self._send(200, safe_body, ARTIFACTS[name])
+
+        def _review_store(self) -> ArtifactStore | None:
+            out_dir = ui.bus.out_dir
+            return ArtifactStore(run_artifacts_dir(out_dir)) if out_dir is not None else None
+
+        def _artifact_list(self) -> None:
+            """Reviewable artifacts (plan.md, design.md, ...) of this run, read-only."""
+            store = self._review_store()
+            items = [m.model_dump(mode="json") for m in store.list_artifacts()] if store else []
+            self._json({"artifacts": items})
+
+        def _review_artifact(self, name: str) -> None:
+            store = self._review_store()
+            if store is None:
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+            try:
+                normalize_artifact_name(name)
+                meta, text = store.read_artifact(name)
+            except (ValueError, OSError):
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+            if meta.size > MAX_ARTIFACT_BYTES or len(text) > MAX_ARTIFACT_BYTES:
+                self._send(413, b"Artifact too large to show", "text/plain; charset=utf-8")
+                return
+            self._json(
+                {
+                    "artifact": meta.model_dump(mode="json"),
+                    "content": redact(text, limit=MAX_ARTIFACT_BYTES),
+                }
+            )
 
         def _stream(self, query: dict[str, list[str]]) -> None:
             raw_after = self.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]

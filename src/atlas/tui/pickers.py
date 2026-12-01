@@ -1,0 +1,268 @@
+"""Reusable inline arrow-key + fuzzy-filter selectors for Atlas TUI."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from rich.console import Console
+from rich.text import Text
+
+AskFn = Callable[[str], Awaitable[str]]
+
+
+@dataclass(frozen=True)
+class PickerOption:
+    """Selectable option displayed in an inline picker or fallback numbered menu."""
+
+    value: str
+    label: str
+    description: str = ""
+    search_text: str = ""
+
+
+class PickerState:
+    """Pure state machine for arrow navigation, multi-term filtering, and 1-9 hotkeys."""
+
+    def __init__(
+        self, options: Sequence[PickerOption], *, initial_value: str | None = None
+    ) -> None:
+        self.all_options: tuple[PickerOption, ...] = tuple(options)
+        self.query: str = ""
+        self.index: int = next(
+            (i for i, o in enumerate(self.all_options) if o.value == initial_value), 0
+        )
+
+    def filtered(self) -> list[PickerOption]:
+        if not self.query.strip():
+            return list(self.all_options)
+        tokens = [t for t in self.query.lower().split() if t]
+        out: list[PickerOption] = []
+        for opt in self.all_options:
+            hay = f"{opt.label} {opt.description} {opt.search_text} {opt.value}".lower()
+            if all(tok in hay for tok in tokens):
+                out.append(opt)
+        return out
+
+    def move(self, delta: int) -> None:
+        items = self.filtered()
+        if not items:
+            self.index = 0
+            return
+        self.index = (self.index + delta) % len(items)
+
+    def append_char(self, ch: str) -> None:
+        if not ch or not ch.isprintable():
+            return
+        self.query += ch
+        self.index = 0
+
+    def backspace(self) -> None:
+        if self.query:
+            self.query = self.query[:-1]
+            self.index = 0
+
+    def select_hotkey(self, num: int) -> PickerOption | None:
+        items = self.filtered()
+        if 1 <= num <= min(9, len(items)):
+            return items[num - 1]
+        return None
+
+    def current(self) -> PickerOption | None:
+        items = self.filtered()
+        if not items:
+            return None
+        idx = max(0, min(self.index, len(items) - 1))
+        return items[idx]
+
+
+def _render_picker_fragments(
+    title: str,
+    state: PickerState,
+    *,
+    allow_filter: bool,
+    allow_hotkeys: bool,
+    max_visible: int = 12,
+    shortcuts: Mapping[str, str] | None = None,
+) -> StyleAndTextTuples:
+    items = state.filtered()
+    out: StyleAndTextTuples = [("bold", f"{title}\n")]
+    if allow_filter:
+        filter_line = (
+            state.query
+            if state.query
+            else "(type to filter, ↑/↓ move, Enter select, Esc cancel)"
+        )
+        out.append(("ansibrightblack", f"  Filter: {filter_line}\n"))
+    if not items:
+        out.append(("ansibrightblack", "  (no matches)\n"))
+        return out
+
+    idx = max(0, min(state.index, len(items) - 1))
+    start = max(0, min(idx - max_visible // 2, len(items) - max_visible))
+    end = min(len(items), start + max_visible)
+    for row_i in range(start, end):
+        opt = items[row_i]
+        selected = row_i == idx
+        pointer = "▸ " if selected else "  "
+        hotkey = f"{row_i + 1}. " if (allow_hotkeys and row_i < 9 and not state.query) else ""
+        key = next((k for k, v in (shortcuts or {}).items() if v == opt.value), "")
+        key_hint = f" [{key}]" if key else ""
+        row_style = "bold ansigreen" if selected else ""
+        out.append((row_style, f"  {pointer}{hotkey}{opt.label}{key_hint}"))
+        if opt.description:
+            desc_style = "bold" if selected else "ansibrightblack"
+            out.append((desc_style, f"  —  {opt.description}"))
+        out.append(("", "\n"))
+    if len(items) > end:
+        out.append(("ansibrightblack", f"  ... ({len(items) - end} more)\n"))
+    return out
+
+
+async def select_option(
+    title: str,
+    options: Sequence[PickerOption],
+    *,
+    console: Console,
+    ask_fn: AskFn | None = None,
+    interactive: bool | None = None,
+    allow_filter: bool = True,
+    allow_hotkeys: bool = True,
+    initial_value: str | None = None,
+    shortcuts: Mapping[str, str] | None = None,
+) -> PickerOption | None:
+    """Show an interactive arrow-key selector on TTYs, or a numbered prompt fallback.
+
+    - `initial_value` is the option highlighted at start (what a bare Enter picks). Approval
+      cards start on "Deny", so a stray Enter never approves anything.
+    - `shortcuts` maps single letters to option values (`{"y": "yes", "n": "no"}`).
+    - Digit hotkeys work only when filtering is off: with a filter, digits are filter text
+      (session ids and model names often start with one).
+    """
+    if not options:
+        return None
+    keymap = {k.lower(): v for k, v in (shortcuts or {}).items() if len(k) == 1}
+    by_value = {o.value: o for o in options}
+    hotkeys_active = allow_hotkeys and not allow_filter
+    is_interactive = (
+        sys.stdin.isatty() and bool(console.is_terminal) and not bool(console.no_color)
+        if interactive is None
+        else interactive
+    )
+    if not is_interactive:
+        console.print(Text(title, style="bold" if not console.no_color else "none"))
+        for idx, opt in enumerate(options[:20], 1):
+            desc = f" — {opt.description}" if opt.description else ""
+            key = next((k for k, v in keymap.items() if v == opt.value), "")
+            # Labels can hold user text (session titles, prompts): never parse it as markup.
+            console.print(Text(f"  {idx}. {opt.label}{desc}" + (f" [{key}]" if key else "")))
+        if len(options) > 20:
+            console.print(Text(f"  ... {len(options) - 20} more: type a name to pick one"))
+        if ask_fn is not None:
+            raw = (await ask_fn("Select number (or Enter to cancel): ")).strip()
+        else:
+            try:
+                raw = (
+                    await asyncio.to_thread(input, "Select number (or Enter to cancel): ")
+                ).strip()
+            except EOFError:
+                return None
+        if not raw:
+            return None
+        if raw.lower() in keymap and keymap[raw.lower()] in by_value:
+            return by_value[keymap[raw.lower()]]
+        if raw.isdigit():
+            pos = int(raw)
+            if 1 <= pos <= min(20, len(options)):
+                return options[pos - 1]
+            return None
+        low = raw.lower()
+        for opt in options:
+            if opt.value.lower() == low or opt.label.lower() == low:
+                return opt
+        return None
+
+    state = PickerState(options, initial_value=initial_value)
+    kb = KeyBindings()
+    filter_enabled = Condition(lambda: allow_filter)
+
+    @kb.add("up")
+    @kb.add("s-tab")
+    def _up(event: Any) -> None:
+        state.move(-1)
+        event.app.invalidate()
+
+    @kb.add("down")
+    @kb.add("tab")
+    def _down(event: Any) -> None:
+        state.move(1)
+        event.app.invalidate()
+
+    @kb.add("j", filter=~filter_enabled)
+    def _down_j(event: Any) -> None:
+        state.move(1)
+        event.app.invalidate()
+
+    @kb.add("k", filter=~filter_enabled)
+    def _up_k(event: Any) -> None:
+        state.move(-1)
+        event.app.invalidate()
+
+    @kb.add("enter")
+    def _confirm(event: Any) -> None:
+        event.app.exit(result=state.current())
+
+    @kb.add("escape")
+    @kb.add("c-c")
+    def _cancel(event: Any) -> None:
+        event.app.exit(result=None)
+
+    @kb.add("backspace")
+    def _bksp(event: Any) -> None:
+        if allow_filter:
+            state.backspace()
+            event.app.invalidate()
+
+    @kb.add("<any>")
+    def _on_key(event: Any) -> None:
+        if not event.data or len(event.data) != 1 or not event.data.isprintable():
+            return
+        ch = event.data
+        if not state.query and ch.lower() in keymap and keymap[ch.lower()] in by_value:
+            event.app.exit(result=by_value[keymap[ch.lower()]])
+            return
+        if hotkeys_active and ch in "123456789":
+            chosen = state.select_hotkey(int(ch))
+            if chosen is not None:
+                event.app.exit(result=chosen)
+                return
+        if allow_filter:
+            state.append_char(ch)
+            event.app.invalidate()
+
+    control = FormattedTextControl(
+        lambda: _render_picker_fragments(
+            title,
+            state,
+            allow_filter=allow_filter,
+            allow_hotkeys=hotkeys_active,
+            shortcuts=keymap,
+        ),
+        focusable=True,
+        show_cursor=False,
+    )
+    app: Application[PickerOption | None] = Application(
+        layout=Layout(HSplit([Window(content=control, dont_extend_height=True)])),
+        key_bindings=kb,
+        full_screen=False,
+    )
+    return await app.run_async()

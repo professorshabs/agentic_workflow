@@ -1,17 +1,18 @@
 """Core pipeline orchestration and approval recording shared by CLI and API."""
 
 import asyncio
+import functools
 import json
 import logging
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec
 
-from atlas.events import publish, publishing
+from atlas.events import ensure_persistent_bus, publish, publishing
 from atlas.pipeline.build import (
     FixerRequestError,
     build_app,
@@ -379,6 +380,23 @@ def _run_clarifications(
     return spec, clarifications
 
 
+_P = ParamSpec("_P")
+
+
+def _records_run_events(
+    fn: Callable[_P, Coroutine[Any, Any, Path]],
+) -> Callable[_P, Coroutine[Any, Any, Path]]:
+    """Every plan/build run writes `runs/<id>/events.jsonl`, with or without `--ui` (B1)."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Path:
+        with ensure_persistent_bus():
+            return await fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_records_run_events
 async def run_plan(
     spec_path: Path,
     out_root: Path,
@@ -704,6 +722,7 @@ def _load_resumed_artifacts(
     return spec, report_obj, clarifications, plan, e2e_suite
 
 
+@_records_run_events
 async def run_build(
     spec_path: Path,
     out_root: Path,

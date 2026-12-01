@@ -88,6 +88,21 @@ Chat commands:
 - `/resume [<session-id>]`, `/history off`.
 - `/exit` or `Ctrl+D`: save and exit, printing the resume command when history is on.
 
+Added by the harness upgrade (Wave 4, `docs/HARNESS_UPGRADE_BUILD_PLAN.md`):
+
+- `/plan [topic]`: one read-only turn writes a plan to `.atlas/artifacts/plan.md`. You then choose proceed (the approval is bound to the plan's SHA-256), revise, or cancel.
+- `/context`: estimated tokens per part of the prompt (system, tool schemas, summary, conversation) against the context window.
+- `/rewind [n|event_id]` (alias `/undo`): step the conversation back. Nothing is deleted: the next turn starts a new branch. Files are not reverted; Atlas lists the ones those turns changed.
+- `/fork [name]`: copy the current branch into a new session and switch to it.
+- `/grill-me [topic]`: a design interview, one question at a time with a recommended answer. Saved as `design.md`; Atlas can then have the spec writer draft a spec from it.
+- `/goal [--check CMD] [--max N] [--no-changes] <objective>`: keep working until the critics pass. With `--check`, Atlas runs `CMD` itself after each step and stops when it exits 0.
+- `/learn [@file] [note]`: save a lesson about a file to `.atlas/lessons.json`, only after you say yes. It is shown with that file (in `lookup_repo_map`) until the file changes.
+- `/btw <question>`: a side question on a copy of the context. Nothing is added to the conversation or the transcript.
+- `/diff [--stat]`: uncommitted changes (git), or the files this session touched.
+- `/artifact [name]`: list saved plans and designs, or show one.
+
+With `chat.agent_tools: true` (the default), the model can keep a live checklist (`update_steps`) and a focus line (`update_focus`), printed as they change.
+
 Keys: `Esc` or `Ctrl+C` stops the current reply, tool loop or command. During a build, either one asks whether to cancel the build. The session stays open in both cases.
 
 Natural-language build intent is recognised only for clear requests (`build @specs/foo.md`; `build this`; `build me a … app/website/api/tool …`, the last two after a yes) and then follows the same spec preview and confirmation as `/build`. Everything else, including "build fails on CI …", is answered as chat. `/build` stays the unambiguous command.

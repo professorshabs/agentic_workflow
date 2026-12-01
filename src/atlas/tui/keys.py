@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from typing import Any
@@ -29,14 +30,22 @@ class InterruptWatcher:
     clarifying questions).
     """
 
-    def __init__(self, on_interrupt: InterruptFn, *, enabled: bool | None = None) -> None:
+    def __init__(
+        self,
+        on_interrupt: InterruptFn,
+        *,
+        on_background: Callable[[], None] | None = None,
+        enabled: bool | None = None,
+    ) -> None:
         self._on_interrupt = on_interrupt
+        self._on_background = on_background
         self.enabled = sys.stdin.isatty() if enabled is None else enabled
         self._input: Input | None = None
         self._raw: AbstractContextManager[None] | None = None
         self._attached: AbstractContextManager[None] | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
         self.typed_ahead = ""
+        self.last_stopped_at: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -64,6 +73,7 @@ class InterruptWatcher:
         self._input, self._raw, self._attached = inp, raw, attached
 
     def stop(self) -> None:
+        self.last_stopped_at = time.monotonic()
         if self._flush_handle is not None:
             self._flush_handle.cancel()
             self._flush_handle = None
@@ -116,6 +126,8 @@ class InterruptWatcher:
                 self._on_interrupt("esc")
             elif key == Keys.ControlC:
                 self._on_interrupt("ctrl-c")
+            elif key == Keys.ControlB and self._on_background is not None:
+                self._on_background()
             elif key == Keys.ControlH:  # Backspace
                 self.typed_ahead = self.typed_ahead[:-1]
             elif not isinstance(key, Keys) and len(kp.data) == 1 and kp.data.isprintable():

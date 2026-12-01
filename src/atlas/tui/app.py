@@ -4,21 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
+import os
 import shlex
+import shutil
 import signal
+import subprocess
 import sys
+import tempfile
+import time
 import uuid
-from collections.abc import Coroutine, Iterator
+from collections.abc import Coroutine, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import in_terminal, run_in_terminal
+from prompt_toolkit.filters import Condition, has_completions
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.styles import Style
 from rich.console import Console
 
+from atlas.engine.agent_tools import AgentToolState
+from atlas.engine.condenser import summary_messages
+from atlas.engine.escape_filter import strip_pty_queries
+from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk
+from atlas.engine.sandbox import (
+    SeatbeltConfig,
+    cleanup_sandbox_temp,
+    seatbelt_available,
+    wrap_command_with_sandbox,
+)
+from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
+from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.knowledge import (
     KnowledgeConfig,
@@ -36,12 +58,19 @@ from atlas.knowledge import (
 from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_local_brain
 from atlas.local_models import LocalModelCandidate
 from atlas.pipeline.build import default_app_dir
-from atlas.pipeline.verify import verify_app
+from atlas.pipeline.verify import credential_free_env, verify_app
 from atlas.router import ModelRouter, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
 
-from .branding import BrandIdentity, load_branding
+from .background import (
+    BackgroundJob,
+    BackgroundTaskManager,
+    load_user_status_line_command,
+    run_status_line_command,
+    signal_process_group,
+)
+from .branding import BrandIdentity, TUITheme, load_branding
 from .build_view import run_build_from_chat
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
@@ -51,10 +80,12 @@ from .drivers import (
     OpenRouterChatDriver,
     invocation_to_call_dict,
 )
+from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics
 from .keys import InterruptWatcher
+from .pickers import PickerOption, select_option
 from .renderer import TUIRenderer
 from .session import SessionMetadata, SessionStore, record_usage_on_session
-from .slash import classify_build_intent, parse_user_input
+from .slash import canonical_command, classify_build_intent, parse_user_input
 from .spec_writer import (
     draft_spec_with_harness,
     next_available_spec_path,
@@ -62,6 +93,7 @@ from .spec_writer import (
     validate_spec_markdown,
     write_spec_file,
 )
+from .streaming import LiveMarkdownStreamer
 from .supervisors import (
     ConsolidatedGuidance,
     consult_supervisors_parallel,
@@ -69,6 +101,7 @@ from .supervisors import (
     format_raw_reports,
     format_supervisors_label,
 )
+from .tool_blocks import describe_tool_call, describe_tool_start
 from .tools import WorkspaceToolkit
 
 
@@ -93,9 +126,210 @@ def _driver_display(driver: str, candidate: LocalModelCandidate | None) -> str:
     if driver == "gemma":
         if candidate is not None:
             prov = "LM Studio" if candidate.provider == "lm_studio" else "Ollama"
-            return f"Gemma 4 12B ({prov}: {candidate.name})"
-        return "Gemma 4 12B (local unavailable)"
+            return f"Gemma 4 / {prov} ({candidate.name})"
+        return "Gemma 4 (local unavailable)"
     return driver
+
+
+def _read_git_branch(workspace: Path) -> str | None:
+    """Read current git branch or short HEAD SHA from `.git/HEAD` without spawning subprocesses."""
+    cur = workspace.resolve()
+    git_dir: Path | None = None
+    for parent in (cur, *cur.parents):
+        cand = parent / ".git"
+        if cand.is_dir():
+            git_dir = cand
+            break
+        if cand.is_file():
+            try:
+                line = cand.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                break
+            if line.lower().startswith("gitdir:"):
+                target = Path(line.split(":", 1)[1].strip())
+                git_dir = target if target.is_absolute() else (parent / target).resolve()
+            break
+    if git_dir is None:
+        return None
+    head_file = git_dir / "HEAD"
+    if not head_file.is_file():
+        return None
+    try:
+        head = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if head.startswith("ref:"):
+        ref = head.split(":", 1)[1].strip()
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/") :]
+        return ref.rsplit("/", 1)[-1]
+    return head[:8] if head else None
+
+
+def format_bottom_toolbar(
+    *,
+    permissions: str,
+    plan_next: bool,
+    driver: str,
+    ctx_pct: int | None,
+    branch: str | None,
+    stashed: bool,
+    bg_count: int,
+    multiline: bool,
+    width: int = 100,
+    use_unicode: bool = True,
+    transient_hint: str | None = None,
+    status_line_override: str | None = None,
+) -> str:
+    """Render a compact, single-line composer toolbar fitting `width`.
+
+    A transient hint (mode changed, draft stashed) replaces the line briefly. A user status
+    line is appended after Atlas's own badges, never instead of them, so the mode, the
+    stash and running jobs stay visible.
+    """
+    if transient_hint:
+        return f"  {transient_hint}"[: max(width - 2, 20)]
+    extra = ""
+    if status_line_override:
+        extra = "".join(
+            ch for ch in " ".join(status_line_override.splitlines()) if ch.isprintable()
+        ).strip()
+    sep = " · " if use_unicode else " | "
+    mode_lbl = "plan (next)" if plan_next else permissions
+    parts: list[str] = [mode_lbl, driver]
+    if ctx_pct is not None:
+        parts.append(f"{ctx_pct}% ctx")
+    if branch and width >= 72:
+        parts.append(branch)
+    if stashed:
+        parts.append("Stashed")
+    if bg_count > 0:
+        parts.append(f"bg: {bg_count}")
+    if multiline and width >= 72:
+        parts.append("multiline")
+    parts.append("? shortcuts" if width >= 72 else "?")
+    line = "  " + sep.join(parts)
+    if extra and len(line) + len(sep) + 8 <= width:
+        room = width - len(line) - len(sep)
+        return line + sep + (extra if len(extra) <= room else extra[: room - 1] + "…")
+    if len(line) <= width:
+        return line
+    # Drop optional badges from the middle if still wider than narrow terminals.
+    compact = "  " + sep.join(
+        p
+        for p in (
+            mode_lbl,
+            driver,
+            "Stashed" if stashed else None,
+            f"bg:{bg_count}" if bg_count else None,
+            "?",
+        )
+        if p
+    )
+    return compact[: max(width, 20)]
+
+
+# What the prompt returns when Ctrl+P opens the command palette.
+_PALETTE_SENTINEL = "\x00atlas-palette\x00"
+_HINT_SECONDS = 3.0
+
+
+def build_command_palette_options() -> list[PickerOption]:
+    """Return slash commands and quick actions for the `Ctrl+P` command palette."""
+    actions = [
+        PickerOption(
+            "__action:cycle_mode__",
+            "Cycle mode (Shift+Tab)",
+            "ask -> plan -> auto-edit -> read-only",
+        ),
+        PickerOption("__action:toggle_multiline__", "Toggle multiline composer", "/multiline"),
+        PickerOption("__action:toggle_stash__", "Stash / pop draft", "Ctrl+S"),
+        PickerOption("__action:expand_last__", "Expand last detail", "Ctrl+O"),
+        PickerOption("__action:copy_last__", "Copy last reply to clipboard", "/copy"),
+    ]
+    cmds = [PickerOption(cmd, cmd, desc) for cmd, desc in SLASH_COMMANDS]
+    return [*actions, *cmds]
+
+
+def build_prompt_spec(
+    brand: BrandIdentity,
+    *,
+    interactive_color: bool,
+    plan_next: bool = False,
+    multiline: bool = False,
+    theme: TUITheme | None = None,
+) -> tuple[Any, Style | None]:
+    """Return `(message, style)` for the `prompt_toolkit` REPL prompt."""
+    tags: list[str] = []
+    if plan_next:
+        tags.append("plan")
+    if multiline:
+        tags.append("ml")
+    tag_suffix = f" ({', '.join(tags)})" if tags else ""
+    header = f"YOU{tag_suffix}\n"
+    if interactive_color:
+        warn_color = theme.accent_warn if theme is not None else brand.accent_warn
+        prompt_color = theme.accent_prompt if theme is not None else brand.accent_prompt
+        prompt_style = f"bold {warn_color if plan_next else prompt_color}"
+        msg = FormattedText([("class:you", header), ("class:prompt", "❯ ")])
+        style = Style.from_dict(
+            {
+                "you": "ansibrightblack bold",
+                "prompt": prompt_style,
+                "bottom-toolbar": "noreverse ansibrightblack bg:default",
+            }
+        )
+        return msg, style
+    return f"{header}> ", None
+
+
+class _WorkingStatus:
+    """Safely coordinates Rich working spinner around notices, activity rows, and prompts."""
+
+    def __init__(self, renderer: TUIRenderer) -> None:
+        self.renderer = renderer
+        self._status: Any = None
+        self._label = "Thinking..."
+        self._enabled = (
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and not renderer._is_plain()
+            and bool(renderer.console.is_terminal)
+        )
+
+    def start(self, label: str = "Thinking...") -> None:
+        self._label = label
+        if not self._enabled or self._status is not None:
+            return
+        self._status = self.renderer.console.status(
+            f"[dim]{label}[/]",
+            spinner="dots",
+            spinner_style=self.renderer.brand.accent_prompt,
+        )
+        self._status.start()
+
+    def update(self, label: str) -> None:
+        self._label = label
+        if self._status is not None:
+            with contextlib.suppress(Exception):
+                self._status.update(f"[dim]{label}[/]")
+
+    def stop(self) -> None:
+        if self._status is not None:
+            with contextlib.suppress(Exception):
+                self._status.stop()
+            self._status = None
+
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        was_running = self._status is not None
+        if was_running:
+            self.stop()
+        try:
+            yield
+        finally:
+            if was_running:
+                self.start(self._label)
 
 
 async def _confirm_in_terminal(message: str) -> bool:
@@ -161,11 +395,215 @@ class AtlasInteractiveSession:
         self.cancel_event = asyncio.Event()
         # Esc / Ctrl+C while Atlas works: cancels a turn, or asks before cancelling a build.
         self.interrupt_event = asyncio.Event()
-        self.watcher = InterruptWatcher(self._on_interrupt)
+        self.watcher = InterruptWatcher(
+            self._on_interrupt, on_background=self._on_background_request
+        )
         self._busy: str | None = None  # None | "turn" | "build"
         self._active_task: asyncio.Task[Any] | None = None
         self._interactive = sys.stdin.isatty()
+        self._headless_pipe = False
         self._ask_session: PromptSession[str] | None = None
+        self._working = _WorkingStatus(renderer)
+        self.bg_tasks = BackgroundTaskManager()
+        # The streaming reply of the running turn, so prompts can commit its text first.
+        self._active_streamer: LiveMarkdownStreamer | None = None
+        self._bg_detach_event = asyncio.Event()
+        self._pending_bg_notices: list[str] = []
+        self._status_line_cmd: str | None = load_user_status_line_command()
+        # Live plan tools (`chat.agent_tools`, on by default): the model's checklist and
+        # focus line are printed as they change.
+        self.agent_state: AgentToolState | None = (
+            AgentToolState(on_event=self._on_agent_event, stage="chat")
+            if (router.chat_config() or {}).get("agent_tools", True)
+            else None
+        )
+        self._last_toolkit: WorkspaceToolkit | None = None
+        self.secret_registry = SecretRegistry()
+        self.secret_registry.register_env(os.environ)
+        # /plan /context /rewind /fork /grill-me /goal /learn /btw /diff /artifact
+        self.ergonomics = SessionErgonomics(self)
+        # Tier 1 composer/mode/draft/theme/streaming state
+        self._plan_next_turn = False
+        self._stashed_draft: str | None = None
+        self._stashed_auto_restore = False
+        self._multiline_mode = False
+        self._last_idle_esc_at: float = 0.0
+        self._transient_toolbar_hint: str | None = None
+        self._hint_seen: str | None = None
+        self._hint_since = 0.0
+        self._palette_draft = ""
+        self._ctx_pct_cache: int | None = None
+        self._prompt_history: InMemoryHistory | None = None
+        self._terminating = False
+        self._git_branch: str | None = _read_git_branch(self.workspace)
+        self._status_line_text: str | None = None
+        self._stream_markdown = bool((router.chat_config() or {}).get("stream_markdown", False))
+        # `!commands` are the user's own; Seatbelt (workspace-only writes, no credential
+        # reads, network allowed) is opt-in because it breaks `git push`, global installs...
+        self._shell_sandbox = bool((router.chat_config() or {}).get("shell_sandbox", False))
+        start_theme = (router.chat_config() or {}).get("theme")
+        if isinstance(start_theme, str) and start_theme.strip():
+            with contextlib.suppress(ValueError):
+                self.renderer.apply_theme(start_theme)
+
+    # -- Tier 1 composer & mode helpers --------------------------------------------------
+
+    _MODE_CYCLE: tuple[tuple[str, bool], ...] = (
+        ("ask", False),
+        ("ask", True),
+        ("auto-edit", False),
+        ("read-only", False),
+    )
+
+    def cycle_mode(self) -> tuple[str, bool]:
+        """Advance Shift+Tab cycle: `ask -> plan (next) -> auto-edit -> read-only -> ask`."""
+        cur = (self.meta.permissions, self._plan_next_turn)
+        try:
+            idx = self._MODE_CYCLE.index(cur)
+            nxt_perm, nxt_plan = self._MODE_CYCLE[(idx + 1) % len(self._MODE_CYCLE)]
+        except ValueError:
+            nxt_perm, nxt_plan = ("ask", True) if not self._plan_next_turn else ("auto-edit", False)
+        self.meta.permissions = nxt_perm
+        self._plan_next_turn = nxt_plan
+        self.store.save_metadata(self.meta)
+        return nxt_perm, nxt_plan
+
+    def _park_previous_stash(self, incoming: str) -> bool:
+        """The stash holds one draft: move a different earlier one into prompt history (↑)
+        instead of losing it. Returns True when something was parked."""
+        old = self._stashed_draft
+        if old is None or old == incoming or not old.strip():
+            return False
+        if self._prompt_history is not None:
+            self._prompt_history.append_string(old)
+        return True
+
+    def toggle_draft_stash(self, current_text: str) -> tuple[str, str | None]:
+        """Stash non-empty composer text (Ctrl+S), or pop the stash onto an empty composer."""
+        if current_text:
+            parked = self._park_previous_stash(current_text)
+            self._stashed_draft = current_text
+            self._stashed_auto_restore = True
+            self._transient_toolbar_hint = "Draft stashed (Ctrl+S to restore)" + (
+                "; the older stash is in history (↑)" if parked else ""
+            )
+            return "", self._transient_toolbar_hint
+        if self._stashed_draft is not None:
+            restored = self._stashed_draft
+            self._stashed_draft = None
+            self._stashed_auto_restore = False
+            self._transient_toolbar_hint = "Restored stashed draft"
+            return restored, self._transient_toolbar_hint
+        return current_text, None
+
+    def consume_auto_restore_draft(self) -> str:
+        """Restore a Ctrl+S stashed draft once the next prompt is submitted."""
+        if self._stashed_auto_restore and self._stashed_draft is not None:
+            text = self._stashed_draft
+            self._stashed_draft = None
+            self._stashed_auto_restore = False
+            return text
+        return ""
+
+    def handle_idle_escape(
+        self, current_text: str, *, now: float | None = None
+    ) -> tuple[str, str, str | None]:
+        """Handle `Esc` at an idle prompt within an 800 ms double-press window.
+
+        Returns `(action, next_text, hint)` where `action` is one of:
+        `"armed"`, `"cleared"`, `"armed_rewind"`, `"rewind"`, `"noop"`.
+        """
+        ts = time.monotonic() if now is None else now
+        within_window = self._last_idle_esc_at > 0.0 and (ts - self._last_idle_esc_at) <= 0.8
+        if current_text:
+            if within_window:
+                self._last_idle_esc_at = 0.0
+                parked = self._park_previous_stash(current_text)
+                self._stashed_draft = current_text
+                self._stashed_auto_restore = False
+                self._transient_toolbar_hint = "Draft cleared & stashed (Ctrl+S restores)" + (
+                    "; the older stash is in history (↑)" if parked else ""
+                )
+                return "cleared", "", self._transient_toolbar_hint
+            self._last_idle_esc_at = ts
+            self._transient_toolbar_hint = "Press Esc again to clear draft"
+            return "armed", current_text, self._transient_toolbar_hint
+
+        # Empty prompt: guard 1.0 s after turn completion so mid-turn Esc mashing won't rewind.
+        if not self.history:
+            return "noop", current_text, None
+        if self.watcher.last_stopped_at > 0.0 and (ts - self.watcher.last_stopped_at) < 1.0:
+            self._last_idle_esc_at = 0.0
+            return "noop", current_text, None
+        if within_window:
+            self._last_idle_esc_at = 0.0
+            self._transient_toolbar_hint = None
+            return "rewind", current_text, None
+        self._last_idle_esc_at = ts
+        return "armed_rewind", current_text, None
+
+    def edit_draft_in_editor(self, initial_text: str = "") -> str:
+        """Open `$VISUAL` / `$EDITOR` / `vi` on a `0600` temp file and return edited text."""
+        editor_cmd = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        argv = shlex.split(editor_cmd) or ["vi"]
+        fd, raw_path = tempfile.mkstemp(prefix="atlas-prompt-", suffix=".md")
+        os.close(fd)
+        tmp_path = Path(raw_path)
+        try:
+            os.chmod(tmp_path, 0o600)
+            tmp_path.write_text(initial_text, encoding="utf-8")
+            with self.watcher.paused():
+                res = subprocess.run([*argv, str(tmp_path)], check=False)
+            if res.returncode != 0:
+                return initial_text
+            content = tmp_path.read_text(encoding="utf-8", errors="replace")
+            return content[:-1] if content.endswith("\n") else content
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+    def _context_used_pct(self) -> int | None:
+        try:
+            rows, window, _ = self.ergonomics.context_rows()
+        except Exception:
+            return None
+        if not window:
+            return None
+        used = sum(tok for _, tok in rows)
+        return min(100, max(0, round(used * 100 / window)))
+
+    def _current_hint(self) -> str | None:
+        """The transient toolbar hint, shown for a few seconds instead of one redraw."""
+        hint = self._transient_toolbar_hint
+        now = time.monotonic()
+        if hint != self._hint_seen:
+            self._hint_seen, self._hint_since = hint, now
+        elif hint is not None and now - self._hint_since > _HINT_SECONDS:
+            self._transient_toolbar_hint = self._hint_seen = None
+            return None
+        return hint
+
+    def _prompt_toolbar_text(self) -> str:
+        hint = self._current_hint()
+        width = shutil.get_terminal_size((100, 24)).columns
+        bg_count = 0
+        if hasattr(self, "bg_tasks"):
+            bg_count = self.bg_tasks.running_count()
+        return format_bottom_toolbar(
+            permissions=self.meta.permissions,
+            plan_next=self._plan_next_turn,
+            driver=self.meta.driver,
+            # Computed once per prompt: the toolbar redraws on every keystroke.
+            ctx_pct=self._ctx_pct_cache,
+            branch=self._git_branch,
+            stashed=self._stashed_draft is not None,
+            bg_count=bg_count,
+            multiline=self._multiline_mode,
+            width=width,
+            use_unicode=self.renderer._use_unicode(),
+            transient_hint=hint,
+            status_line_override=self._status_line_text,
+        )
 
     # -- interrupts ---------------------------------------------------------------------
 
@@ -179,6 +617,35 @@ class AtlasInteractiveSession:
         task = self._active_task
         if task is not None and not task.done():
             task.cancel()
+
+    def _install_terminate_handlers(self, repl_task: asyncio.Task[Any] | None) -> None:
+        """On SIGTERM / SIGHUP (terminal closed), stop background jobs and exit cleanly."""
+
+        def _terminate() -> None:
+            self.bg_tasks.kill_all_now()
+            self._terminating = True
+            if repl_task is not None and not repl_task.done():
+                repl_task.cancel()
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.add_signal_handler(sig, _terminate)
+
+    def _remove_terminate_handlers(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(sig)
+
+    def _on_background_request(self) -> None:
+        """Detach the currently running `!command` into `BackgroundTaskManager` (`Ctrl+B`)."""
+        self._bg_detach_event.set()
+
+    def _on_bg_job_complete(self, job: BackgroundJob) -> None:
+        self._pending_bg_notices.append(
+            f"[bg #{job.job_id} exited {job.exit_code}: {job.command} · /jobs show {job.job_id}]"
+        )
 
     def _install_sigint(self) -> None:
         # prompt_toolkit replaces the SIGINT handler while a prompt runs, so re-install it
@@ -225,11 +692,12 @@ class AtlasInteractiveSession:
     async def _ask_raw(self, message: str) -> str:
         """Ask for one line. Raises KeyboardInterrupt (Ctrl+C) or EOFError (Ctrl+D)."""
         if not self._interactive:
-            return await asyncio.to_thread(self._prompt_line, message)
+            with self._working.paused():
+                return await asyncio.to_thread(self._prompt_line, message)
         if self._ask_session is None:
             self._ask_session = PromptSession()
         try:
-            with self.watcher.paused():
+            with self._quiet_screen():
                 answer: str = await self._ask_session.prompt_async(message)
         finally:
             if self._busy is not None:
@@ -379,17 +847,140 @@ class AtlasInteractiveSession:
             return default
         return ans.strip() or default
 
-    async def _approval_cb(self, action: str, title: str, preview: str) -> str:
-        if action in ("write_file", "edit_file"):
-            self.renderer.render_diff(preview, title=title)
-            ans = await self._ask(
-                "Apply this edit? [y]es / [n]o / [a]uto-edit (session): ", default="n"
+    def _use_interactive_picker(self) -> bool:
+        return self._interactive and not self.renderer._is_plain() and sys.stdin.isatty()
+
+    @contextlib.contextmanager
+    def _quiet_screen(self) -> Iterator[None]:
+        """Give the terminal to a prompt: no spinner, no live stream region, no key watcher.
+
+        A streamed reply's unfinished text is committed first, so it stays above the
+        question instead of reappearing after it.
+        """
+        streamer = self._active_streamer
+        if streamer is not None:
+            streamer.break_block()
+        with self._working.paused(), self.watcher.paused():
+            yield
+
+    async def _pick_option(
+        self,
+        title: str,
+        options: Sequence[PickerOption],
+        *,
+        allow_filter: bool = True,
+        allow_hotkeys: bool = True,
+        **extra: Any,
+    ) -> PickerOption | None:
+        try:
+            with self._quiet_screen():
+                return await select_option(
+                    title,
+                    options,
+                    console=self.renderer.console,
+                    ask_fn=self._ask,
+                    interactive=self._use_interactive_picker(),
+                    allow_filter=allow_filter,
+                    allow_hotkeys=allow_hotkeys,
+                    **extra,
+                )
+        finally:
+            # prompt_toolkit swaps the SIGINT handler while an Application runs.
+            if self._busy is not None:
+                self._install_sigint()
+
+    async def open_command_palette(self) -> str:
+        """Open `Ctrl+P` command palette and execute the chosen command or quick action."""
+        chosen = await self._pick_option(
+            "Command Palette",
+            build_command_palette_options(),
+            allow_filter=True,
+            allow_hotkeys=False,
+        )
+        if chosen is None:
+            return "continue"
+        val = chosen.value
+        if val == "__action:cycle_mode__":
+            perms, plan_next = self.cycle_mode()
+            self.renderer.render_notice(
+                f"Mode: {'plan (next)' if plan_next else perms}", style="cyan"
             )
+            return "continue"
+        if val == "__action:toggle_multiline__":
+            return await self.handle_slash("multiline", [], "")
+        if val == "__action:toggle_stash__":
+            restored, hint = self.toggle_draft_stash(self._stashed_draft or "")
+            if restored:
+                self._stashed_draft = restored
+                self._stashed_auto_restore = True
+            self.renderer.render_notice(hint or "No draft stashed.")
+            return "continue"
+        if val == "__action:expand_last__":
+            self.renderer.show_last_expanded()
+            return "continue"
+        if val == "__action:copy_last__":
+            return await self.handle_slash("copy", [], "")
+        if val.startswith("/"):
+            return await self.dispatch_user_input(val)
+        return "continue"
+
+    async def _approval_cb(self, action: str, title: str, preview: str) -> str:
+        is_edit = action in ("write_file", "edit_file")
+        if is_edit:
+            self.renderer.render_diff(preview, title=title)
         else:
             self.renderer.render_notice(f"{title}\n  {preview}", style="cyan")
-            ans = await self._ask("Allow? [y]es / [n]o: ", default="n")
+
+        if self._use_interactive_picker():
+            # Deny is highlighted first: a stray Enter must never approve (the old text
+            # prompt defaulted to "no" too). Letters match the old `[y/n/a]` prompt.
+            cards = [
+                PickerOption("no", "Deny", "skip this action"),
+                PickerOption("yes", "Allow once", "run this single action"),
+                *(
+                    [
+                        PickerOption(
+                            "auto",
+                            "Auto-edit (session)",
+                            "approve subsequent edits automatically",
+                        )
+                    ]
+                    if is_edit
+                    else []
+                ),
+                PickerOption("expand", "Expand full detail", "reprint full preview"),
+            ]
+            keys = {"y": "yes", "n": "no", "e": "expand", **({"a": "auto"} if is_edit else {})}
+            while True:
+                picked = await self._pick_option(
+                    title,
+                    cards,
+                    allow_filter=False,
+                    allow_hotkeys=False,
+                    initial_value="no",
+                    shortcuts=keys,
+                )
+                choice = picked.value if picked is not None else "no"
+                if choice == "expand":
+                    if is_edit:
+                        self.renderer.render_diff(preview, title=f"{title} (full)")
+                    else:
+                        self.renderer.render_notice(f"{title}\n{preview}", style="cyan")
+                    continue
+                if choice == "auto" and is_edit:
+                    self.meta.permissions = "auto-edit"
+                    self.store.save_metadata(self.meta)
+                    return "auto"
+                return "yes" if choice == "yes" else "no"
+
+        prompt = (
+            "Apply this edit? [y]es / [n]o / [a]uto-edit (session): "
+            if is_edit
+            else "Allow? [y]es / [n]o: "
+        )
+        ans = await self._ask(prompt, default="n")
         low = ans.lower()
-        if low in ("a", "auto", "always") and action in ("write_file", "edit_file"):
+        if low in ("a", "auto", "always") and is_edit:
             self.meta.permissions = "auto-edit"
             self.store.save_metadata(self.meta)
             return "auto"
@@ -397,14 +988,65 @@ class AtlasInteractiveSession:
 
     async def _diff_approval_cb(self, title: str, diff_text: str) -> bool:
         self.renderer.render_diff(diff_text, title=title)
+        if self._use_interactive_picker():
+            picked = await self._pick_option(
+                title,
+                [
+                    PickerOption("no", "Discard", "leave workspace unchanged"),
+                    PickerOption("yes", "Apply changes", "accept proposed diff"),
+                ],
+                allow_filter=False,
+                allow_hotkeys=False,
+                initial_value="no",
+                shortcuts={"y": "yes", "n": "no"},
+            )
+            return picked is not None and picked.value == "yes"
         return await self._confirm_yes_no(title)
 
     async def _opt_in_openrouter_cb(self, prompt_msg: str) -> bool:
         return await self._confirm_yes_no(prompt_msg)
 
+    async def _switch_profile_cb(self, profile: str, reason: str) -> bool:
+        why = f" ({reason.strip()})" if reason.strip() else ""
+        if not await self._confirm_yes_no(f"Switch active model profile to `{profile}`{why}?"):
+            return False
+        self.meta.driver = profile
+        self.store.save_metadata(self.meta)
+        self.renderer.render_notice(
+            f"Switched active driver to {profile} for subsequent turns.", style="cyan"
+        )
+        return True
+
+    def _on_agent_event(self, kind: str, payload: dict[str, Any]) -> None:
+        with self._working.paused():
+            if kind == "steps_updated":
+                self.renderer.render_steps(list(payload.get("steps") or []))
+            elif kind == "focus_updated":
+                focus_txt = str(payload.get("focus") or "")
+                self.renderer.render_focus(focus_txt)
+                if focus_txt.strip():
+                    self._working.update(focus_txt.strip())
+
+    def _make_toolkit(self) -> WorkspaceToolkit:
+        history_dir = (
+            self.store.session_dir(self.meta.session_id) / "file_history"
+            if self.store.history_enabled
+            else None
+        )
+        return WorkspaceToolkit(
+            self.workspace,
+            permission_mode=self.meta.permissions,
+            allow_shell=self.meta.permissions != "read-only",
+            approval_cb=self._approval_cb,
+            knowledge_cfg=self.knowledge_cfg,
+            agent_state=self.agent_state,
+            history_dir=history_dir,
+        )
+
     def _record_turn(self, user_text: str, res: DriverTurnResult) -> None:
+        masked_text = self.secret_registry.mask_text(res.text)
         self.history.append({"role": "user", "content": user_text})
-        self.history.append({"role": "assistant", "content": res.text})
+        self.history.append({"role": "assistant", "content": masked_text})
         self.meta.turn_count += 1
         if not self.meta.title and user_text.strip():
             self.meta.title = user_text.strip().splitlines()[0][:80]
@@ -428,6 +1070,8 @@ class AtlasInteractiveSession:
             "api_cost_usd": res.api_cost_usd,
         }
         self._record_calls([main_call, *res.extra_calls])
+        touched = list(self._last_toolkit.files_touched) if self._last_toolkit else []
+        self.ergonomics.note_files(touched)
         self.store.append_event(self.meta.session_id, "user", text=user_text)
         self.store.append_event(
             self.meta.session_id,
@@ -436,6 +1080,7 @@ class AtlasInteractiveSession:
             driver=res.driver,
             model=res.model,
             total_tokens=res.total_tokens,
+            files_touched=touched,
         )
         self.store.save_metadata(self.meta)
 
@@ -581,11 +1226,26 @@ class AtlasInteractiveSession:
 
     async def handle_slash(self, name: str, args: list[str], raw_arg: str) -> str:
         """Handle slash command; returns `'exit'` to end the session, else `'continue'`."""
+        name = canonical_command(name)
         if name in ("exit", "quit"):
             return "exit"
         if name == "help":
+            self.renderer.console.print(
+                f"  [bold]{'!<command>':<14}[/] Run a shell command in workspace (e.g. !ls)"
+            )
+            self.renderer.console.print(
+                f"  [bold]{'?':<14}[/] Show keyboard and command shortcuts"
+            )
             for cmd, desc in SLASH_COMMANDS:
                 self.renderer.console.print(f"  [bold]{cmd:<14}[/] {desc}")
+            return "continue"
+        if name in ERGONOMIC_COMMANDS:
+            return await self.ergonomics.handle(name, args, raw_arg)
+        if name == "copy":
+            await self.ergonomics.copy(args, raw_arg)
+            return "continue"
+        if name == "export":
+            await self.ergonomics.export(args, raw_arg)
             return "continue"
         if name == "tokens":
             self.renderer.render_tokens(self.meta)
@@ -629,13 +1289,21 @@ class AtlasInteractiveSession:
             return "continue"
         if name == "model":
             if not args:
-                self.renderer.render_notice(
-                    f"Active driver: {self.meta.driver}. "
-                    "Options: gemma, sonnet, opus, neon-medium, neon-high, openrouter/<id>",
-                    style="cyan",
+                model_opts = [
+                    PickerOption("gemma", "gemma", "Local Gemma 4 (LM Studio / Ollama)"),
+                    PickerOption("sonnet", "sonnet", "Claude Sonnet (claude CLI)"),
+                    PickerOption("opus", "opus", "Claude Opus (claude CLI)"),
+                    PickerOption("neon-medium", "neon-medium", "Gemini 4 Neon Medium (agy)"),
+                    PickerOption("neon-high", "neon-high", "Gemini 4 Neon High (agy)"),
+                ]
+                picked = await self._pick_option(
+                    f"Switch Model (current: {self.meta.driver})", model_opts
                 )
-                return "continue"
-            choice = args[0].strip()
+                if picked is None:
+                    return "continue"
+                choice = picked.value
+            else:
+                choice = args[0].strip()
             if choice == "gemma" and (
                 self.bootstrap_result is None or not self.bootstrap_result.ready
             ):
@@ -734,14 +1402,22 @@ class AtlasInteractiveSession:
             if len(self.history) <= 4:
                 self.renderer.render_notice("History is already compact.")
                 return "continue"
-            older = self.history[:-4]
-            kept = self.history[-4:]
+            # Cut at a safe point (a user turn) keeping at least the last 4 messages, and put
+            # the summary in a user message plus a short ack: Gemma chat templates reject a
+            # `system` message after index 0 and expect user/assistant turns to alternate.
+            want = len(self.history) - 4
+            safe = [i for i in ContextView(self.history).safe_manipulation_indices() if i <= want]
+            cut = safe[-1] if safe else want
+            older = self.history[:cut]
+            kept = self.history[cut:]
             summary_text = await self._summarize_history(older)
+            if self.agent_state is not None and self.agent_state.tracking_block():
+                summary_text = (
+                    f"{summary_text.rstrip()}\n\n## TASK_TRACKING\n"
+                    f"{self.agent_state.tracking_block()}"
+                )
             self.history = [
-                {
-                    "role": "system",
-                    "content": f"Summary of {len(older)} earlier messages:\n{summary_text}",
-                },
+                *summary_messages(f"Summary of {len(older)} earlier messages:\n{summary_text}"),
                 *kept,
             ]
             first_line = summary_text.splitlines()[0][:100] if summary_text else ""
@@ -762,14 +1438,28 @@ class AtlasInteractiveSession:
                 if not sessions:
                     self.renderer.render_notice("No saved sessions found for this folder.")
                     return "continue"
-                for idx, s in enumerate(sessions[:10], 1):
-                    self.renderer.console.print(
-                        f"  {idx}. {s.session_id[:8]} · {s.driver} · {s.title or Path(s.cwd).name}"
+                opts: list[PickerOption] = []
+                for s in sessions[:20]:
+                    snippet = ""
+                    with contextlib.suppress(Exception):
+                        _, t_entries = self.store.load_session(s.session_id)
+                        snippet = " ".join(
+                            str(e.get("text") or "")[:120]
+                            for e in t_entries[-8:]
+                            if e.get("kind") in ("user", "assistant")
+                        )
+                    opts.append(
+                        PickerOption(
+                            value=s.session_id,
+                            label=f"{s.session_id[:8]} · {s.driver}",
+                            description=s.title or Path(s.cwd).name,
+                            search_text=snippet,
+                        )
                     )
-                pick = await self._ask("Pick session number: ", default="")
-                if not pick.isdigit() or not (1 <= int(pick) <= min(10, len(sessions))):
+                picked = await self._pick_option("Resume Session", opts)
+                if picked is None:
                     return "continue"
-                meta, entries = self.store.load_session(sessions[int(pick) - 1].session_id)
+                meta, entries = self.store.load_session(picked.value)
                 _validate_session_workspace(meta, self.workspace)
             self.meta = meta
             self._hydrate_history(entries)
@@ -788,6 +1478,46 @@ class AtlasInteractiveSession:
             self.renderer.render_notice(
                 f"Doctor healthy={report['healthy']}",
                 style="green" if report["healthy"] else "yellow",
+            )
+            term = report.get("terminal") or {}
+            if term:
+                term_name = term.get("term_program") or term.get("term") or "unknown"
+                self.renderer.render_notice(
+                    f"Terminal: {term_name} · {term.get('color_depth')} · "
+                    f"clipboard={term.get('clipboard')} · editor={term.get('editor')}",
+                    style="cyan",
+                )
+            return "continue"
+        if name == "theme":
+            theme_opts = [
+                PickerOption(
+                    "lungisi-dark",
+                    "lungisi-dark",
+                    "Lungisi green & gold dark theme (default)",
+                ),
+                PickerOption(
+                    "lungisi-light",
+                    "lungisi-light",
+                    "High-contrast light terminal theme",
+                ),
+                PickerOption("terminal", "terminal", "Native 16-color terminal ANSI theme"),
+                PickerOption("auto", "auto", "Follow OS light/dark appearance"),
+            ]
+            target_theme: str | None = args[0] if args else None
+            if target_theme is None:
+                picked = await self._pick_option(
+                    f"Select Theme (current: {self.renderer.theme_name})", theme_opts
+                )
+                if picked is None:
+                    return "continue"
+                target_theme = picked.value
+            try:
+                applied = self.renderer.apply_theme(target_theme)
+            except ValueError as exc:
+                self.renderer.render_error(str(exc))
+                return "continue"
+            self.renderer.render_notice(
+                f"Theme set to '{applied.name}' (code={applied.code_theme}).", style="green"
             )
             return "continue"
         if name == "qdrant":
@@ -912,9 +1642,248 @@ class AtlasInteractiveSession:
         if name == "build":
             await self._handle_build_request(raw_arg, save_only=False)
             return "continue"
+        if name == "multiline":
+            arg = args[0].lower() if args else ""
+            if arg == "on":
+                self._multiline_mode = True
+            elif arg == "off":
+                self._multiline_mode = False
+            else:
+                self._multiline_mode = not self._multiline_mode
+            if self._multiline_mode:
+                state_lbl = "on (Enter inserts newline; Alt+Enter sends)"
+            else:
+                state_lbl = "off"
+            self.renderer.render_notice(f"Multiline mode is {state_lbl}.", style="cyan")
+            return "continue"
+        if name == "jobs":
+            sub = args[0].lower() if args else "list"
+            if sub == "list":
+                jobs = self.bg_tasks.list_jobs()
+                if not jobs:
+                    self.renderer.render_notice("No background !command jobs.")
+                    return "continue"
+                for job in jobs:
+                    code_str = f" exit={job.exit_code}" if job.exit_code is not None else ""
+                    self.renderer.render_notice(
+                        f"#{job.job_id} [{job.status}{code_str}] {job.command}",
+                        style="cyan" if job.status == "running" else "green",
+                    )
+                return "continue"
+            if sub in ("show", "kill") and len(args) >= 2 and args[1].lstrip("#").isdigit():
+                jid = int(args[1].lstrip("#"))
+                found_job = self.bg_tasks.get(jid)
+                if found_job is None:
+                    self.renderer.render_error(f"No background job #{jid}.")
+                    return "continue"
+                if sub == "kill":
+                    await self.bg_tasks.kill(jid)
+                    self.renderer.render_notice(
+                        f"Killed job #{jid} ({found_job.command}).", style="yellow"
+                    )
+                    return "continue"
+                detail = "\n".join(found_job.output_lines) or "(no output captured)"
+                self.renderer.render_shell_result(
+                    f"Job #{jid} ({found_job.status}): {found_job.command}",
+                    detail,
+                    exit_code=found_job.exit_code,
+                )
+                return "continue"
+            self.renderer.render_error("Usage: /jobs [list | show <id> | kill <id>]")
+            return "continue"
+        if name == "stream":
+            arg = args[0].lower() if args else "status"
+            if arg == "on":
+                self._stream_markdown = True
+                self.renderer.render_notice("Progressive Markdown streaming is ON.", style="cyan")
+                if not self._interactive or self.renderer._is_plain():
+                    self.renderer.render_notice(
+                        "It only applies in an interactive terminal without --plain; "
+                        "replies here stay buffered."
+                    )
+                elif self.meta.driver in HarnessChatDriver.MODEL_MAP:
+                    self.renderer.render_notice(
+                        f"{self.meta.driver} replies arrive whole from its harness, so they "
+                        "aren't streamed; Gemma and OpenRouter models are."
+                    )
+            elif arg == "off":
+                self._stream_markdown = False
+                self.renderer.render_notice(
+                    "Progressive Markdown streaming is OFF (buffered).", style="cyan"
+                )
+            else:
+                lbl = "ON (progressive)" if self._stream_markdown else "OFF (buffered)"
+                self.renderer.render_notice(
+                    f"Markdown streaming is {lbl}. Toggle with `/stream on` or `/stream off`."
+                )
+            return "continue"
+        if name == "expand":
+            if args:
+                raw_idx = args[0].lstrip("#").strip()
+                if not raw_idx.isdigit():
+                    self.renderer.render_error("Usage: /expand [n]")
+                    return "continue"
+                self.renderer.show_expanded(int(raw_idx))
+                return "continue"
+            items = self.renderer.list_expandable()
+            if not items:
+                self.renderer.render_notice("Nothing to expand yet.")
+                return "continue"
+            picked = await self._pick_option(
+                "Expand Stored Detail",
+                [PickerOption(str(i), f"#{i} · {title}") for i, title in reversed(items)],
+            )
+            if picked is not None:
+                self.renderer.show_expanded(int(picked.value))
+            return "continue"
+        if name == "edit-prompt":
+            # Off the event loop (jobs keep draining), with the key watcher off (the editor
+            # owns the keyboard: its Esc must not cancel anything).
+            with self._quiet_screen():
+                edited = await asyncio.to_thread(self.edit_draft_in_editor, raw_arg)
+            if not edited.strip():
+                self.renderer.render_notice("Empty prompt; nothing sent.")
+                return "continue"
+            self.renderer.render_user_prompt(edited)
+            return await self.dispatch_user_input(edited)
 
         self.renderer.render_error(f"Unknown command '/{name}'. Type /help for commands.")
         return "continue"
+
+    async def dispatch_user_input(self, raw: str) -> str:
+        """Dispatch one submitted prompt line (slash command, !shell, ?, or chat/plan)."""
+        parsed = parse_user_input(raw)
+        if parsed.kind == "slash":
+            return await self._run_interruptible(
+                self.handle_slash(parsed.name, parsed.args, parsed.raw_arg)
+            ) or "continue"
+        if parsed.kind == "shell":
+            await self._run_interruptible(self.handle_shell_command(parsed.raw_arg))
+            return "continue"
+        if parsed.kind == "shortcuts":
+            self.renderer.render_shortcuts()
+            return "continue"
+        if parsed.raw_arg:
+            if self._plan_next_turn:
+                self._plan_next_turn = False
+                await self._run_interruptible(self.ergonomics.plan([], parsed.raw_arg))
+            else:
+                await self._run_interruptible(self.handle_chat_turn(parsed.raw_arg))
+        return "continue"
+
+    async def handle_shell_command(self, command: str) -> None:
+        """Run `!command` directly in `self.workspace` without involving the LLM."""
+        cmd = command.strip()
+        if not cmd:
+            self.renderer.render_notice(
+                "Usage: !<command>  (run a shell command directly in the workspace, e.g. !ls)"
+            )
+            return
+        verdict = PolicyRailSecurityAnalyzer().analyze(
+            "run_command", {"command": cmd}, workspace_root=self.workspace
+        )
+        if verdict.hard_deny:
+            self.renderer.render_error(
+                f"Refused ({verdict.rule_id or 'policy'}): {'; '.join(verdict.reasons)}"
+            )
+            return
+        if verdict.risk is SecurityRisk.HIGH:
+            if not await self._confirm_yes_no(f"Run high-risk command `{cmd}`?"):
+                self.renderer.render_notice("Command cancelled.")
+                return
+        self._bg_detach_event.clear()
+        # The command gets no keyboard (stdin is /dev/null): a backgrounded job that reads
+        # input would otherwise steal keystrokes from the prompt. It runs in its own process
+        # group so a timeout, `/jobs kill` or exiting Atlas stops everything it started.
+        sandbox_tmp: Path | None = None
+        argv: list[str] = ["/bin/sh", "-c", cmd]
+        run_env = credential_free_env()
+        if self._shell_sandbox and seatbelt_available():
+            argv, run_env, sandbox_tmp = wrap_command_with_sandbox(
+                cmd,
+                cfg=SeatbeltConfig(workspace_root=self.workspace, allow_network=True),
+                env=run_env,
+            )
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(self.workspace),
+            env=run_env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            process_group=0,
+        )
+
+        def _cleanup_sandbox() -> None:
+            if sandbox_tmp is not None:
+                cleanup_sandbox_temp(sandbox_tmp)
+
+        chunks: list[bytes] = []
+
+        async def _drain() -> bytes:
+            if proc.stdout is not None:
+                while True:
+                    data = await proc.stdout.read(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            await proc.wait()
+            return b"".join(chunks)
+
+        read_task = asyncio.create_task(_drain())
+        detach_task = asyncio.create_task(self._bg_detach_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {read_task, detach_task},
+                timeout=120.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if detach_task in done and read_task not in done:
+                read_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await read_task
+                job = self.bg_tasks.adopt(
+                    proc,
+                    cmd,
+                    initial_bytes=b"".join(chunks),
+                    mask_fn=self.secret_registry.mask_text,
+                    on_complete=self._on_bg_job_complete,
+                    cleanup=(
+                        functools.partial(cleanup_sandbox_temp, sandbox_tmp)
+                        if sandbox_tmp is not None
+                        else None
+                    ),
+                )
+                sandbox_tmp = None  # the job owns it now
+                self.renderer.render_notice(
+                    f"Backgrounded job #{job.job_id}: {job.command} (/jobs show {job.job_id})",
+                    style="cyan",
+                )
+                return
+            if not done:
+                raise TimeoutError()
+            out_bytes = await read_task
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            read_task.cancel()
+            with contextlib.suppress(BaseException):
+                await read_task
+            signal_process_group(proc, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                self.renderer.render_error(f"Shell command timed out after 120s: `{cmd}`")
+                return
+            raise
+        finally:
+            detach_task.cancel()
+            with contextlib.suppress(BaseException):
+                await detach_task
+            _cleanup_sandbox()
+        cleaned = self.secret_registry.mask_text(
+            strip_pty_queries(out_bytes.decode("utf-8", errors="replace"))
+        )
+        safe_cmd = self.secret_registry.mask_text(cmd)
+        self.renderer.render_shell_result(safe_cmd, cleaned, exit_code=proc.returncode)
 
     async def handle_chat_turn(self, user_text: str) -> None:
         self.last_prompt = user_text
@@ -934,36 +1903,96 @@ class AtlasInteractiveSession:
         turn_prompt = user_text
         if pending_knowledge:
             turn_prompt = pending_knowledge + "\n\nUSER REQUEST:\n" + user_text
-        toolkit = WorkspaceToolkit(
-            self.workspace,
-            permission_mode=self.meta.permissions,
-            allow_shell=self.meta.permissions != "read-only",
-            approval_cb=self._approval_cb,
-            knowledge_cfg=self.knowledge_cfg,
-        )
+        toolkit = self._make_toolkit()
+        self._last_toolkit = toolkit
 
         drv = self.meta.driver
         sups = list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
         sup_label = format_supervisors_label(sups)
         handoff_default = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
         streamed_chunks: list[str] = []
-        needs_newline = False
+        self.renderer.begin_turn()
+        use_stream_live = (
+            self._stream_markdown
+            and self._interactive
+            and not self.renderer._is_plain()
+            and drv not in HarnessChatDriver.MODEL_MAP
+        )
+        streamer = (
+            LiveMarkdownStreamer(
+                self.renderer,
+                mask_fn=self.secret_registry.mask_text,
+            )
+            if use_stream_live
+            else None
+        )
+        self._active_streamer = streamer
 
         def _on_delta(chunk: str) -> None:
-            nonlocal needs_newline
             if not chunk:
                 return
             streamed_chunks.append(chunk)
-            needs_newline = True
-            self.renderer.console.print(chunk, end="", markup=False, highlight=False)
+            if streamer is not None:
+                self._working.stop()
+                streamer.feed(chunk)
+
+        def _spin(label: str) -> None:
+            # The spinner and a streaming live region can't share the screen: commit the
+            # stream's tail first, then show what is running.
+            if streamer is not None:
+                streamer.break_block()
+            self._working.update(label)
+            self._working.start(label)
+
+        def _on_tool_start(name: str, args: dict[str, Any]) -> None:
+            label = describe_tool_start(name, args)
+            if label is not None:
+                _spin(f"Working · {label}…")
+
+        def _on_tool_end(name: str, args: dict[str, Any], out: str, elapsed_ms: float) -> None:
+            block = describe_tool_call(name, args, out)
+            if block is None:
+                return
+            with self._working.paused():
+                self.renderer.render_tool_block(
+                    block.tool_name,
+                    block.summary,
+                    preview_lines=block.preview_lines,
+                    status=block.status,
+                    elapsed_ms=elapsed_ms,
+                    detail=block.detail,
+                    mask_fn=self.secret_registry.mask_text,
+                )
+
+        toolkit.on_tool_start = _on_tool_start
+        toolkit.on_tool_end = _on_tool_end
+
+        def _on_activity(activity: Any) -> None:
+            act_kind = str(getattr(activity, "kind", "turn") or "turn")
+            if streamer is not None:
+                streamer.break_block()
+            with self._working.paused():
+                self.renderer.render_activity_row(activity)
+            if act_kind not in ("final", "text", "empty"):
+                # The tools ran; the model is now reading their results.
+                _spin("Working · thinking…")
 
         def _notify_during_stream(msg: str, *, style: str) -> None:
-            nonlocal needs_newline
-            if needs_newline:
-                self.renderer.console.print()
-                needs_newline = False
-            self.renderer.render_notice(msg, style=style)
+            if streamer is not None:
+                streamer.break_block()
+            with self._working.paused():
+                self.renderer.render_notice(msg, style=style)
 
+        def _render_partial_response(status: str) -> None:
+            if streamer is not None:
+                streamer.cancel(status)
+                return
+            partial = "".join(streamed_chunks).strip()
+            if partial:
+                self.renderer.render_assistant_response(partial, label=f"ATLAS (partial, {status})")
+
+        cancelled = False
+        res: DriverTurnResult | None = None
         if drv == "gemma":
             if (
                 self.bootstrap_result is None
@@ -976,15 +2005,19 @@ class AtlasInteractiveSession:
                 )
                 from .handoff import run_scratch_handoff
 
-                hres = await run_scratch_handoff(
-                    prompt_text=turn_prompt,
-                    workspace=self.workspace,
-                    handoff_order=handoff_default,
-                    permission_mode=self.meta.permissions,
-                    approval_cb=self._diff_approval_cb,
-                )
+                self._working.start("Running scratch hand-off...")
+                try:
+                    hres = await run_scratch_handoff(
+                        prompt_text=turn_prompt,
+                        workspace=self.workspace,
+                        handoff_order=handoff_default,
+                        permission_mode=self.meta.permissions,
+                        approval_cb=self._diff_approval_cb,
+                    )
+                finally:
+                    self._working.stop()
                 self._record_handoff(hres)
-                self.renderer.render_markdown(hres.summary)
+                self.renderer.render_assistant_response(hres.summary)
                 return
             gemma = LocalGemmaDriver(
                 candidate=self.bootstrap_result.candidate,
@@ -994,17 +2027,34 @@ class AtlasInteractiveSession:
                 guidance_max_tokens=int(chat_cfg.get("guidance_max_tokens") or 2000),
                 handoff_order=handoff_default,
                 openrouter_fallback=str(chat_cfg.get("openrouter_fallback") or "ask"),
+                secrets=self.secret_registry,
             )
-            res = await gemma.run_turn(
-                user_text=turn_prompt,
-                history=self.history,
-                toolkit=toolkit,
-                notify=lambda msg: _notify_during_stream(msg, style="cyan"),
-                on_text_delta=_on_delta,
-                diff_approval_cb=self._diff_approval_cb,
-                opt_in_openrouter_cb=self._opt_in_openrouter_cb,
-                cancel_event=self.cancel_event,
-            )
+            self._working.start("Working...")
+            try:
+                res = await gemma.run_turn(
+                    user_text=turn_prompt,
+                    history=self.history,
+                    toolkit=toolkit,
+                    notify=lambda msg: _notify_during_stream(msg, style="cyan"),
+                    on_text_delta=_on_delta,
+                    on_activity=_on_activity,
+                    diff_approval_cb=self._diff_approval_cb,
+                    opt_in_openrouter_cb=self._opt_in_openrouter_cb,
+                    switch_profile_cb=self._switch_profile_cb,
+                    cancel_event=self.cancel_event,
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+                self._working.stop()
+                _render_partial_response("cancelled")
+                raise
+            except Exception:
+                self._working.stop()
+                _render_partial_response("incomplete")
+                raise
+            finally:
+                if not cancelled:
+                    self._working.stop()
             self.pending_knowledge_context.clear()
         elif drv in HarnessChatDriver.MODEL_MAP:
             ctx_parts: list[str] = [pending_knowledge] if pending_knowledge else []
@@ -1021,87 +2071,222 @@ class AtlasInteractiveSession:
             if ctx_parts:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
             hdrv = HarnessChatDriver(driver_name=drv, router=self.router)
-            res = await hdrv.run_turn(
-                user_text=turn_prompt,
-                workspace=self.workspace,
-                permission_mode=self.meta.permissions,
-                harness_session_id=self.meta.harness_sessions.get(drv),
-                session_workspace=(
-                    self.store.session_dir(self.meta.session_id)
-                    / "harness-workspaces"
-                    / drv
-                ),
-                diff_approval_cb=self._diff_approval_cb,
-            )
+            self._working.start(f"Running {drv}...")
+            try:
+                res = await hdrv.run_turn(
+                    user_text=turn_prompt,
+                    workspace=self.workspace,
+                    permission_mode=self.meta.permissions,
+                    harness_session_id=self.meta.harness_sessions.get(drv),
+                    session_workspace=(
+                        self.store.session_dir(self.meta.session_id)
+                        / "harness-workspaces"
+                        / drv
+                    ),
+                    diff_approval_cb=self._diff_approval_cb,
+                )
+            finally:
+                self._working.stop()
         else:
-            odrv = OpenRouterChatDriver(router=self.router, model=drv)
-            res = await odrv.run_turn(
-                user_text=turn_prompt,
-                history=self.history,
-                toolkit=toolkit,
-                notify=lambda msg: _notify_during_stream(msg, style="yellow"),
-                on_text_delta=_on_delta,
+            odrv = OpenRouterChatDriver(
+                router=self.router, model=drv, secrets=self.secret_registry
             )
+            self._working.start("Working...")
+            try:
+                res = await odrv.run_turn(
+                    user_text=turn_prompt,
+                    history=self.history,
+                    toolkit=toolkit,
+                    notify=lambda msg: _notify_during_stream(msg, style="yellow"),
+                    on_text_delta=_on_delta,
+                    on_activity=_on_activity,
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+                self._working.stop()
+                _render_partial_response("cancelled")
+                raise
+            except Exception:
+                self._working.stop()
+                _render_partial_response("incomplete")
+                raise
+            finally:
+                if not cancelled:
+                    self._working.stop()
 
-        if needs_newline:
-            self.renderer.console.print()
-            needs_newline = False
+        assert res is not None
         if res.guidance is not None:
             self.renderer.record_expandable(
                 f"Supervisor Guidance ({res.guidance.consolidator})",
                 format_raw_reports(res.guidance) + "\n\n" + format_guidance_for_gemma(res.guidance),
                 summary_line=f"Supervised via {sup_label} ({res.guidance.consolidator})",
             )
-        if not streamed_chunks or res.handoff is not None:
-            self.renderer.render_markdown(res.text)
+        final_answer = res.text if res.text.strip() else "".join(streamed_chunks).strip()
+        final_answer = self.secret_registry.mask_text(final_answer)
+        if streamer is not None:
+            streamer.finish(final_answer)
+            self._active_streamer = None
+        elif final_answer:
+            self.renderer.render_assistant_response(final_answer)
         self._record_turn(user_text, res)
         local_prov = (
             self.bootstrap_result.provider
             if self.bootstrap_result and self.bootstrap_result.ready
             else None
         )
-        self.renderer.render_status_bar(self.meta, local_provider=local_prov)
+        if not self._headless_pipe:
+            self.renderer.render_status_bar(self.meta, local_provider=local_prov)
 
     async def repl(self) -> None:
         kb = KeyBindings()
+        in_multiline = Condition(lambda: self._multiline_mode)
 
         @kb.add("c-o")
         def _expand_last(event: Any) -> None:
             del event
-            self.renderer.show_last_expanded()
+            run_in_terminal(self.renderer.show_last_expanded)
 
-        # No Esc binding on the prompt: Esc there has nothing to cancel. While Atlas works,
-        # `self.watcher` catches Esc / Ctrl+C instead (the prompt isn't reading keys then).
+        @kb.add("s-tab", filter=~has_completions)
+        def _cycle_mode_kb(event: Any) -> None:
+            perms, plan_next = self.cycle_mode()
+            label = "plan (next)" if plan_next else perms
+            self._transient_toolbar_hint = f"Mode: {label}"
+            event.app.invalidate()
+
+        @kb.add("c-s")
+        @kb.add("escape", "s")
+        def _stash_or_pop_kb(event: Any) -> None:
+            buf = event.app.current_buffer
+            new_text, _ = self.toggle_draft_stash(buf.text)
+            buf.text = new_text
+            buf.cursor_position = len(new_text)
+            event.app.invalidate()
+
+        @kb.add("escape")
+        def _idle_escape_kb(event: Any) -> None:
+            buf = event.app.current_buffer
+            action, new_text, _ = self.handle_idle_escape(buf.text)
+            if action == "cleared":
+                buf.text = new_text
+                buf.cursor_position = 0
+                event.app.invalidate()
+            elif action == "armed":
+                event.app.invalidate()
+            elif action == "rewind":
+                event.app.exit(result="/rewind")
+
+        @kb.add("c-p")
+        def _palette_kb(event: Any) -> None:
+            # Keep what was typed: the palette replaces the prompt only until it closes.
+            self._palette_draft = event.app.current_buffer.text
+            event.app.exit(result=_PALETTE_SENTINEL)
+
+        @kb.add("c-g")
+        def _edit_in_editor_kb(event: Any) -> None:
+            buf = event.app.current_buffer
+            initial = buf.text
+
+            async def _run_ed() -> None:
+                # The editor runs in a worker thread so background jobs keep draining their
+                # output while you edit.
+                async with in_terminal():
+                    edited = await asyncio.to_thread(self.edit_draft_in_editor, initial)
+                buf.text = edited
+                buf.cursor_position = len(edited)
+
+            event.app.create_background_task(_run_ed())
+
+        @kb.add("escape", "enter", filter=~in_multiline)
+        def _insert_newline_singleline(event: Any) -> None:
+            event.app.current_buffer.insert_text("\n")
+
+        @kb.add("escape", "enter", filter=in_multiline)
+        def _submit_multiline(event: Any) -> None:
+            event.app.current_buffer.validate_and_handle()
+
+        @kb.add("enter", filter=in_multiline)
+        def _insert_newline_multiline(event: Any) -> None:
+            event.app.current_buffer.insert_text("\n")
+
+        # While Atlas works, `self.watcher` catches Esc / Ctrl+C instead (the prompt isn't reading
+        # keys then). At an idle prompt, `Esc Esc` clears a draft or opens `/rewind`.
+        interactive_color = self._interactive and not self.renderer._is_plain()
+        self._prompt_history = InMemoryHistory()
         prompt_session: PromptSession[str] = PromptSession(
-            history=InMemoryHistory(),
+            history=self._prompt_history,
             completer=AtlasCompleter(self.workspace),
             key_bindings=kb,
+            bottom_toolbar=self._prompt_toolbar_text if interactive_color else None,
         )
         self._install_sigint()
+        prev_secrets = active_secret_registry()
+        set_active_secret_registry(self.secret_registry)
+        self._install_terminate_handlers(asyncio.current_task())
 
         try:
             while True:
-                try:
-                    raw = await prompt_session.prompt_async(
-                        "> ", default=self.watcher.take_typed_ahead()
+                while self._pending_bg_notices:
+                    self.renderer.render_notice(self._pending_bg_notices.pop(0), style="cyan")
+                self._git_branch = _read_git_branch(self.workspace)
+                if self._status_line_cmd:
+                    self._status_line_text = await run_status_line_command(
+                        self._status_line_cmd,
+                        {
+                            "session_id": self.meta.session_id,
+                            "workspace": str(self.workspace),
+                            "driver": self.meta.driver,
+                            "permissions": self.meta.permissions,
+                            "ctx_pct": self._context_used_pct(),
+                            "git_branch": self._git_branch,
+                            "bg_jobs": self.bg_tasks.running_count(),
+                        },
                     )
+                interactive_color = self._interactive and not self.renderer._is_plain()
+                prompt_msg, prompt_style = build_prompt_spec(
+                    self.brand,
+                    interactive_color=interactive_color,
+                    plan_next=self._plan_next_turn,
+                    multiline=self._multiline_mode,
+                    theme=self.renderer.theme,
+                )
+                prompt_session.style = prompt_style
+                typed_ahead = self.watcher.take_typed_ahead()
+                palette_draft, self._palette_draft = self._palette_draft, ""
+                initial_default = (
+                    palette_draft or typed_ahead or self.consume_auto_restore_draft()
+                )
+                self._ctx_pct_cache = self._context_used_pct()
+                if interactive_color:
+                    self.renderer.render_prompt_divider()
+                try:
+                    raw = await prompt_session.prompt_async(prompt_msg, default=initial_default)
                 except EOFError:
                     break
                 except KeyboardInterrupt:
                     continue
-                parsed = parse_user_input(raw)
+                if raw == _PALETTE_SENTINEL:
+                    action = await self.open_command_palette()
+                    if action == "exit":
+                        break
+                    continue
                 try:
-                    if parsed.kind == "slash":
-                        action = await self._run_interruptible(
-                            self.handle_slash(parsed.name, parsed.args, parsed.raw_arg)
-                        )
-                        if action == "exit":
-                            break
-                    elif parsed.raw_arg:
-                        await self._run_interruptible(self.handle_chat_turn(parsed.raw_arg))
+                    action = await self.dispatch_user_input(raw)
+                    if action == "exit":
+                        break
                 except Exception as exc:
                     self.renderer.render_error(str(exc))
+        except asyncio.CancelledError:
+            if not self._terminating:
+                raise
+            # SIGTERM / SIGHUP: leave through the normal cleanup below.
+            task = asyncio.current_task()
+            if task is not None:
+                task.uncancel()
         finally:
+            self._remove_terminate_handlers()
+            await self.bg_tasks.shutdown_all()
+            set_active_secret_registry(prev_secrets)
+            self._working.stop()
             self.watcher.stop()
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                 asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
@@ -1213,6 +2398,8 @@ def run_tui(
             supervisors_label=f"{format_supervisors_label(sups)} (read-only)",
             session_id=meta.session_id,
             history_enabled=store.history_enabled,
+            total_tokens=meta.total_tokens,
+            api_cost_usd=meta.api_cost_usd,
         )
         if entries:
             renderer.render_session_recap(meta, entries)
@@ -1247,7 +2434,8 @@ def run_headless_prompt(
     """Execute one prompt non-interactively (`atlas -p "..."`) and print the response."""
     ws = (workspace or Path.cwd()).resolve()
     brand = load_branding(ws)
-    renderer = TUIRenderer(brand, Console())
+    piped = not sys.stdout.isatty()
+    renderer = TUIRenderer(brand, Console(no_color=piped))
     store = SessionStore(root=session_root)
 
     async def _go() -> int:
@@ -1270,11 +2458,16 @@ def run_headless_prompt(
             renderer=renderer,
             bootstrap_result=boot,
         )
+        sess._headless_pipe = piped
         if entries:
             sess._hydrate_history(entries)
+        prev_secrets = active_secret_registry()
+        set_active_secret_registry(sess.secret_registry)
         try:
             await sess.handle_chat_turn(prompt_text)
         finally:
+            await sess.bg_tasks.shutdown_all()
+            set_active_secret_registry(prev_secrets)
             sess._flush_chat_ledger()
         return 0
 

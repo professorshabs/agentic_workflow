@@ -121,6 +121,16 @@ button, select, input { font: inherit; color: inherit; }
   font-variant-numeric: tabular-nums;
 }
 .route-head .meter { flex: 1; max-width: 300px; margin: 0; }
+/* live plan from the builder (update_steps / update_focus) and reviewable artifacts */
+.agent-plan { margin: 10px 2px 0; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--panel); font-size: 13px; }
+.agent-plan .focus { margin: 0 0 6px; color: var(--route); font-style: italic; }
+.agent-plan ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.agent-plan li[data-s="done"] { color: var(--ok); }
+.agent-plan li[data-s="failed"] { color: var(--bad); }
+.agent-plan li[data-s="skipped"] { color: var(--ink-2); text-decoration: line-through; }
+.agent-plan li[data-s="in_progress"] { font-weight: 600; }
+.agent-plan .arts { margin: 8px 0 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.agent-plan pre { max-height: 30vh; overflow: auto; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
 .route > ol {
   list-style: none;
   margin: 0;
@@ -444,6 +454,7 @@ body.logs-collapsed .log-list { display: none; }
       <span class="meter" aria-hidden="true"><i id="route-bar" style="width:0%"></i></span>
     </div>
     <ol id="route"></ol>
+    <div class="agent-plan hidden" id="agent-plan" aria-live="polite"></div>
   </nav>
   <section class="detail" id="detail" aria-label="Stage details"></section>
 </main>
@@ -560,7 +571,9 @@ const S = {
   attempts: {}, attemptOrder: [], rounds: {}, fixes: {}, reviewers: {},
   usage: { calls: 0, tokens: 0, input: 0, output: 0, hasSplit: false, cost: 0, unpriced: 0, api: 0, hasApi: false, apiMissing: 0 }, usageByStage: {},
   workspace: null, logs: [], logAlerts: {}, lastSeq: 0,
+  steps: [], focus: "", reviewArtifacts: {},
 };
+let activeReview = { name: null, html: "" };
 let activeArtifact = { name: null, html: "" };
 function stage(id) { return (S.stages[id] ||= { status: "pending", data: {}, startedAt: null, endedAt: null }); }
 
@@ -658,6 +671,15 @@ function apply(ev) {
     }
     case "workspace":
       S.workspace = { ...d, changedAt: ev.ts };
+      break;
+    case "steps_updated":
+      S.steps = Array.isArray(d.steps) ? d.steps : [];
+      break;
+    case "focus_updated":
+      S.focus = String(d.focus || "");
+      break;
+    case "artifact_created":
+      if (d.name) S.reviewArtifacts[d.name] = { ...d, ts: ev.ts };
       break;
     case "log": {
       const entry = { seq: ev.seq, ts: ev.ts, stage: ev.stage, level: d.level || "INFO", text: d.text || "" };
@@ -1284,9 +1306,46 @@ function flushLogs() {
 /* ---------------- wiring ---------------- */
 let frame = 0;
 function schedule() { if (!frame) frame = requestAnimationFrame(() => { frame = 0; renderAll(); }); }
+const STEP_MARK = { done: "✓", in_progress: "▸", failed: "×", skipped: "–", pending: "○" };
+function renderAgentPlan() {
+  const el = $("agent-plan");
+  const arts = Object.values(S.reviewArtifacts);
+  if (!S.steps.length && !S.focus && !arts.length) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  let h = S.focus ? `<p class="focus">${esc(S.focus)}</p>` : "";
+  if (S.steps.length) {
+    const done = S.steps.filter(x => x.status === "done").length;
+    h += `<div class="route-head"><span>Builder plan: ${done} of ${S.steps.length} steps done</span></div><ol>`;
+    h += S.steps.map(x => `<li data-s="${esc(x.status || "pending")}">${STEP_MARK[x.status] || "○"} ${esc(x.title || "")}</li>`).join("");
+    h += "</ol>";
+  }
+  if (arts.length) {
+    h += `<p class="arts">Artifacts: ` + arts.map(a => `<button type="button" data-review="${esc(a.name)}" aria-pressed="${activeReview.name === a.name}" title="${esc(a.summary || "")}">${esc(a.name)}</button>`).join("") + `</p>`;
+    if (activeReview.name) h += `<div>${activeReview.html}</div>`;
+  }
+  el.innerHTML = h;
+}
+$("agent-plan").addEventListener("click", async (e) => {
+  const name = e.target.dataset && e.target.dataset.review;
+  if (!name) return;
+  if (activeReview.name === name) { activeReview = { name: null, html: "" }; renderAgentPlan(); return; }
+  try {
+    const res = await fetch(`/api/artifacts/${encodeURIComponent(name)}`);
+    if (res.ok) {
+      const body = await res.json();
+      const a = body.artifact || {};
+      activeReview = { name, html: `<p class="note">sha256 ${esc(String(a.sha256 || "").slice(0, 12))}</p><pre>${esc(body.content || "")}</pre>` };
+    } else {
+      activeReview = { name, html: `<p class="note">${esc(name)} isn't available.</p>` };
+    }
+  } catch {
+    activeReview = { name, html: `<p class="note">The live server has closed.</p>` };
+  }
+  renderAgentPlan();
+});
 function renderAll() {
   const now = Date.now() / 1000;
-  renderRoute(); renderHeader(now); renderDetail(now); flushLogs();
+  renderRoute(); renderHeader(now); renderDetail(now); renderAgentPlan(); flushLogs();
 }
 setInterval(() => { if (S.run && !S.finished) { const now = Date.now() / 1000; renderHeader(now); renderDetail(now); } }, 1000);
 

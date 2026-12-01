@@ -78,7 +78,7 @@ verification:
 knowledge:
   qdrant_url: http://localhost:6333
   qdrant_collections: [knowledge_base, ee_playbooks__active]
-  embedding_model: gemini-embedding-2-preview
+  embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: ~/Documents/brain/open_brain
   auto_context: true

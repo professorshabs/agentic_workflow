@@ -66,6 +66,12 @@ def extract_usage_metrics(response: Any) -> dict[str, Any]:
     if cached_raw is None:
         cached_raw = _get_field(usage, "cache_read_input_tokens")
     cached_tokens = _as_int(cached_raw, 0)
+    cache_write_tokens = _as_int(
+        _get_field(usage, "cache_creation_input_tokens")
+        if _get_field(usage, "cache_creation_input_tokens") is not None
+        else _get_field(prompt_details, "cache_write_tokens"),
+        0,
+    )
 
     completion_details = _get_field(usage, "completion_tokens_details")
     reasoning_raw = _get_field(completion_details, "reasoning_tokens")
@@ -91,6 +97,7 @@ def extract_usage_metrics(response: Any) -> dict[str, Any]:
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
         "reasoning_tokens": reasoning_tokens,
         "total_tokens": total_tokens,
         "cost_usd": cost_usd,
@@ -240,8 +247,10 @@ def _normalize_call(raw: dict[str, Any]) -> ModelCallRecord:
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cached_tokens=_as_int(raw.get("cached_tokens"), 0),
+        cache_write_tokens=_as_int(raw.get("cache_write_tokens"), 0),
         reasoning_tokens=_as_int(raw.get("reasoning_tokens"), 0),
         total_tokens=total_tokens,
+        response_latency_ms=_as_float(raw.get("response_latency_ms")),
         cost_usd=cost_usd,
         cost_source=cost_source,  # type: ignore[arg-type]
         api_cost_usd=_as_float(raw.get("api_cost_usd")),
@@ -270,6 +279,7 @@ def _aggregate_buckets(
                 prompt_tokens=sum(r.prompt_tokens for r in items),
                 completion_tokens=sum(r.completion_tokens for r in items),
                 cached_tokens=sum(r.cached_tokens for r in items),
+                cache_write_tokens=sum(r.cache_write_tokens for r in items),
                 reasoning_tokens=sum(r.reasoning_tokens for r in items),
                 total_tokens=sum(r.total_tokens for r in items),
                 cost_usd=round(sum(costs), 6) if costs else None,
@@ -290,6 +300,7 @@ def summarize_usage(call_log: list[dict[str, Any]]) -> TokenUsageSummary:
         prompt_tokens=sum(r.prompt_tokens for r in records),
         completion_tokens=sum(r.completion_tokens for r in records),
         cached_tokens=sum(r.cached_tokens for r in records),
+        cache_write_tokens=sum(r.cache_write_tokens for r in records),
         reasoning_tokens=sum(r.reasoning_tokens for r in records),
         total_tokens=sum(r.total_tokens for r in records),
         cost_usd=round(sum(costs), 6) if costs else None,
@@ -326,6 +337,9 @@ def render_token_report_md(summary: TokenUsageSummary) -> str:
         f"| API-equivalent cost (estimate, USD) | {_fmt_cost(summary.api_cost_usd)} |",
         f"| Total LLM latency | {summary.elapsed_ms:,.1f} ms |",
     ]
+    if summary.cache_write_tokens:
+        at = lines.index(f"| Cached tokens | {summary.cached_tokens:,} |") + 1
+        lines.insert(at, f"| Cache-write tokens | {summary.cache_write_tokens:,} |")
 
     if summary.by_stage:
         lines.extend([

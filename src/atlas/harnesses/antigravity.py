@@ -11,6 +11,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import socketserver
 import tempfile
@@ -24,6 +25,12 @@ from typing import Any
 import httpx
 
 from atlas.local_models import LocalModelCandidate
+from atlas.net_guard import (
+    MAX_PROXY_BODY_BYTES,
+    RequestBodyTooLargeError,
+    is_local_client_request,
+    raw_request_target,
+)
 from atlas.pipeline.verify import credential_free_env
 from atlas.schemas import AuthMode, CostSource, WorkspaceBuildResult
 
@@ -35,6 +42,7 @@ from .base import (
     HarnessInvocationResult,
     HarnessUnavailableError,
     capture_workspace_build_result,
+    env_credential_source,
     find_git_changes_outside_app,
     scoped_subprocess_env,
     snapshot_file_hashes,
@@ -317,6 +325,189 @@ def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[s
     return text, {"used_model": used_model, **extra_meta, **usage}
 
 
+_AGY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_AGY_FLAG_RE = re.compile(r"--[a-z][a-z0-9-]*")
+# `agy --help` flags per binary path. Optional flags (`--effort`, `--add-dir`, `--settings`,
+# `stream-json`) are only passed when the installed CLI lists them, so an older `agy`
+# keeps working instead of failing on an unknown flag.
+_AGY_HELP_FLAGS: dict[str, frozenset[str]] = {}
+_AGY_WARNED: set[str] = set()
+
+
+async def _agy_help_flags(binary: str, env: dict[str, str]) -> frozenset[str]:
+    cached = _AGY_HELP_FLAGS.get(binary)
+    if cached is not None:
+        return cached
+    try:
+        _rc, out, err = await _run_agy([binary, "--help"], env=env, timeout_seconds=10.0)
+    except HarnessError:
+        return frozenset()  # not cached: the next call may succeed
+    text = f"{out}\n{err}"
+    flags = set(_AGY_FLAG_RE.findall(text))
+    if "stream-json" in text:
+        flags.add("stream-json")
+    found = frozenset(flags)
+    _AGY_HELP_FLAGS[binary] = found
+    return found
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _AGY_WARNED:
+        _AGY_WARNED.add(key)
+        logging.getLogger("atlas.harnesses.antigravity").warning(message)
+
+
+async def _agy_optional_args(
+    binary: str,
+    env: dict[str, str],
+    *,
+    effort: str | None = None,
+    add_dirs: list[Path] | None = None,
+    settings_path: Path | None = None,
+) -> list[str]:
+    """Extra `agy` flags for the options that were set; empty when none were.
+
+    `agy --help` is only consulted when at least one option is set, so default calls keep
+    exactly the argv they had before.
+    """
+    if effort is None and not add_dirs and settings_path is None:
+        return []
+    flags = await _agy_help_flags(binary, env)
+    out: list[str] = []
+    if effort is not None:
+        level = str(effort).strip().lower()
+        if level not in _AGY_EFFORTS:
+            _warn_once(f"effort-value:{level}", f"Ignoring unsupported agy effort {effort!r}.")
+        elif "--effort" in flags:
+            out += ["--effort", level]
+        else:
+            _warn_once("effort-flag", "This agy has no --effort flag; effort is ignored.")
+    for directory in add_dirs or []:
+        if "--add-dir" in flags:
+            out += ["--add-dir", str(Path(directory).expanduser().resolve())]
+        else:
+            _warn_once("add-dir-flag", "This agy has no --add-dir flag; extra dirs ignored.")
+            break
+    if settings_path is not None:
+        if "--settings" in flags:
+            out += ["--settings", str(Path(settings_path).expanduser().resolve())]
+        else:
+            _warn_once("settings-flag", "This agy has no --settings flag; settings ignored.")
+    return out
+
+
+_STREAM_TEXT_TYPES = frozenset({"assistant", "message", "text", "delta", "content_block_delta"})
+_STREAM_RESULT_TYPES = frozenset({"result", "final", "done", "complete"})
+
+
+def _stream_event_text(event: dict[str, Any]) -> str:
+    for key in ("text", "delta", "content"):
+        value = event.get(key)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict) and isinstance(value.get("text"), str):
+            return str(value["text"])
+    message = event.get("message")
+    if isinstance(message, dict):
+        parts = message.get("content")
+        if isinstance(parts, str):
+            return parts
+        if isinstance(parts, list):
+            return "".join(
+                str(p.get("text") or "") for p in parts if isinstance(p, dict)
+            )
+    return ""
+
+
+def _parse_agy_stream(stdout: str, *, requested_model: str) -> tuple[str, dict[str, Any]]:
+    """Parse `--output-format stream-json` (NDJSON) output.
+
+    Falls back to the single-envelope JSON parser when the output is not a stream (an
+    older binary, or a mock). Prefers the final `result` event; otherwise joins the
+    assistant text deltas.
+    """
+    events: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    if len(events) <= 1:
+        return _parse_agy_output(stdout, requested_model=requested_model)
+
+    deltas = "".join(
+        _stream_event_text(e)
+        for e in events
+        if str(e.get("type") or "").lower() in _STREAM_TEXT_TYPES
+    )
+    conv_id = next(
+        (
+            str(e.get("conversation_id") or e.get("session_id"))
+            for e in reversed(events)
+            if e.get("conversation_id") or e.get("session_id")
+        ),
+        None,
+    )
+    result = next(
+        (
+            e
+            for e in reversed(events)
+            if str(e.get("type") or "").lower() in _STREAM_RESULT_TYPES or "status" in e
+        ),
+        None,
+    )
+    text: str = ""
+    meta: dict[str, Any] = {}
+    if result is not None:
+        envelope = json.dumps(result)
+        text, meta = _parse_agy_output(envelope, requested_model=requested_model)
+        if text == envelope:  # no text field in the result event
+            text = ""
+    if not text.strip():
+        text = deltas
+    if conv_id and "conversation_id" not in meta:
+        meta["conversation_id"] = conv_id
+    meta.setdefault("used_model", requested_model)
+    return text, meta
+
+
+def agy_auth_source(
+    auth: str | None,
+    status: AuthStatus,
+    environ: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Masked `whoami` for agy: API key (only with `auth: api`) or the cached login."""
+    env = dict(os.environ) if environ is None else environ
+    mode = (auth or "subscription").strip().lower()
+    if not status.available:
+        return None, None
+    set_keys = [k for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY")
+                if str(env.get(k) or "").strip()]
+    if mode == "api":
+        source = env_credential_source(set_keys[0], env) if set_keys else None
+        warning = (
+            f"{' and '.join(set_keys)} are all set; agy may not use the one Atlas reports. "
+            "Keep only one."
+            if len(set_keys) > 1
+            else None
+        )
+        return source, warning
+    source = "cached login (agy)" if status.authenticated else None
+    warning = (
+        f"{', '.join(set_keys)} set in this shell. Atlas drops it for agy role calls "
+        f"(`auth: {mode}`), so agy uses its cached login; a plain `agy` here would bill "
+        "the key."
+        if set_keys
+        else None
+    )
+    return source, warning
+
+
 class AntigravityCLIAdapter(HarnessAdapter):
     """Harness adapter wrapping Google Antigravity CLI (`agy`)."""
 
@@ -337,6 +528,11 @@ class AntigravityCLIAdapter(HarnessAdapter):
         return None
 
     async def check_auth(self, auth: str | None = None) -> AuthStatus:
+        status = await self._check_auth_status(auth)
+        source, warning = agy_auth_source(auth, status)
+        return status.model_copy(update={"auth_source": source, "env_override_warning": warning})
+
+    async def _check_auth_status(self, auth: str | None = None) -> AuthStatus:
         binary = self._find_binary()
         if not binary:
             return AuthStatus(
@@ -399,14 +595,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
         effort: str | None = None,
         mode: str | None = None,
         conversation_id: str | None = None,
+        add_dirs: list[Path] | None = None,
+        settings_path: Path | None = None,
     ) -> HarnessInvocationResult:
-        del max_budget_usd, tools, effort
+        del max_budget_usd, tools
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Antigravity CLI (`agy`) is not installed on PATH.")
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
+        optional = await _agy_optional_args(
+            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+        )
         constraint = (
             "EXECUTION CONSTRAINT: Respond directly in a single turn with ONLY the requested "
             "JSON object. Do NOT call any tools, read or write files, run shell commands, "
@@ -428,6 +629,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
             prompt_text,
             "--model",
             model,
+            *optional,
             *(["--mode", mode] if mode is not None else []),
             *(["--conversation", conversation_id] if conversation_id is not None else []),
             "--sandbox",
@@ -485,26 +687,39 @@ class AntigravityCLIAdapter(HarnessAdapter):
         timeout_seconds: float = 300.0,
         auth: str | None = None,
         sandbox: bool = True,
+        effort: str | None = None,
+        add_dirs: list[Path] | None = None,
+        settings_path: Path | None = None,
+        stream_json: bool = False,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
-        """Run one interactive chat turn through `agy -p`, preserving `--conversation`."""
+        """Run one interactive chat turn through `agy -p`, preserving `--conversation`.
+
+        `stream_json=True` asks for NDJSON events (`--output-format stream-json`) when the
+        installed `agy` lists it, and still parses a plain JSON reply if it does not.
+        """
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Antigravity CLI (`agy`) is not installed on PATH.")
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
+        optional = await _agy_optional_args(
+            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+        )
+        use_stream = stream_json and "stream-json" in await _agy_help_flags(binary, env)
         args = [
             binary,
             "-p",
             prompt_text,
             "--model",
             model,
+            *optional,
             "--mode",
             mode,
             *(["--conversation", conversation_id] if conversation_id else []),
             *(["--sandbox"] if sandbox else []),
             "--output-format",
-            "json",
+            "stream-json" if use_stream else "json",
             "--print-timeout",
             f"{max(1, int(timeout_seconds))}s",
         ]
@@ -516,7 +731,11 @@ class AntigravityCLIAdapter(HarnessAdapter):
         if rc != 0:
             raise _agy_failure(role="chat_driver", rc=rc, stdout=out, stderr=err)
 
-        text, meta = _parse_agy_output(out, requested_model=model)
+        text, meta = (
+            _parse_agy_stream(out, requested_model=model)
+            if use_stream
+            else _parse_agy_output(out, requested_model=model)
+        )
         if not text.strip():
             raise HarnessError(
                 "Antigravity CLI returned empty output for chat turn.",
@@ -549,14 +768,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
         auth: str | None = None,
         max_budget_usd: float | None = None,
         effort: str | None = None,
+        add_dirs: list[Path] | None = None,
+        settings_path: Path | None = None,
     ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
-        del skill_dirs, max_budget_usd, effort
+        del skill_dirs, max_budget_usd
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Antigravity CLI (`agy`) is not installed on PATH.")
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
+        optional = await _agy_optional_args(
+            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+        )
         app_dir.mkdir(parents=True, exist_ok=True)
         resolved_app_dir = app_dir.resolve()
         before_hashes = snapshot_file_hashes(resolved_app_dir)
@@ -568,6 +792,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
             prompt_text,
             "--model",
             model,
+            *optional,
             "--mode",
             "auto",
             *(["--sandbox"] if sandbox else []),
@@ -716,27 +941,42 @@ def _rewrite_chat_completion_body(
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
-def _read_request_body(handler: http.server.BaseHTTPRequestHandler) -> bytes:
-    """Read an HTTP request body from `Content-Length` or `Transfer-Encoding: chunked`."""
+def _read_request_body(
+    handler: http.server.BaseHTTPRequestHandler,
+    *,
+    max_bytes: int = MAX_PROXY_BODY_BYTES,
+) -> bytes:
+    """Read a request body from `Content-Length` or `Transfer-Encoding: chunked`.
+
+    Raises `RequestBodyTooLargeError` as soon as the body would exceed `max_bytes`,
+    without reading the rest, so a hostile client cannot make the proxy buffer gigabytes.
+    """
     transfer_encoding = str(handler.headers.get("Transfer-Encoding") or "").lower()
     if "chunked" in transfer_encoding:
         chunks: list[bytes] = []
+        total = 0
         while True:
-            size_line = handler.rfile.readline()
+            size_line = handler.rfile.readline(1024)
             if not size_line:
                 break
             size_token = size_line.split(b";", 1)[0].strip()
             if not size_token:
                 continue
-            chunk_size = int(size_token, 16)
+            try:
+                chunk_size = int(size_token, 16)
+            except ValueError:
+                break
             if chunk_size == 0:
                 while True:
-                    trailer = handler.rfile.readline()
+                    trailer = handler.rfile.readline(8192)
                     if not trailer or trailer in (b"\r\n", b"\n"):
                         break
                 break
+            if chunk_size < 0 or total + chunk_size > max_bytes:
+                raise RequestBodyTooLargeError(max_bytes, received=total + max(chunk_size, 0))
             chunks.append(handler.rfile.read(chunk_size))
-            handler.rfile.readline()
+            total += chunk_size
+            handler.rfile.readline(1024)
         return b"".join(chunks)
 
     raw_length = handler.headers.get("Content-Length")
@@ -746,6 +986,8 @@ def _read_request_body(handler: http.server.BaseHTTPRequestHandler) -> bytes:
         length = max(0, int(raw_length))
     except ValueError:
         return b""
+    if length > max_bytes:
+        raise RequestBodyTooLargeError(max_bytes, received=length)
     return handler.rfile.read(length) if length else b""
 
 
@@ -775,8 +1017,32 @@ def _local_openai_proxy(
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _reject(self, status: int, message: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(message)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(message)
+            self.close_connection = True
+
         def _forward(self, method: str) -> None:
-            raw_body = _read_request_body(self) if method in ("POST", "PUT") else b""
+            address: Any = self.server.server_address
+            port = int(address[1])
+            if not is_local_client_request(
+                headers=self.headers,
+                port=port,
+                client_host=str(self.client_address[0]) if self.client_address else None,
+                request_target=raw_request_target(self.requestline, self.path),
+            ):
+                self._reject(403, b"Forbidden")
+                return
+            try:
+                raw_body = _read_request_body(self) if method in ("POST", "PUT") else b""
+            except RequestBodyTooLargeError:
+                self._reject(413, b"Request body too large")
+                return
             path_only = urllib.parse.urlsplit(self.path).path.rstrip("/")
             if method == "POST" and path_only.endswith("/chat/completions"):
                 raw_body = _rewrite_chat_completion_body(

@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from .base import (
     HarnessInvocationResult,
     HarnessUnavailableError,
     capture_workspace_build_result,
+    env_credential_source,
     find_git_changes_outside_app,
     scoped_subprocess_env,
     snapshot_file_hashes,
@@ -57,6 +60,46 @@ def _resolved_auth_mode(auth: str | None, env: dict[str, str]) -> AuthMode:
     if mode == "oauth_token" or env.get("CLAUDE_CODE_OAUTH_TOKEN"):
         return "oauth_token"
     return "subscription"
+
+
+def claude_auth_source(
+    auth: str | None,
+    status: AuthStatus,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Masked `whoami` for Claude Code: which credential role calls use, and any shadowing.
+
+    Precedence inside the `claude` CLI is: `CLAUDE_CODE_OAUTH_TOKEN`, then
+    `ANTHROPIC_API_KEY` (only passed through when `auth: api`), then the stored login.
+    """
+    env = os.environ if environ is None else environ
+    mode = (auth or "subscription").strip().lower()
+    if not status.available:
+        return None, None
+    warnings: list[str] = []
+    api_key_src = env_credential_source("ANTHROPIC_API_KEY", env)
+    oauth_src = env_credential_source("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+    if mode == "api":
+        source = api_key_src
+    elif oauth_src:
+        source = oauth_src
+        if mode == "subscription":
+            warnings.append(
+                "CLAUDE_CODE_OAUTH_TOKEN is set and takes precedence over `claude auth login`."
+            )
+    elif status.auth_mode == "api_key":
+        source = "claude login (api key helper)"
+    elif status.authenticated:
+        source = "subscription (claude auth login)"
+    else:
+        source = None
+    if api_key_src and mode != "api":
+        warnings.append(
+            "ANTHROPIC_API_KEY is set in this shell. Atlas strips it from role calls "
+            f"(`auth: {mode}`), but a plain `claude` run here would bill per token."
+        )
+    return source, " ".join(warnings) or None
 
 
 logger = logging.getLogger("atlas.harnesses.claude_code")
@@ -326,6 +369,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
         return None
 
     async def check_auth(self, auth: str | None = None) -> AuthStatus:
+        status = await self._check_auth_status(auth)
+        source, warning = claude_auth_source(auth, status)
+        return status.model_copy(update={"auth_source": source, "env_override_warning": warning})
+
+    async def _check_auth_status(self, auth: str | None = None) -> AuthStatus:
         binary = self._find_binary()
         if not binary:
             return AuthStatus(

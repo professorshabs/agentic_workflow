@@ -951,10 +951,14 @@ async def test_compact_summarizes_with_local_llm_and_falls_back_extractively(mon
         {"role": "assistant", "content": "Ack 4"},
     ]
     await sess.handle_slash("compact", [], "")
-    assert len(sess.history) == 5
-    assert sess.history[0]["role"] == "system"
+    # Summary goes in a user message plus an assistant ack, never a mid-history system
+    # message (local Gemma chat templates reject one after index 0).
+    assert len(sess.history) == 6
+    assert [m["role"] for m in sess.history[:2]] == ["user", "assistant"]
+    assert sess.history[0]["content"].startswith("<conversation_summary>")
     assert "auth_tokens.py" in sess.history[0]["content"]
     assert "payment retry" in sess.history[0]["content"]
+    assert all(m["role"] != "system" for m in sess.history)
 
     # 2. Local LLM ready -> calls local endpoint and uses returned summary + records usage
     (tmp_path / "llm").mkdir()

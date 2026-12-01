@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +12,10 @@ from typing import Any
 import litellm
 import yaml
 
+from atlas.engine.capabilities import resolve_model_capabilities
+from atlas.engine.prompts import apply_anthropic_cache_control
 from atlas.events import publish, publishing
+from atlas.harnesses.acp_contracts import ACP_PRESETS
 from atlas.schemas import TokenUsageSummary
 from atlas.telemetry import api_equivalent_cost, extract_usage_metrics, summarize_usage
 
@@ -48,7 +52,8 @@ _ROLE_STAGE = {
     "supervisor": "supervisor",
 }
 _ALLOWED_BACKEND_TYPES = {"openrouter", "litellm", "harness", "local_harness"}
-_ALLOWED_HARNESS_PROVIDERS = {"antigravity", "claude_code"}
+_ALLOWED_HARNESS_PROVIDERS = {"antigravity", "claude_code", "acp"}
+_DEPRECATED_GEMINI_RE = re.compile(r"gemini-(?:1\.0|1\.5|2\.0|2\.5)-")
 _ALLOWED_LOCAL_HARNESSES = {"antigravity_sdk", "local_openai"}
 _ALLOWED_LOCAL_PROVIDERS = {"ollama", "lm_studio"}
 _ALLOWED_AUTH_MODES = {"subscription", "oauth_token", "api"}
@@ -59,6 +64,14 @@ _ALLOWED_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
 _ALLOWED_CHAT_PERMISSIONS = {"ask", "auto-edit", "read-only"}
 _ALLOWED_CHAT_CONSOLIDATORS = {"on_conflict", "always_neon", "always_hydrogen"}
 _ALLOWED_CHAT_OPENROUTER_FALLBACK = {"ask", "never"}
+
+
+_CHAT_THEMES = frozenset(
+    {
+        "lungisi-dark", "lungisi-light", "terminal", "auto", "dark", "light", "native",
+        "transparent", "terminal-default", "system",
+    }
+)
 
 
 def _validate_chat_config(chat: Any) -> None:
@@ -89,6 +102,23 @@ def _validate_chat_config(chat: Any) -> None:
     spec_writer = chat.get("spec_writer")
     if spec_writer is not None and (not isinstance(spec_writer, str) or not spec_writer.strip()):
         raise ValueError("chat.spec_writer must be a non-empty string")
+    if "status_line_command" in chat:
+        raise ValueError(
+            "chat.status_line_command is only allowed in ~/.atlas/config.yaml or "
+            "ATLAS_STATUS_LINE_CMD"
+        )
+    for flag in (
+        "agent_tools", "ask_oracle", "switch_llm", "verify_on_stop", "stream_markdown",
+        "shell_sandbox",
+    ):
+        if chat.get(flag) is not None and not isinstance(chat.get(flag), bool):
+            raise ValueError(f"chat.{flag} must be true or false")
+    theme = chat.get("theme")
+    if theme is not None and (
+        not isinstance(theme, str)
+        or theme.strip().lower() not in _CHAT_THEMES
+    ):
+        raise ValueError(f"chat.theme must be one of: {', '.join(sorted(_CHAT_THEMES))}")
     for list_key in ("supervisors", "handoff"):
         vals = chat.get(list_key)
         if vals is not None and (
@@ -213,6 +243,19 @@ def _validate_offload_targets(label: str, targets: Any) -> None:
             raise ValueError(f"{tlabel}.timeout_seconds must be > 0")
 
 
+def _cache_marked_messages(model: str, system: str, user: str) -> list[dict[str, Any]]:
+    """System + user messages; first-party Anthropic models get prompt-cache breakpoints."""
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    caps = resolve_model_capabilities(model)
+    if not caps.apply_anthropic_cache_control:
+        return messages
+    marked = apply_anthropic_cache_control({"messages": messages}, caps)
+    return list(marked["messages"])
+
+
 def _validate_harness_fields(
     label: str, cfg: dict[str, Any], *, allow_workspace: bool = False
 ) -> None:
@@ -221,6 +264,22 @@ def _validate_harness_fields(
         raise ValueError(
             f"{label}.provider must be one of {sorted(_ALLOWED_HARNESS_PROVIDERS)}"
         )
+    if prov == "acp":
+        command = cfg.get("command")
+        preset = cfg.get("preset")
+        allow_network = cfg.get("allow_network")
+        if allow_network is not None and not isinstance(allow_network, bool):
+            raise ValueError(f"{label}.allow_network must be true or false")
+        if command is not None and (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(c, str) and c.strip() for c in command)
+        ):
+            raise ValueError(f"{label}.command must be a non-empty list of strings")
+        if command is None and preset not in ACP_PRESETS:
+            raise ValueError(
+                f"{label}: acp backends need `command: [...]` or `preset` in {sorted(ACP_PRESETS)}"
+            )
     if prov == "claude_code" and not allow_workspace and cfg.get("read_only") is False:
         raise ValueError(f"{label}: claude_code backend is strictly read-only")
     if prov == "claude_code" and not allow_workspace and cfg.get("tools") is not None:
@@ -370,6 +429,25 @@ class ModelRouter:
             sem = asyncio.Semaphore(limit)
             role_map[key] = sem
         return sem
+
+    def deprecated_model_warnings(self) -> list[str]:
+        """Gemini 1.x/2.0/2.5 model ids that are retired or being retired (C8)."""
+        found: set[str] = set()
+        for models in (self.cfg.get("roles") or {}).values():
+            for model in models if isinstance(models, list) else []:
+                if isinstance(model, str) and _DEPRECATED_GEMINI_RE.search(model):
+                    found.add(model)
+        for backend in (self.cfg.get("backends") or {}).values():
+            if not isinstance(backend, dict):
+                continue
+            for key in ("model", "router_model", "fallback_model"):
+                value = backend.get(key)
+                if isinstance(value, str) and _DEPRECATED_GEMINI_RE.search(value):
+                    found.add(value)
+        return [
+            f"Model '{m}' is an older Gemini generation; move to a current Gemini model."
+            for m in sorted(found)
+        ]
 
     def _validate_config(self) -> None:
         for key in ("roles", "limits"):
@@ -548,7 +626,22 @@ class ModelRouter:
                             "builder is local-only unless you list `offload` targets"
                         )
                     _validate_offload_targets(f"backends['{role}']", bcfg.get("offload"))
-                    for flag in ("allow_shell", "sandbox"):
+                    build_mode = bcfg.get("mode")
+                    if build_mode is not None and build_mode not in ("whole", "orchestrator"):
+                        raise ValueError(
+                            f"backends['{role}'].mode must be 'whole' or 'orchestrator'"
+                        )
+                    if build_mode == "orchestrator" and (
+                        str(bcfg.get("local_harness") or "") != "local_openai"
+                    ):
+                        raise ValueError(
+                            f"backends['{role}'].mode: orchestrator needs "
+                            "local_harness: local_openai"
+                        )
+                    for flag in (
+                        "allow_shell", "sandbox", "sandbox_allow_localhost", "repo_map",
+                        "agent_tools",
+                    ):
                         if bcfg.get(flag) is not None and not isinstance(bcfg.get(flag), bool):
                             raise ValueError(f"backends['{role}'].{flag} must be true or false")
                     for key in ("stall_seconds", "smoke_timeout_seconds", "max_parameter_size_b"):
@@ -952,7 +1045,11 @@ class ModelRouter:
         timeout = float(backend.get("timeout_seconds") or self.timeout_for(role))
         sem = self._get_role_semaphore(role)
         started = time.monotonic()
-        adapter = get_harness_adapter(provider)
+        adapter = (
+            get_harness_adapter(provider, backend)
+            if provider == "acp"
+            else get_harness_adapter(provider)
+        )
         extra_kwargs: dict[str, Any] = {}
         if backend.get("effort") is not None:
             extra_kwargs["effort"] = str(backend["effort"])
@@ -1109,10 +1206,7 @@ class ModelRouter:
                                 model=candidate,
                                 max_tokens=max_tokens,
                                 timeout=timeout,
-                                messages=[
-                                    {"role": "system", "content": system},
-                                    {"role": "user", "content": user},
-                                ],
+                                messages=_cache_marked_messages(candidate, system, user),
                                 **extra_kwargs,
                             ),
                             timeout=timeout + 5,

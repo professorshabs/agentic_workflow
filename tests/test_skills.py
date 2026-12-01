@@ -4,6 +4,7 @@ from atlas.skills import (
     detect_used_skills,
     discover_skills,
     format_role_skill_index,
+    load_chat_skill_prompt,
     load_role_skill_prompt,
     resolve_role_skills,
     snapshot_skill_atimes,
@@ -187,3 +188,41 @@ def test_sync_workspace_skills_does_not_claim_or_remove_existing_valid_link(tmp_
     assert links == []
     assert existing.is_symlink()
     assert existing.resolve() == skill.parent.resolve()
+
+
+def test_load_chat_skill_prompt_progressive_activation(tmp_path):
+    skills_src = tmp_path / "skills"
+    _seed_skill(
+        skills_src,
+        "book-study",
+        body="# Book Study\nWalk through chapters and produce Mermaid diagrams.",
+    )
+    _seed_skill(
+        skills_src,
+        "secret-skill",
+        body="Should never load without allowlist.",
+    )
+
+    assert load_chat_skill_prompt("Use book-study on foo.pdf", {}) == ""
+
+    cfg = {
+        "sources": [str(skills_src)],
+        "allowlist": ["book-study"],
+        "by_role": {"chat": ["book-study", "secret-skill"]},
+    }
+
+    idle = load_chat_skill_prompt("Fix the failing pytest in src/", cfg)
+    assert "## Available Chat Skills" in idle
+    assert "`book-study`" in idle
+    assert "Walk through chapters" not in idle
+    assert "secret-skill" not in idle
+
+    for prompt in (
+        "Use book-study on /tmp/book.pdf",
+        "Let's do a book study of this PDF",
+    ):
+        active = load_chat_skill_prompt(prompt, cfg)
+        assert "## Active Skill: book-study" in active
+        assert "Walk through chapters and produce Mermaid diagrams." in active
+        assert "## Available Chat Skills" not in active
+        assert "Should never load without allowlist." not in active

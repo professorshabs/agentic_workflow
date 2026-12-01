@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sys
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from atlas.local_models import (
@@ -13,6 +15,7 @@ from atlas.local_models import (
 )
 from atlas.skills import discover_skills
 
+from .acp import ACPAdapter
 from .antigravity import AntigravityCLIAdapter, AntigravitySDKAdapter
 from .base import (
     AuthStatus,
@@ -21,6 +24,7 @@ from .base import (
     HarnessError,
     HarnessInvocationResult,
     HarnessUnavailableError,
+    env_credential_source,
 )
 from .claude_code import ClaudeCodeAdapter
 from .local_openai import LocalOpenAIAdapter
@@ -29,12 +33,14 @@ if TYPE_CHECKING:
     from atlas.router import ModelRouter
 
 
-def get_harness_adapter(provider: str) -> HarnessAdapter:
+def get_harness_adapter(provider: str, backend: dict[str, Any] | None = None) -> HarnessAdapter:
     """Return the configured CLI harness adapter by provider name."""
     if provider == "antigravity":
         return AntigravityCLIAdapter()
     if provider == "claude_code":
         return ClaudeCodeAdapter()
+    if provider == "acp":
+        return ACPAdapter.from_config(backend)
     raise ValueError(f"Unsupported harness provider: {provider}")
 
 
@@ -69,14 +75,81 @@ def _cloud_provider_for_model(model: str, default_type: str) -> str:
     return prefix or default_type or "openrouter"
 
 
+def _env_override_warning(env_names: tuple[str, ...]) -> str | None:
+    """Warn when two credential variables for the same provider are both set."""
+    present = [n for n in env_names if os.environ.get(n, "").strip()]
+    if len(present) < 2:
+        return None
+    if set(present) >= {"GEMINI_API_KEY", "GOOGLE_API_KEY"}:
+        return (
+            "Both GEMINI_API_KEY and GOOGLE_API_KEY are set. Atlas reads GEMINI_API_KEY "
+            "first, but the google-genai SDK prefers GOOGLE_API_KEY, so different tools can "
+            "bill different keys. Unset one."
+        )
+    return f"{' and '.join(present)} are all set; the first one found ({present[0]}) is used."
+
+
+def credential_whoami(environ: Mapping[str, str] | None = None) -> list[dict[str, str]]:
+    """Every known credential variable that is set, masked. Values are never returned."""
+    env = os.environ if environ is None else environ
+    names: list[str] = []
+    for candidates in _API_KEY_ENVS_BY_PROVIDER.values():
+        names.extend(candidates)
+    names.extend(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "QDRANT_API_KEY"])
+    out: list[dict[str, str]] = []
+    for name in dict.fromkeys(names):
+        source = env_credential_source(name, env)
+        if source:
+            out.append({"name": name, "source": source})
+    return out
+
+
+def detect_terminal_diagnostics() -> dict[str, Any]:
+    """Inspect terminal emulator, color depth, Unicode, clipboard route, and editor."""
+    from atlas.tui.clipboard import detect_clipboard_route
+
+    term = os.environ.get("TERM") or ""
+    colorterm = (os.environ.get("COLORTERM") or "").lower()
+    no_color = os.environ.get("NO_COLOR") is not None
+    if no_color or term.lower() == "dumb":
+        color_depth = "monochrome"
+    elif "truecolor" in colorterm or "24bit" in colorterm:
+        color_depth = "truecolor"
+    elif "256color" in term.lower():
+        color_depth = "256color"
+    else:
+        color_depth = "16color"
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+    in_tmux = bool(os.environ.get("TMUX"))
+    hints: list[str] = []
+    if in_tmux and color_depth != "truecolor":
+        hints.append("In tmux, enable truecolor with `set -as terminal-features ',*:RGB'`.")
+    if no_color:
+        hints.append("NO_COLOR is set; themes render in plain monochrome.")
+    return {
+        "term_program": os.environ.get("TERM_PROGRAM") or None,
+        "term": term or None,
+        "color_depth": color_depth,
+        "no_color": no_color,
+        "unicode": "utf" in enc,
+        "clipboard": detect_clipboard_route(),
+        "editor": os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi",
+        "tmux": in_tmux,
+        "hints": hints,
+    }
+
+
 async def run_doctor(
     router: ModelRouter,
     *,
     live: bool = False,
+    conformance: bool = False,
 ) -> dict[str, Any]:
     """Run live pre-flight checks for configured harnesses, local daemons, API keys, and skills."""
     backends = router.cfg.get("backends") or {}
     harness_configs: dict[tuple[str, str | None], None] = {}
+    acp_backends: dict[str, dict[str, Any]] = {}
+    harness_models: dict[str, tuple[str, str | None]] = {}
     cloud_providers: set[str] = set()
     local_harnesses: set[str] = set()
     offload_configured = False
@@ -86,9 +159,17 @@ async def run_doctor(
         btype = str(cfg.get("type", "openrouter") or "openrouter")
         if btype == "harness":
             prov = str(cfg.get("provider") or "")
-            if prov:
+            if prov == "acp":
+                command_text = " ".join(cfg.get("command") or [])
+                key = str(cfg.get("name") or cfg.get("preset") or command_text)
+                acp_backends[key] = cfg
+                if cfg.get("model"):
+                    harness_models.setdefault(f"acp:{key}", (str(cfg["model"]), cfg.get("auth")))
+            elif prov:
                 auth_val = str(cfg["auth"]) if cfg.get("auth") is not None else None
                 harness_configs[(prov, auth_val)] = None
+                if cfg.get("model"):
+                    harness_models.setdefault(prov, (str(cfg["model"]), auth_val))
         elif btype == "local_harness":
             local_harnesses.add(str(cfg.get("local_harness") or "antigravity_sdk"))
             offload = [t for t in (cfg.get("offload") or []) if isinstance(t, dict)]
@@ -145,6 +226,12 @@ async def run_doctor(
             status_dump["role_isolation"] = " ".join(flags) or None
         checks.append(status_dump)
         if not (status.available and status.authenticated):
+            all_ok = False
+
+    for _key, acp_cfg in sorted(acp_backends.items()):
+        acp_status = await ACPAdapter.from_config(acp_cfg).check_auth(auth=acp_cfg.get("auth"))
+        checks.append(acp_status.model_dump(mode="json"))
+        if not (acp_status.available and acp_status.authenticated):
             all_ok = False
 
     if local_harnesses:
@@ -214,6 +301,8 @@ async def run_doctor(
                     else f"{env_hint} is missing from environment."
                 ),
                 "login_hint": "" if has_key else f"Export {env_hint} in `.env` or shell.",
+                "auth_source": env_credential_source(found_var) if found_var else None,
+                "env_override_warning": _env_override_warning(env_candidates),
             }
         )
 
@@ -226,14 +315,48 @@ async def run_doctor(
         )
         skills_summary["resolved"] = sorted(discovered.keys())
 
-    return {
+    report: dict[str, Any] = {
         "healthy": all_ok,
         "checks": checks,
         "skills": skills_summary,
+        "whoami": credential_whoami(),
+        "terminal": detect_terminal_diagnostics(),
     }
+    if conformance:
+        report["conformance"] = await _run_conformance(harness_models, acp_backends)
+        if any(
+            not probe["passed"] for probes in report["conformance"].values() for probe in probes
+        ):
+            report["healthy"] = False
+    return report
+
+
+async def _run_conformance(
+    harness_models: dict[str, tuple[str, str | None]],
+    acp_backends: dict[str, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Live probes for each configured harness that names a model (C2)."""
+    import tempfile
+    from pathlib import Path
+
+    from .conformance import run_adapter_conformance
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name, (model, auth) in sorted(harness_models.items()):
+        if name.startswith("acp:"):
+            adapter: HarnessAdapter = ACPAdapter.from_config(acp_backends[name[4:]])
+        else:
+            adapter = get_harness_adapter(name)
+        with tempfile.TemporaryDirectory(prefix="atlas-conformance-") as tmp:
+            results = await run_adapter_conformance(
+                adapter, model=model, work_dir=Path(tmp), auth=auth
+            )
+        out[name] = [r.model_dump(mode="json") for r in results]
+    return out
 
 
 __all__ = [
+    "ACPAdapter",
     "AntigravityCLIAdapter",
     "AntigravitySDKAdapter",
     "AuthStatus",
@@ -244,6 +367,7 @@ __all__ = [
     "HarnessInvocationResult",
     "HarnessUnavailableError",
     "LocalOpenAIAdapter",
+    "detect_terminal_diagnostics",
     "get_harness_adapter",
     "get_local_harness_adapter",
     "run_doctor",

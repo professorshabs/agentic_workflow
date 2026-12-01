@@ -15,9 +15,15 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from atlas.engine.agent_tools import AgentToolState, agent_tool_schemas, select_agent_tools
+from atlas.engine.capabilities import ModelCapabilities
+from atlas.engine.edit import EditError, FileHistoryManager, atomic_write_text, resolve_unique_edit
+from atlas.engine.escape_filter import strip_pty_queries
+from atlas.engine.middleware import is_verify_command
+from atlas.engine.tools import coerce_and_normalize_args
+from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.harnesses.local_openai import (
-    _edit_file_tool,
     _list_files_tool,
     _read_file_tool,
     _resolve_workspace_path,
@@ -207,7 +213,7 @@ async def grep_search_workspace(
 
 
 def chat_tool_schemas(
-    *, allow_shell: bool = True, include_consult: bool = True
+    *, allow_shell: bool = True, include_consult: bool = True, include_undo: bool = False
 ) -> list[dict[str, Any]]:
     """OpenAI-compatible tool definitions exposed to DIY chat drivers."""
     tools: list[dict[str, Any]] = [
@@ -421,6 +427,21 @@ def chat_tool_schemas(
             },
         ]
     )
+    if include_undo:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "undo_edit",
+                    "description": "Restore a file to its content before the last edit or write.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        )
     return tools
 
 
@@ -436,8 +457,36 @@ class WorkspaceToolkit:
         approval_cb: ApprovalCallback | None = None,
         consult_cb: Callable[[str, list[str], str], Awaitable[str]] | None = None,
         knowledge_cfg: KnowledgeConfig | None = None,
+        apply_arg_aliases: bool = True,
+        output_max_chars: int = 12_000,
+        agent_state: AgentToolState | None = None,
+        history_dir: Path | None = None,
+        include_undo: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
+        # Live plan tools (`update_steps`, `update_focus`, `task_tracker`, `think`).
+        self.agent_state = agent_state
+        # Display hooks (the TUI's live tool label and tool blocks); never affect results.
+        self.on_tool_start: Callable[[str, dict[str, Any]], None] | None = None
+        self.on_tool_end: Callable[[str, dict[str, Any], str, float], None] | None = None
+        # The last test/lint command the model ran, for `/goal`'s critics.
+        self.last_verify_command: str | None = None
+        self.last_verify_exit_code: int | None = None
+        self.last_verify_output: str = ""
+        # Disk-backed undo snapshots before write/edit, when history_dir is configured.
+        self.history_manager: FileHistoryManager | None = (
+            FileHistoryManager(history_dir) if history_dir is not None else None
+        )
+        self.include_undo = include_undo
+        # Repair small-model argument slips (`"42"`, `file_path`); off for cloud models.
+        self.apply_arg_aliases = apply_arg_aliases
+        self.output_max_chars = output_max_chars
+        self._schemas = {
+            t["function"]["name"]: t["function"].get("parameters") or {}
+            for t in chat_tool_schemas(allow_shell=True, include_consult=True, include_undo=True)
+        }
+        # Set by a successful write/edit to code, cleared by a passing test/lint command.
+        self.mutated_since_last_verify = False
         self.permission_mode = permission_mode
         self.allow_shell = allow_shell
         self.approval_cb = approval_cb
@@ -468,6 +517,12 @@ class WorkspaceToolkit:
         current_wait = now - self._waiting_since if self._waiting_since is not None else 0.0
         return now - since - self.waiting_seconds - current_wait
 
+    def _note_mutation(self, rel_posix: str) -> None:
+        if rel_posix not in self.files_touched:
+            self.files_touched.append(rel_posix)
+        if not rel_posix.lower().endswith((".md", ".markdown", ".txt", ".rst", ".adoc")):
+            self.mutated_since_last_verify = True
+
     async def _confirm(self, action: str, title: str, preview: str) -> bool:
         if self.permission_mode == "read-only":
             return False
@@ -484,6 +539,14 @@ class WorkspaceToolkit:
             return True
         return decision in ("y", "yes")
 
+    def agent_tool_schemas(
+        self, *, caps: ModelCapabilities, base_count: int
+    ) -> list[dict[str, Any]]:
+        """Agent tools that fit the model's tool budget (none without an agent state)."""
+        if self.agent_state is None:
+            return []
+        return agent_tool_schemas(select_agent_tools(caps=caps, base_count=base_count))
+
     async def dispatch(self, name: str, args_raw: str) -> str:
         try:
             args = json.loads(args_raw) if args_raw.strip() else {}
@@ -495,13 +558,25 @@ class WorkspaceToolkit:
             self.tool_error_streak += 1
             self.last_error = f"Arguments for '{name}' must be a JSON object."
             return self.last_error
+        schema = self._schemas.get(name)
+        if schema:
+            args = coerce_and_normalize_args(
+                name, args, schema, apply_aliases=self.apply_arg_aliases
+            )
 
+        if self.on_tool_start is not None:
+            with contextlib.suppress(Exception):
+                self.on_tool_start(name, args)
+        started = time.monotonic()
         try:
             out = await self._execute(name, args)
         except Exception as exc:
             self.tool_error_streak += 1
             self.last_error = f"Error executing '{name}': {exc}"
-            return self.last_error
+            out = self.last_error
+            self._notify_tool_end(name, args, out, started)
+            return out
+        self._notify_tool_end(name, args, out, started)
 
         if out.startswith("Error:"):
             self.tool_error_streak += 1
@@ -514,16 +589,32 @@ class WorkspaceToolkit:
             self.tool_error_streak = 0
         return out
 
+    def _notify_tool_end(
+        self, name: str, args: dict[str, Any], out: str, started: float
+    ) -> None:
+        if self.on_tool_end is None:
+            return
+        with contextlib.suppress(Exception):
+            self.on_tool_end(name, args, out, (time.monotonic() - started) * 1000)
+
     async def _execute(self, name: str, args: dict[str, Any]) -> str:
+        if self.agent_state is not None and self.agent_state.handles(name):
+            return await self.agent_state.dispatch(name, args)
         if name == "list_files":
             return _list_files_tool(self.workspace, str(args.get("path") or "."))
         if name == "glob_files":
-            return glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*"))
+            return maybe_truncate(
+                glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*")),
+                max_chars=self.output_max_chars,
+            )
         if name == "grep_search":
-            return await grep_search_workspace(
-                self.workspace,
-                str(args.get("pattern") or ""),
-                path=str(args.get("path") or "."),
+            return maybe_truncate(
+                await grep_search_workspace(
+                    self.workspace,
+                    str(args.get("pattern") or ""),
+                    path=str(args.get("path") or "."),
+                ),
+                max_chars=self.output_max_chars,
             )
         if name == "read_file":
             raw_path = str(args.get("path") or "")
@@ -562,9 +653,11 @@ class WorkspaceToolkit:
             diff = _unified_diff(rel_posix, old_text, content)
             if not await self._confirm("write_file", f"Write {rel_posix}", diff):
                 return f"Denied: user declined write to '{rel_posix}'."
+            if self.history_manager is not None and target.is_file():
+                with contextlib.suppress(OSError):
+                    self.history_manager.record(target, old_text)
             res = _write_file_tool(self.workspace, raw_path, content)
-            if rel_posix not in self.files_touched:
-                self.files_touched.append(rel_posix)
+            self._note_mutation(rel_posix)
             return res
         if name == "edit_file":
             if self.permission_mode == "read-only":
@@ -578,22 +671,52 @@ class WorkspaceToolkit:
             if not target.is_file():
                 return f"Error: file not found: {rel_posix}"
             original = target.read_text(encoding="utf-8", errors="replace")
-            if old_text not in original:
-                return (
-                    f"Error: old_text not found in {rel_posix}. Read the file to verify exact text."
-                )
-            updated = original.replace(old_text, new_text, 1)
-            diff = _unified_diff(rel_posix, original, updated)
+            try:
+                resolution = resolve_unique_edit(original, old_text, new_text)
+            except EditError as exc:
+                return f"Error: {exc} (in {rel_posix}). Read the file to verify the exact text."
+            # The preview and the write use the same resolved content, so what the user
+            # approves is exactly what lands on disk.
+            diff = _unified_diff(rel_posix, original, resolution.new_content)
             if not await self._confirm("edit_file", f"Edit {rel_posix}", diff):
                 return f"Denied: user declined edit to '{rel_posix}'."
-            res = _edit_file_tool(self.workspace, raw_path, old_text, new_text)
-            if rel_posix not in self.files_touched:
-                self.files_touched.append(rel_posix)
-            return res
+            if self.history_manager is not None:
+                with contextlib.suppress(OSError):
+                    self.history_manager.record(target, original)
+            atomic_write_text(target, resolution.new_content)
+            self._note_mutation(rel_posix)
+            size = len(resolution.new_content.encode("utf-8"))
+            stage = resolution.stage.value
+            fuzzy = "" if stage == "exact" else f", matched {stage}"
+            return f"Edited {rel_posix} ({size} bytes{fuzzy})."
+        if name == "undo_edit":
+            if self.permission_mode == "read-only":
+                return "Denied: session is in read-only permission mode."
+            if self.history_manager is None:
+                return "Error: undo_edit is not enabled in this session."
+            raw_path = str(args.get("path") or "")
+            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            try:
+                prev = self.history_manager.undo(target)
+            except EditError as exc:
+                return f"Error: {exc}"
+            current = (
+                target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            )
+            diff = _unified_diff(rel_posix, current, prev)
+            if not await self._confirm("edit_file", f"Undo edit to {rel_posix}", diff):
+                with contextlib.suppress(OSError):
+                    self.history_manager.record(target, prev)
+                return f"Denied: user declined undo for '{rel_posix}'."
+            atomic_write_text(target, prev)
+            self._note_mutation(rel_posix)
+            return f"Restored {rel_posix} ({len(prev.encode('utf-8'))} bytes)."
         if name == "run_command":
             if not self.allow_shell or self.permission_mode == "read-only":
                 return "Denied: shell commands are disabled in this session."
             cmd = str(args.get("command") or "")
+            if not cmd.strip():
+                return "Error: 'command' is required (the shell command to run)."
             timeout = int(args.get("timeout_seconds") or 60)
             if not await self._confirm(
                 "run_command",
@@ -601,12 +724,24 @@ class WorkspaceToolkit:
                 f"$ {cmd}",
             ):
                 return f"Denied: user declined command `{cmd}`."
-            out = await _run_command_tool(self.workspace, cmd, timeout_seconds=timeout)
+            out = strip_pty_queries(
+                await _run_command_tool(self.workspace, cmd, timeout_seconds=timeout)
+            )
             with contextlib.suppress(Exception):
                 first = out.splitlines()[0]
                 if first.startswith("exit_code=") and first != "exit_code=0":
                     self.command_failures[cmd] = self.command_failures.get(cmd, 0) + 1
-            return out
+                elif first == "exit_code=0" and is_verify_command(cmd):
+                    self.mutated_since_last_verify = False
+                if is_verify_command(cmd) and first.startswith("exit_code="):
+                    code = int(first.split("=", 1)[1].split()[0])
+                    self.last_verify_command, self.last_verify_exit_code = cmd, code
+                    self.last_verify_output = out
+            # Command output can contain anything (including text that looks like
+            # instructions), so it is clipped and marked as untrusted data.
+            return wrap_untrusted_tool_result(
+                maybe_truncate(out, max_chars=self.output_max_chars), source="run_command"
+            )
         if name == "consult_supervisors":
             if self.consult_cb is None:
                 return "Supervisors are not configured in this session."

@@ -158,6 +158,66 @@ def load_role_skill_prompt(
     return "\n".join(sections).strip()
 
 
+def _skill_mentioned_in_text(text: str, meta: SkillMetadata) -> bool:
+    """Return True when `text` references a skill by name or folder key (hyphen or space form)."""
+    if not text:
+        return False
+    candidates: set[str] = set()
+    for raw in (meta.name, Path(meta.path).parent.name):
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        candidates.add(cleaned)
+        if "-" in cleaned:
+            candidates.add(cleaned.replace("-", " "))
+    for candidate in candidates:
+        pattern = rf"(?<![a-z0-9_-]){re.escape(candidate)}(?![a-z0-9_-])"
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def load_chat_skill_prompt(
+    user_text: str,
+    skills_cfg: dict[str, Any],
+    *,
+    role: str = "chat",
+) -> str:
+    """Return compact chat skill index, expanding full `SKILL.md` bodies when mentioned."""
+    resolved = resolve_role_skills(role, skills_cfg)
+    if not resolved:
+        return ""
+
+    active: list[SkillMetadata] = []
+    inactive: list[SkillMetadata] = []
+    for meta in resolved:
+        if _skill_mentioned_in_text(user_text, meta):
+            active.append(meta)
+        else:
+            inactive.append(meta)
+
+    sections: list[str] = []
+    if inactive:
+        sections.append("## Available Chat Skills")
+        for meta in inactive:
+            desc = f": {meta.description}" if meta.description else ""
+            sections.append(f"- `{meta.name}`{desc} (mention by name to activate)")
+        sections.append("")
+
+    for meta in active:
+        _, body = parse_skill_markdown(Path(meta.path))
+        if not body:
+            continue
+        sections.append(f"## Active Skill: {meta.name}")
+        if meta.description:
+            sections.append(f"> {meta.description}")
+        sections.append("")
+        sections.append(body)
+        sections.append("")
+
+    return "\n".join(sections).strip()
+
+
 def format_role_skill_index(
     role: str,
     skills_cfg: dict[str, Any],

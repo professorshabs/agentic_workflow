@@ -28,9 +28,61 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/history", "Toggle transcript persistence (/history off)"),
     ("/verify", "Run Atlas verification on app/<slug>"),
     ("/doctor", "Run Atlas environment & harness diagnostics"),
+    ("/plan", "Read-only exploration -> reviewable plan.md -> proceed / revise / cancel"),
+    ("/context", "Show what fills the model's context window (system, history, tools...)"),
+    ("/rewind", "Step the conversation back n turns (/rewind 2); files are not reverted"),
+    ("/undo", "Alias of /rewind 1"),
+    ("/fork", "Copy this conversation into a new session and switch to it"),
+    ("/grill-me", "One-question-at-a-time design interview -> design.md -> optional spec"),
+    ("/goal", "Work on an objective until checks pass (/goal --check 'pytest -q' <goal>)"),
+    ("/learn", "Save a lesson about a file after you confirm (/learn @path note)"),
+    ("/btw", "Side question about the current context; not added to the conversation"),
+    ("/diff", "Show the workspace's uncommitted changes (git) or files touched"),
+    ("/artifact", "List saved plans/designs or show one (/artifact plan.md)"),
+    ("/copy", "Copy latest assistant markdown reply to clipboard (/copy [n] [path])"),
+    ("/export", "Export active conversation branch to Markdown (/export [path])"),
+    ("/theme", "Switch color theme (lungisi-dark, lungisi-light, terminal, auto)"),
+    ("/expand", "Expand a stored detail panel (/expand [n])"),
+    ("/edit-prompt", "Edit a draft prompt in $VISUAL / $EDITOR / vi"),
+    ("/multiline", "Toggle multiline input mode (/ml)"),
+    ("/jobs", "Inspect or kill background !cmd jobs (/jobs [list|show N|kill N])"),
+    ("/stream", "Toggle progressive Markdown streaming (/stream on|off|status)"),
     ("/help", "Show available commands and shortcuts"),
     ("/exit", "Save and exit interactive session"),
 )
+
+# Fixed argument choices offered after `/<command> `.
+ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
+    "/permissions": (("ask", "approve each edit/command"), ("auto-edit", "edits auto, shell asks"),
+                     ("read-only", "no edits or shell")),
+    "/model": (("gemma", "local Gemma 4"), ("sonnet", "Claude Sonnet"), ("opus", "Claude Opus"),
+               ("neon-medium", "Gemini via agy"), ("neon-high", "Gemini via agy (high)"),
+               ("openrouter/", "OpenRouter model id")),
+    "/local": (("status", "show the local brain"), ("restart", "restart it"), ("stop", "stop it")),
+    "/history": (("on", "save transcripts"), ("off", "ephemeral session")),
+    "/handoff": (("sonnet", ""), ("opus", ""), ("neon-medium", ""), ("neon-high", "")),
+    "/goal": (("--check", "command Atlas runs to verify each step"),
+              ("--max", "maximum iterations (default 4)"),
+              ("--scope", "allowed file/glob scope for edits"),
+              ("--no-changes", "the goal needs no file edits")),
+    "/rewind": (("1", "last turn"), ("2", "last two turns")),
+    "/diff": (("--stat", "summary only"),),
+    "/theme": (
+        ("lungisi-dark", "Lungisi green/gold dark theme (default)"),
+        ("lungisi-light", "High-contrast light terminal theme"),
+        ("terminal", "Native 16-color terminal ANSI theme"),
+        ("auto", "Follow OS light/dark appearance"),
+    ),
+    "/jobs": (
+        ("list", "list background jobs"),
+        ("show", "show job output"),
+        ("kill", "terminate job"),
+    ),
+    "/stream": (("on", "enable progressive Markdown streaming"), ("off", "buffered Markdown"),
+                ("status", "show current setting")),
+    "/copy": (("1", "latest reply"), ("2", "second-latest reply")),
+    "/expand": (("1", "detail #1"), ("2", "detail #2")),
+}
 
 
 class AtlasCompleter(Completer):
@@ -58,6 +110,14 @@ class AtlasCompleter(Completer):
                     return [*specs, *others]
         return [*specs, *others]
 
+    def _artifact_completions(self, partial: str) -> Iterable[Completion]:
+        folder = self.workspace / ".atlas" / "artifacts"
+        if not folder.is_dir():
+            return
+        for path in sorted(folder.glob("*.md")):
+            if path.name.startswith(partial):
+                yield Completion(path.name, start_position=-len(partial), display_meta="artifact")
+
     def get_completions(
         self, document: Document, complete_event: object
     ) -> Iterable[Completion]:
@@ -69,6 +129,18 @@ class AtlasCompleter(Completer):
                 if cmd.startswith(prefix):
                     yield Completion(cmd, start_position=-len(text), display_meta=desc)
             return
+
+        if text.startswith("/") and text.count(" ") == 1:
+            cmd, _, partial = text.partition(" ")
+            cmd = cmd.lower()
+            if cmd == "/artifact":
+                yield from self._artifact_completions(partial)
+                return
+            for choice, meta in ARGUMENT_CHOICES.get(cmd, ()):
+                if choice.startswith(partial.lower()):
+                    yield Completion(choice, start_position=-len(partial), display_meta=meta)
+            if cmd in ARGUMENT_CHOICES:
+                return
 
         at_idx = text.rfind("@")
         if at_idx != -1 and (at_idx == 0 or text[at_idx - 1].isspace()):

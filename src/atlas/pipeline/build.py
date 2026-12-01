@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from atlas.events import publish, redact
+from atlas.events import current_run_dir, publish, redact
 from atlas.harnesses import (
     AntigravitySDKAdapter,
     HarnessError,
@@ -1096,6 +1096,7 @@ async def _run_local_build(
     local_model_override: str | None,
     emit_passed: bool = True,
     protected_files: list[str] | None = None,
+    raise_on_stuck: bool | None = None,
 ) -> WorkspaceBuildResult:
     """Resolve the configured local model and build in `root` with the local builder."""
     local_harness_name = str(backend.get("local_harness") or "antigravity_sdk")
@@ -1181,6 +1182,22 @@ async def _run_local_build(
         run_kwargs["max_turns"] = int(backend["max_turns"])
     if local_harness_name == "local_openai" and protected_files:
         run_kwargs["protected_files"] = protected_files
+    if local_harness_name == "local_openai":
+        if backend.get("sandbox_allow_localhost") is True:
+            run_kwargs["sandbox_allow_localhost"] = True
+        if backend.get("repo_map") is True:
+            run_kwargs["repo_map"] = True
+        if backend.get("agent_tools") is True:
+            run_kwargs["agent_tools"] = True
+        run_dir = current_run_dir()
+        if run_dir is not None:
+            run_kwargs["trajectory_path"] = run_dir / "local_turns.jsonl"
+    if local_harness_name == "local_openai" and (
+        raise_on_stuck if raise_on_stuck is not None else bool(backend.get("offload"))
+    ):
+        # A stuck local loop hands over at once (to the offload builders, or to the
+        # orchestrator's repair step) instead of waiting out `stall_seconds`.
+        run_kwargs["raise_on_stuck"] = True
     started = time.monotonic()
     try:
         result, invocation = await local_adapter.run_workspace_task(**run_kwargs)
@@ -1517,6 +1534,153 @@ async def _offload_build(
     raise HarnessError("Local build and every offload target failed: " + " | ".join(failures))
 
 
+_ORCH_PLAN_SYSTEM = """\
+You are the planning engineer for a small local model (12B) that builds the app one step
+at a time. Split the work into 3-8 ordered steps. Each step: one clear goal, 1-3 target
+files, complete instructions under ~3,000 words (the local model sees only this step and the
+files on disk), and a `verify_command` (for example `python -m pytest -q tests/test_x.py`)
+when a test can check it, else null. Never ask for network access. Return JSON only.
+"""
+
+_ORCH_REPAIR_SYSTEM = """\
+A step of a local build failed. Write ONE replacement step that fixes exactly what the
+failure shows, building on the files already on disk (do not redo finished work). Keep it
+small and concrete. Return the step as JSON only.
+"""
+
+
+async def _orchestrator_verify(root: Path, command: str, *, sandbox: bool) -> tuple[int, str]:
+    """Run a planner-chosen check; anything beyond a low-risk command is refused."""
+    from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk
+    from atlas.engine.sandbox import SeatbeltConfig
+    from atlas.harnesses.local_openai import _run_command_tool
+
+    assessment = PolicyRailSecurityAnalyzer().analyze(
+        "run_command", {"command": command}, workspace_root=root
+    )
+    if assessment.hard_deny or assessment.risk is not SecurityRisk.LOW:
+        return 1, f"Atlas refused to run the verify command ({'; '.join(assessment.reasons)})."
+    cfg = SeatbeltConfig(workspace_root=root) if sandbox else None
+    out = await _run_command_tool(root, command, timeout_seconds=120, sandbox_cfg=cfg)
+    first = out.splitlines()[0] if out else ""
+    try:
+        code = int(first.split("=", 1)[1]) if first.startswith("exit_code=") else 1
+    except ValueError:
+        code = 1
+    return code, out
+
+
+async def _run_orchestrated_local_build(
+    router: ModelRouter,
+    backend: dict[str, Any],
+    root: Path,
+    *,
+    prompt_text: str,
+    timeout_seconds: float,
+    skill_dirs: list[Path] | None,
+    local_model_override: str | None,
+    emit_passed: bool = True,
+    protected_files: list[str] | None = None,
+) -> WorkspaceBuildResult:
+    """`builder.mode: orchestrator`: cloud planner, local executor, repair hand-back (C5)."""
+    from atlas.engine.orchestrator import (
+        OrchestratorPlan,
+        OrchestratorStep,
+        StepOutcome,
+        TwoPhaseOrchestrator,
+    )
+    from atlas.repo_map import build_or_load_repo_map
+
+    before = snapshot_file_hashes(root)
+    roles = router.cfg.get("roles") or {}
+    planner_role = "planner" if "planner" in roles else "judge"
+    planner_model = router.models_for(planner_role)[0]
+    step_timeout = float(backend.get("step_timeout_seconds") or min(timeout_seconds, 600.0))
+    sandbox = backend.get("sandbox") is not False
+    models_used: list[str] = []
+
+    async def plan_fn(goal: str, digest: str) -> OrchestratorPlan:
+        _, plan = await complete_json_model(
+            router,
+            model=planner_model,
+            role=planner_role,
+            system=_ORCH_PLAN_SYSTEM,
+            user=f"BUILD BRIEF:\n{goal[:24_000]}\n\nREPO MAP:\n{digest or '(empty folder)'}",
+            schema=OrchestratorPlan,
+        )
+        publish("orchestrator", "build", "planned", steps=[s.title for s in plan.steps])
+        return plan
+
+    async def repair_fn(step: OrchestratorStep, failure: str) -> OrchestratorStep:
+        _, fixed = await complete_json_model(
+            router,
+            model=planner_model,
+            role=planner_role,
+            system=_ORCH_REPAIR_SYSTEM,
+            user=f"FAILED STEP:\n{step.model_dump_json()}\n\nWHAT HAPPENED:\n{failure}",
+            schema=OrchestratorStep,
+        )
+        return fixed
+
+    async def execute_fn(step: OrchestratorStep) -> StepOutcome:
+        targets = ", ".join(step.target_files) or "(choose)"
+        step_prompt = (
+            f"STEP {step.step_id}: {step.title}\nTarget files: {targets}\n\n"
+            f"{step.instructions}\n\nOther steps handle the rest; BUILD_BRIEF.md has the full "
+            "brief if you need context. Do only this step."
+        )
+        publish("orchestrator", "build", "running", step=step.step_id, title=step.title)
+        try:
+            res = await _run_local_build(
+                router, backend, root, prompt_text=step_prompt, timeout_seconds=step_timeout,
+                skill_dirs=skill_dirs, local_model_override=local_model_override,
+                emit_passed=False, protected_files=protected_files, raise_on_stuck=True,
+            )
+        except HarnessError as exc:
+            return StepOutcome(step_id=step.step_id, ok=False,
+                               stuck="stuck" in str(exc).lower(), summary=str(exc)[:600])
+        models_used.append(res.model or "")
+        return StepOutcome(
+            step_id=step.step_id, ok=True, summary=res.summary[:600],
+            files_changed=[*res.created_files, *res.modified_files],
+        )
+
+    async def verify_fn(command: str) -> tuple[int, str]:
+        return await _orchestrator_verify(root, command, sandbox=sandbox)
+
+    orchestrator = TwoPhaseOrchestrator(
+        plan_fn=plan_fn,
+        execute_fn=execute_fn,
+        verify_fn=verify_fn,
+        repair_fn=repair_fn,
+        digest_fn=lambda ws: build_or_load_repo_map(ws).markdown,
+    )
+    result = await orchestrator.run(
+        goal=prompt_text,
+        workspace_root=root,
+        max_repair_rounds=int(backend.get("orchestrator_repair_rounds") or 2),
+    )
+    publish(
+        "orchestrator", "build", "passed" if result.completed else "failed",
+        repairs=result.repairs, failed_step=result.failed_step,
+    )
+    if not result.completed or not result.outcomes:
+        raise HarnessError(
+            f"Orchestrated local build stopped at step {result.failed_step} after "
+            f"{result.repairs} repair(s); finished steps are kept on disk."
+        )
+    summary = "; ".join(o.summary for o in result.outcomes if o.ok)[:2000]
+    return capture_workspace_build_result(
+        root,
+        before,
+        summary=summary or f"Built in {len(result.plan.steps)} orchestrated steps",
+        harness="local_openai",
+        harness_version=None,
+        model=(models_used[-1] if models_used else "local"),
+        exit_code=0,
+    )
+
+
 async def build_app_workspace(
     router: ModelRouter,
     spec: ParsedSpec,
@@ -1642,7 +1806,12 @@ async def build_app_workspace(
                 for extra_doc in (brief_file, plan_file):
                     if extra_doc:
                         local_protected.append(extra_doc)
-                result = await _run_local_build(
+                local_runner = (
+                    _run_orchestrated_local_build
+                    if backend.get("mode") == "orchestrator"
+                    else _run_local_build
+                )
+                result = await local_runner(
                     router,
                     backend,
                     root,

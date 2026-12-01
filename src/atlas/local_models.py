@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import httpx
 
+from atlas.engine.capabilities import resolve_model_capabilities, translate_ollama_error
 from atlas.schemas import StrictModel
 
 logger = logging.getLogger("atlas.local_models")
@@ -325,8 +326,9 @@ async def run_tool_smoke_check(
         ],
         "tool_choice": "required",
         "max_tokens": 256,
-        "temperature": 0,
     }
+    caps = resolve_model_capabilities(candidate.name, provider=candidate.provider)
+    payload.update(caps.sampling_kwargs(0.0))  # thinking models reject a fixed temperature
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, json=payload)
@@ -334,6 +336,9 @@ async def run_tool_smoke_check(
             return False, f"HTTP {resp.status_code}: {resp.text[:240]}"
         body = resp.json()
     except Exception as exc:
+        if candidate.provider == "ollama":
+            hint = translate_ollama_error(exc, model=candidate.name, base_url=candidate.base_url)
+            return False, f"{type(exc).__name__}: {exc} ({hint})"
         return False, f"{type(exc).__name__}: {exc}"
 
     choices = body.get("choices") if isinstance(body, dict) else None

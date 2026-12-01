@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import Field
 
+from atlas.engine.trajectory import TrajectoryLog
 from atlas.events import redact
 from atlas.local_bootstrap import atlas_home
 from atlas.schemas import StrictModel
@@ -41,6 +42,10 @@ class SessionMetadata(StrictModel):
     api_cost_usd: float | None = None
     total_calls: int = 0
     turn_count: int = 0
+    # Newest transcript record on the active branch (`/rewind` moves it back; B1).
+    leaf_event_id: str | None = None
+    # True when `/rewind` moved back before turn 1 so reloading stays empty.
+    head_is_empty: bool = False
 
 
 def _ensure_dir_0700(path: Path) -> None:
@@ -78,12 +83,49 @@ def _redact_payload(value: Any, depth: int = 0) -> Any:
     return redact(str(value), 1000)
 
 
+def active_branch(
+    entries: list[dict[str, Any]],
+    leaf: str | None,
+    *,
+    head_is_empty: bool = False,
+) -> list[dict[str, Any]]:
+    """Records on the branch ending at `leaf` (records without ids are always kept)."""
+    if head_is_empty:
+        return []
+    if leaf is None or not any(e.get("event_id") for e in entries):
+        return entries
+    by_id = {e["event_id"]: e for e in entries if e.get("event_id")}
+    keep: set[str] = set()
+    cursor: str | None = leaf
+    while cursor is not None and cursor in by_id and cursor not in keep:
+        keep.add(cursor)
+        parent = by_id[cursor].get("parent_id")
+        cursor = str(parent) if parent else None
+    return [e for e in entries if not e.get("event_id") or e["event_id"] in keep]
+
+
 class SessionStore:
     """Directory-scan session store under `~/.atlas/sessions/<uuid>/`."""
 
     def __init__(self, root: Path | None = None, *, history_enabled: bool = True) -> None:
         self.root = (root if root is not None else atlas_home() / "sessions").expanduser()
         self.history_enabled = history_enabled
+        self._leaf: dict[str, str | None] = {}
+        self._empty: dict[str, bool] = {}
+
+    def leaf_event_id(self, session_id: str) -> str | None:
+        return self._leaf.get(session_id)
+
+    def is_head_empty(self, session_id: str) -> bool:
+        return bool(self._empty.get(session_id, False))
+
+    def trajectory(self, session_id: str) -> TrajectoryLog:
+        """Full engine event DAG (tool calls, results, condensations) for this session.
+
+        Writes nothing while history is off.
+        """
+        path = self.session_dir(session_id) / "trajectory.jsonl"
+        return TrajectoryLog(path, enabled=self.history_enabled)
 
     def session_dir(self, session_id: str) -> Path:
         safe = session_id.strip()
@@ -118,26 +160,37 @@ class SessionStore:
         if not self.history_enabled:
             return
         meta.updated_at = datetime.now(UTC).isoformat()
+        if meta.session_id in self._leaf:
+            meta.leaf_event_id = self._leaf[meta.session_id]
+        if meta.session_id in self._empty:
+            meta.head_is_empty = self._empty[meta.session_id]
         sdir = self.session_dir(meta.session_id)
         _atomic_write_json(sdir / "session.json", meta.model_dump(mode="json"))
 
-    def append_event(self, session_id: str, kind: str, **payload: Any) -> None:
+    def append_event(self, session_id: str, kind: str, **payload: Any) -> str | None:
+        """Append a transcript record stamped with `event_id`/`parent_id`; returns its id."""
         if not self.history_enabled:
-            return
+            return None
         sdir = self.session_dir(session_id)
         _ensure_dir_0700(sdir)
         tpath = sdir / "transcript.jsonl"
+        event_id = uuid.uuid4().hex[:16]
         record = {
             "ts": datetime.now(UTC).isoformat(),
             "kind": kind,
             **_redact_payload(payload),
+            "event_id": event_id,
+            "parent_id": self._leaf.get(session_id),
         }
+        self._leaf[session_id] = event_id
+        self._empty[session_id] = False
         line = json.dumps(record, ensure_ascii=False) + "\n"
         fd = os.open(str(tpath), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
+        return event_id
 
     def read_transcript(self, session_id: str) -> list[dict[str, Any]]:
         tpath = self.session_dir(session_id) / "transcript.jsonl"
@@ -176,6 +229,37 @@ class SessionStore:
                 os.unlink(tmp_name)
             raise
 
+    def navigate_to(self, session_id: str, event_id: str | None) -> None:
+        """Move the session's leaf (`/rewind`). Nothing is deleted; the next turn branches."""
+        self._leaf[session_id] = event_id
+        self._empty[session_id] = event_id is None
+
+    def fork_session(
+        self, meta: SessionMetadata, entries: list[dict[str, Any]], *, title: str = ""
+    ) -> SessionMetadata:
+        """A new session holding `entries` (the active branch), engine trajectory included."""
+        child = self.create_session(
+            cwd=Path(meta.cwd),
+            driver=meta.driver,
+            permissions=meta.permissions,
+            config_path=meta.config_path,
+        )
+        child.title = title or (f"fork of {meta.title}" if meta.title else "fork")
+        child.turn_count = meta.turn_count
+        empty = self.is_head_empty(meta.session_id) or not entries
+        child.head_is_empty = empty
+        self._empty[child.session_id] = empty
+        if not self.history_enabled:
+            return child
+        self.replace_transcript(child.session_id, entries)
+        ids = [str(e["event_id"]) for e in entries if e.get("event_id")]
+        self._leaf[child.session_id] = None if empty else (ids[-1] if ids else None)
+        parent_log = self.trajectory(meta.session_id)
+        if len(parent_log):
+            parent_log.fork(new_path=self.session_dir(child.session_id) / "trajectory.jsonl")
+        self.save_metadata(child)
+        return child
+
     def disable_history(self, session_id: str) -> None:
         """Forget the current persisted session before switching to ephemeral mode."""
         sdir = self.session_dir(session_id)
@@ -211,7 +295,17 @@ class SessionStore:
         resolved = self.resolve_session_id(session_id)
         meta_path = self.session_dir(resolved) / "session.json"
         meta = SessionMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
-        return meta, self.read_transcript(resolved)
+        transcript = self.read_transcript(resolved)
+        ids = [e.get("event_id") for e in transcript if e.get("event_id")]
+        self._empty[resolved] = bool(meta.head_is_empty)
+        self._leaf[resolved] = (
+            None if meta.head_is_empty else (meta.leaf_event_id or (str(ids[-1]) if ids else None))
+        )
+        return meta, active_branch(
+            transcript,
+            self._leaf[resolved],
+            head_is_empty=self._empty[resolved],
+        )
 
     def list_sessions(self, *, cwd: Path | None = None) -> list[SessionMetadata]:
         if not self.root.is_dir():

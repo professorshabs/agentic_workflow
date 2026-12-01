@@ -123,6 +123,9 @@ backends:
     brief_max_chars: 24000            # BUILD_BRIEF.md (~6K tokens) instead of the ~30K-token PLAN.md
     allow_shell: false                # file tools only; true gives it run_command (Cwd inside the folder)
     sandbox: true                     # OS sandbox for run_command when allow_shell is true
+    sandbox_allow_localhost: false    # Seatbelt denies network; true allows 127.0.0.1 only
+    repo_map: false                   # true: repo digest in the prompt + lookup_repo_map tool
+    agent_tools: false                # true: update_steps/update_focus/task_tracker (live plan in the UI)
     reasoning_effort: none            # stops 12B thinking spirals; null keeps server default
     max_completion_tokens: 4096       # per-turn output cap (~135s max at 30 tok/s)
     max_turns: 24                     # tool-call turn limit for local_openai
@@ -189,9 +192,11 @@ skills:
     - developing-fullstack-apps
     - writing-clean-code
     - writing-ee-blogin-posts
+    - book-study
   by_role:
     builder: [developing-fullstack-apps, writing-clean-code]
     fixer: [writing-clean-code]
+    chat: [book-study]
 
 # Prices for the "API-equivalent cost" estimate only (USD per 1M tokens; OpenRouter list
 # prices on 2026-11-26). Calls on your Claude subscription or Google login aren't billed per
@@ -251,6 +256,10 @@ chat:
   handoff: [sonnet, neon-medium]
   openrouter_fallback: ask         # ask | never
   spec_writer: sonnet              # fallback: neon-medium; OpenRouter only with opt-in
+  agent_tools: true                # live step checklist + focus line (update_steps/update_focus)
+  stream_markdown: false           # opt-in progressive Markdown streaming (or /stream on)
+  theme: lungisi-dark              # lungisi-dark | lungisi-light | terminal | auto (/theme switches)
+  shell_sandbox: false             # true: run !commands under Seatbelt (workspace-only writes)
   escalation:
     tool_error_streak: 3
     repeat_failure: 2
@@ -260,7 +269,7 @@ chat:
 knowledge:
   qdrant_url: http://localhost:6333
   qdrant_collections: [knowledge_base, ee_playbooks__active]
-  embedding_model: gemini-embedding-2-preview
+  embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: ~/Documents/brain/open_brain
   auto_context: true

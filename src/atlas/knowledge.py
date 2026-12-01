@@ -14,11 +14,12 @@ from typing import Any
 import httpx
 import yaml
 
+from atlas.engine.truncate import defang_markup
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 
 _DEFAULT_QDRANT_URL = "http://localhost:6333"
 _DEFAULT_COLLECTIONS = ["knowledge_base", "ee_playbooks__active"]
-_DEFAULT_EMBED_MODEL = "gemini-embedding-2-preview"
+_DEFAULT_EMBED_MODEL = "gemini-embedding-2"
 _DEFAULT_EMBED_DIM = 768
 _DEFAULT_BRAIN_PATH = Path("~/Documents/brain/open_brain")
 _BLOCKED_BRAIN_PARTS = frozenset({".obsidian", ".git", "personal"})
@@ -623,7 +624,7 @@ def format_qdrant_results(result: QdrantSearchResult, *, max_chars: int = 8000) 
 
 def wrap_untrusted_knowledge(text: str, *, max_chars: int = 6000) -> str:
     """Mark retrieved text as data and defang marker-like content before prompting a model."""
-    safe = text.replace("<", "‹").replace(">", "›")
+    safe = defang_markup(text)
     if len(safe) > max_chars:
         safe = safe[: max_chars - 20].rstrip() + "\n... [truncated]"
     return f"<untrusted_tool_result>\n{safe}\n</untrusted_tool_result>"

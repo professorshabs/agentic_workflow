@@ -1,9 +1,125 @@
 # Atlas Harness Engineering Upgrade Build Plan
 
-> **Status:** Architecture finalized · Ready for User Sign-Off before Wave 0 execution · 2026-11-30
+> **Status:** Signed off with the six recommended defaults (§6) · Waves 0–4 done (skills parts paused), Wave 5 deferred · see Implementation status · 2026-11-30
 > **Governing ADR:** [`docs/decisions/0002-harness-engineering-upgrades.md`](decisions/0002-harness-engineering-upgrades.md) (33 items: `A1–A11`, `B1–B9`, `C1–C9`, `D1–D4`)
 > **Related Plans:** [`docs/decisions/0001-phase1-plain-python.md`](decisions/0001-phase1-plain-python.md) · [`docs/SUPERPOWERS_ALIGNMENT_PLAN.md`](SUPERPOWERS_ALIGNMENT_PLAN.md) · [`docs/INTERACTIVE_CLI_PLAN.md`](INTERACTIVE_CLI_PLAN.md) · [`ARCHITECTURE.md`](../ARCHITECTURE.md)
 > **Purpose:** Implementation-ready, reviewable, and agent-executable build plan with strict disjoint file ownership per parallel wave, exact Python/Pydantic interfaces, verification gates, and zero framework bloat.
+
+---
+
+## Implementation status (updated 2026-11-30)
+
+The owner said "implement" with no changes to §6, so the six recommended defaults apply. The owner also paused all skills work (superpowers Phase 2), so the skill parts of C4 wait with it.
+
+| Wave | Status | Notes |
+| :--- | :--- | :--- |
+| 0 — Security, metrics, doctor, agy flags | **Done** | WP-0A–0D. Offline suite green; ruff and mypy clean. |
+| 1 — Engine core | **Done** | WP-1A–1D. `src/atlas/engine/` (capabilities, prompts, edit, truncate, tools, secrets, middleware, transport, loop). `run_openai_tool_loop` is now a facade over `LoopEngine` with the same signature; both chat drivers run on the engine. The §5.2 Wave 1 checkpoint (a live Gemma chat turn with a rising `cache_hit_ratio`) needs LM Studio on the Mac and was not run here. |
+| 2 — Persistence, context, safety, repo map | **Done**, except the skills parts | WP-2A–2E. Paused with the skills work (owner, 2026-11-30): the C4 parts of WP-2D (`SkillMetadata.paths`/`requires`, `.agents/{skills,plugins}.json` and `plugin.json` discovery, `scripts/`/`references/` listing) and `PathTriggerMatcher`. Verified live on macOS with `ATLAS_SEATBELT_CONTRACT=1` (`/usr/bin/sandbox-exec`). |
+| 3 — ACP, orchestrator, delegation, goal | **Done** | WP-3A–3D. Not run here: the §5.2 Wave 3 checkpoint. It needs the user's subscriptions, so run `atlas doctor --conformance` and `ATLAS_ACP_CONTRACT=1 pytest -k real_acp` on the Mac. |
+| 4 — Artifacts, lessons, slash commands | **Done** | WP-4A–4D. Not run here: a live Gemma chat using the new tools and commands (needs LM Studio on the Mac). |
+| 5 — P2 extensibility | **Deferred** (§6 decision 6) | |
+
+Rulings made while building (deviations from the text below):
+
+- **WP-0A:** `BaseHTTPRequestHandler` rewrites a leading `//` in the request target to `/` before setting `self.path`. Both servers therefore check the raw request line (`net_guard.raw_request_target`), so a protocol-relative target still gets a 403.
+- **WP-0B:** `TestLLM` sets `__test__ = False` so pytest does not try to collect it.
+- **WP-0C:**
+  - `config/models.yaml` and the README also moved to `gemini-embedding-2`.
+  - Qdrant collections indexed with the preview model may need a re-index if search quality drops.
+  - `atlas doctor` also lists every credential variable set in the shell, masked (`whoami`).
+- **WP-0D:**
+  - `--effort`, `--add-dir`, `--settings` and `stream-json` are passed only when the installed `agy --help` lists them. Help is probed once per binary, and only when one of these options is set, so an older `agy` never fails on an unknown flag.
+  - `stream-json` in `run_chat_turn` is opt-in (`stream_json=True`). Atlas has not yet seen real `agy` stream output; the opt-in live test `ATLAS_AGY_CONTRACT=1 pytest -k real_agy_help` checks that the flags exist.
+- **Engine data (Wave 1):** `StrictModel` strips leading and trailing whitespace from every string. Engine models therefore use `engine.base.EngineModel`, which forbids unknown fields like `StrictModel` but keeps file contents, tool output and model text byte-exact.
+- **WP-1A:** `resolve_model_capabilities` treats LM Studio's `google/gemma-…` ids as local. Local servers keep receiving `max_completion_tokens`, as before; cloud models get whichever key they accept.
+- **WP-1B:**
+  - The edit cascade has four stages: exact, trailing whitespace, indentation, and whitespace collapsed. Each stage must find exactly one match.
+  - `edit_file` now refuses an ambiguous `old_text` (it used to edit the first match). Its tool description says so.
+  - Taint wrapping is **not** applied to workspace file tools (`list_files`, `read_file`, `write_file`, `edit_file`). The model must see a file's exact bytes to edit it, and defanging `<`/`>` would make it copy `‹`/`›` into code.
+  - `run_command` output, knowledge results and unknown tools are wrapped and defanged.
+  - `ToolSpec.max_output_chars` lets `read_file` keep its own 28k pagination instead of the 12k clip.
+- **WP-1C:** `events.redact` consults an active `SecretRegistry` (when one is set), and masks credential query parameters and `user:pass@` in URLs. Event payload keys named like auth headers are masked too.
+- **WP-1D:**
+  - **Truncation guard:** every tool call in a reply cut off at the token limit is dropped, and the model is asked to re-issue them, fewer per reply.
+  - **Local builds:** tool calls run through `ToolRegistry`. The model is offered the same schemas as before, so the prompt prefix is unchanged. Gemma's `file_path`, `old_string` and quoted numbers are repaired, and extra arguments are ignored.
+  - **Stuck builds:** a stuck local build loop is handed straight to the offload targets when the builder has `offload` configured; otherwise it ends and the run goes on to verify.
+  - **Verify-on-stop:** in chat it is active only when the session can run shell commands and is not read-only. Edits to prose files (`.md`, `.txt`, `.rst`) do not count.
+  - **Chat reasoning effort:** now comes from `chat.reasoning_effort`, which defaults to `"none"` as before.
+  - **Shared fingerprints:** failure fingerprints moved to `atlas/fingerprints.py`, shared by the fix loop and `StuckDetector`.
+- **WP-2A:**
+  - `run_plan` and `run_build` always record `runs/<id>/events.jsonl`. If the live UI or the chat build view already attached a persisting bus, it is reused, so nothing is written twice. `ATLAS_EVENTS=0` turns this off.
+  - Chat transcripts stamp each record with `event_id`/`parent_id`, and `session.json` keeps `leaf_event_id`.
+  - `SessionStore.trajectory()` holds the full engine DAG.
+  - `/history off` still writes nothing.
+- **WP-2B:**
+  - `/compact` cuts at a user turn and puts the summary in a user message plus a short assistant reply. There is no more mid-history `system` message, which Gemma templates reject.
+  - Chat history holds no tool messages, so `/compact` uses the anchored summary directly.
+  - The engine uses `AutoCondenserMiddleware`: it condenses proactively at 70% of the window, and on a context overflow it condenses and retries once.
+- **WP-2C:**
+  - **Seatbelt:** the profile has not been run on macOS here. On first use Atlas checks that `/usr/bin/true` runs under it, and otherwise falls back to the `PolicyRail` checks with a warning. The opt-in live test is `ATLAS_SEATBELT_CONTRACT=1`.
+  - **Hooks:** `~/.atlas/hooks.json` is always loaded. A workspace's `.agents/hooks.json` is loaded only when the workspace is explicitly trusted, so a cloned repo cannot run commands just by being opened.
+  - **Chat sandbox:** chat `run_command` is not Seatbelt-wrapped, because chat users install packages and use the network. It gets the `PolicyRail` hard-deny floor and hooks instead. Builds use Seatbelt when `sandbox` and `allow_shell` are both on.
+- **WP-2D:**
+  - The repo-map cache is written only when a `cache_path` is given, never into the workspace.
+  - Rule discovery reads `AGENTS.md` and `GEMINI.md`, not `CLAUDE.md`.
+  - The optional repo-map context for `research.py` is not added yet.
+- **WP-2E:**
+  - New builder flags `repo_map: false` and `sandbox_allow_localhost: false` are in `config/harness.yaml`. The repo map is off by default because a new app has nothing to map yet.
+  - Local builds write `runs/<id>/local_turns.jsonl` and publish a `turn` event per model turn (UIs ignore unknown kinds).
+  - In builds, policy refusals reach the model as tool errors.
+- **WP-3A:**
+  - ACP backends use `provider: acp` with either `preset: agy|claude|opencode|codex` or `command: [...]`.
+  - Atlas acts as the ACP client. It serves `fs/read_text_file` only inside the working folder and `fs/write_text_file` only for workspace tasks. It answers permission requests with "reject" for read-only roles and offers no terminal.
+  - Read-only calls also compare file hashes before and after.
+  - API keys are dropped from the agent's environment unless `auth: api`.
+  - `atlas validate-config` prints a warning for Gemini 1.x/2.0/2.5 model ids.
+  - First-party `anthropic/…` LiteLLM calls get prompt-cache breakpoints. OpenRouter calls do not.
+  - `atlas doctor --conformance` runs five live probes per configured harness that names a `model`.
+- **WP-3B:**
+  - `builder.mode: orchestrator` is opt-in, needs `local_harness: local_openai`, and leaves `whole` as the default.
+  - The planner is the `planner` role if one is configured, else `judge`.
+  - Each step runs `_run_local_build` with `raise_on_stuck`.
+  - The planner's verify command runs only when `PolicyRail` rates it low risk, and under Seatbelt when sandboxing is on.
+  - A step that still fails after repair raises, so the usual offload targets take over in the same folder and finished steps are kept.
+  - There is no separate per-step cloud executor yet: the existing offload is the escalation.
+- **WP-3C:**
+  - Hand-off and supervisor briefs carry a `FilteredRollout`: intent, files, failing checks and summary, no raw tool output. The supervisor brief keeps its old keys and adds `rollout`.
+  - `ask_oracle` is opt-in (`chat.ask_oracle: true`). It is a one-question Sonnet consult on the Claude subscription, at most 2 per turn.
+  - `SwitchLLMTool` (`switch_llm`) is opt-in (`chat.switch_llm: true`); it stays off by default so Gemma's tool slots and `/model` between turns stay clean, and confirms via the session before switching `meta.driver`.
+- **WP-3D:** the critics and `GoalController` are ready. The `/goal` chat command comes in WP-4D.
+- **WP-4A:**
+  - The four tools live in `engine/agent_tools.py`. Status spellings are forgiving (`completed` → `done`, `pending` → `todo`, ...); an unknown status is an error listing the allowed ones.
+  - `update_focus` keeps the first 8 words instead of rejecting a longer phrase, and accepts 1–2 words.
+  - Local models are offered at most 14 tools (`MAX_LOCAL_TOOLS`). `select_agent_tools` adds `update_steps`, `update_focus`, `task_tracker`, `think` in that order until the budget is used up. `think` is never offered to a thinking model.
+  - `LLMSummarizingCondenser(task_tracking=...)` appends a `## TASK_TRACKING` block to every summary.
+  - `strip_pty_queries` runs on `run_command` output in chat and in builds (`ToolSpec.terminal_output`). Other escapes, including colours, are kept.
+  - **Defaults:** chat has `chat.agent_tools: true`. Builds have `agent_tools: false` (opt-in, like `repo_map`) because it adds three tools to Gemma's build prompt; when on, builds get `update_steps`, `update_focus` and `task_tracker`, shown live in the workflow UI.
+- **WP-4B:**
+  - `.atlas/lessons.json` is `{"version": 1, "files": {path: {content_hash, overview, sections}}}`. The key `"."` holds workspace-wide rules, which never go stale.
+  - `.ua/` is design/schema inspiration only and is never read at runtime (neither `repo_map` nor `lessons` reads `.ua/`).
+  - Chat artifacts go to `<workspace>/.atlas/artifacts/`. `ArtifactStore.record_approval` writes `<name>.approval.json` with the SHA-256 the human approved.
+  - `GET /api/artifacts` and `/api/artifacts/<name>` serve `runs/<id>/artifacts/` as redacted JSON. Nothing in the pipeline writes there yet; the endpoints and the UI panel are ready for it.
+- **Post-review hardening (2026-12-01):**
+  - Tightened `PolicyRail` quote-aware segmentation, wrapper unwrapping (`env`, `nice`, `timeout`, `stdbuf`), recursive subshell (`sh`/`bash`/`zsh -c|-lc`) inspection, normalized home/relative path checks, and fail-closed shell unparseables; normalized argument aliases inside `GuardedToolExecutor._gate` before hooks/policy.
+  - Removed runtime `.ua/` loading from `repo_map` and `lessons`.
+  - Added tool-call-group boundary preservation (`safe_batch_boundaries`) and role-alternation safety (`_summary_for_tail`) in the condenser; wired `AutoCondenserMiddleware` into `LocalOpenAIAdapter` and `LocalGemmaDriver`, and kept `## TASK_TRACKING` in `/compact`.
+  - Preserved `exit_code` parsing and verify-command tracking across taint-wrapped tool outputs while taint-wrapping handler-returned `"Error: ..."` strings.
+  - Fixed `/rewind` to turn 0 (`head_is_empty` persistence), dangling trailing user turn trimming, post-`/compact` `/rewind <n>`, `/goal` pre-dirty edit tracking (`snapshot_file_hashes`) and `last_verify_output`, `/btw`/`/grill-me` routing for `neon*`/`opus` and model capability kwargs, `AskOracleTool` OpenRouter confirmation enforcement, `HookEventType.PRE_COMPACT`, chained hook `overwrite` merging, `SecretRegistry.mask_model` `SkipSecretMasking` preservation and wiring (`LocalOpenAIAdapter`, `AtlasInteractiveSession`), `FileHistoryManager` + `undo_edit` wiring, `ACPAdapter` escape/version checks, and `TrajectoryLog` crash-safe `written_last_id` recovery.
+  - Second pass on that review (2026-12-01):
+    - The policy gate now folds argument aliases for every model, not just local ones. The chat toolkit renames `cmd` → `command` for cloud models too, so a cloud model's `{"cmd": "curl … | sh"}` used to pass the check and then run. `run_command` with no command is now an error instead of running an empty shell.
+    - When the kept tail of a condensed history has no user message (one long tool loop after a single request, as in local builds), the request is kept word for word in the summary under `## CURRENT_REQUEST (verbatim)`. It carries through later condensations and is not re-summarized.
+    - A tool that raises gets its error text defanged, so it cannot open or close prompt tags.
+    - `/goal` detects changes from file size and modification time, skipping dependency folders, instead of hashing every file in the workspace before and after each step. It gives up above 50,000 files and falls back to the files the chat tools touched.
+    - `seatbelt_active(cfg)` runs the Seatbelt smoke check before answering, so a build is never reported as sandboxed while its commands fall back to a plain shell.
+- **WP-4C:** aliases are `/undo` → `/rewind` and `/quit` → `/exit`. Argument completion covers `/permissions`, `/model`, `/local`, `/history`, `/handoff`, `/goal` flags, `/rewind` and saved artifact names.
+- **WP-4D:**
+  - The ten commands live in `tui/ergonomics.py`; `handle_slash` only forwards them. This kept the `tui/app.py` diff small while the TUI presentation work was editing the same file.
+  - `/plan` runs its planning turn in `read-only` mode and restores the previous mode afterwards, even if the turn fails.
+  - `/goal --check CMD` runs `CMD` through the chat toolkit, so the session's approval mode and the `PolicyRail` floor apply. Harness drivers (Sonnet, Neon) run their own tools; without `--check` they are judged only on "files changed" and "scope".
+  - `/rewind` moves the transcript leaf and the engine trajectory follows; nothing is deleted. Files are not reverted.
+  - `/btw` and `/grill-me` use a tool-free one-shot: local Gemma when it is the driver and loaded, else Sonnet on the Claude subscription. `/btw` sends the chat's own system prompt and history (so a local prompt cache still matches) and appends nothing.
+  - `/context` estimates about 4 characters per token. Project rules are listed as a note, because chat does not load them (builds do).
 
 ---
 

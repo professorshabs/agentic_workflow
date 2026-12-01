@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from atlas.fingerprints import ERROR_LINE_RE, fingerprint, normalize_failure_line
 from atlas.schemas import CheckResult, VerificationRound
 
 logger = logging.getLogger("atlas.pipeline.fixloop")
@@ -141,26 +142,13 @@ class ProductRepo:
 
 # --- fingerprints ---------------------------------------------------------------------------
 
-_ERROR_LINE_RE = re.compile(
-    r"Error|error|FAILED|AssertionError|Traceback|not found|No module named|"
-    r"\b[A-Z]{1,4}\d{3,4}\b|^E\s{2,}",
-)
-_TEMP_PATH_RE = re.compile(r"(?:/private)?/(?:tmp|var/folders)/[^\s:'\"),]*")
-
-
-def _normalize(line: str) -> str:
-    line = _TEMP_PATH_RE.sub("<tmp>", line)
-    line = re.sub(r"0x[0-9a-fA-F]+", "<addr>", line)
-    line = re.sub(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b", "<time>", line)
-    line = re.sub(r"\d+", "#", line)
-    return " ".join(line.split())
+_ERROR_LINE_RE = ERROR_LINE_RE
+_normalize = normalize_failure_line
 
 
 def failure_fingerprint(check: CheckResult) -> str:
     """Stable identity of a failure: the check plus its first error line, normalized."""
-    lines = [ln for ln in f"{check.stderr}\n{check.stdout}".splitlines() if ln.strip()]
-    first = next((ln for ln in lines if _ERROR_LINE_RE.search(ln)), lines[0] if lines else "")
-    return f"{check.name}: {_normalize(first)}"[:240]
+    return fingerprint(check.name, f"{check.stderr}\n{check.stdout}")
 
 
 _LINT_LIKE_RE = re.compile(r"ruff|lint|compile|typecheck|e2e-product-tests", re.IGNORECASE)

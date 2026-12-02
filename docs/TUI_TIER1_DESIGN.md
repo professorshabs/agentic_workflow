@@ -256,3 +256,5 @@ A review of the implementation found edge cases the milestones' tests missed. Al
 - `/theme auto` trusts the terminal's own `COLORFGBG` before the macOS appearance setting. ANSI background 7 counts as light.
 - `chat.theme` sets the starting theme.
 - `/stream on` says when it can't apply: plain mode, no TTY, or Sonnet/Neon drivers, which return replies whole.
+- `atlas doctor` now prefers `config/harness.yaml` automatically (matching `atlas chat`) and prints the `Terminal:` diagnostics line in plain-text CLI output.
+- `atlas doctor` now prefers `config/harness.yaml` automatically (matching `atlas chat`) and prints the `Terminal:` diagnostics line in plain-text CLI output.

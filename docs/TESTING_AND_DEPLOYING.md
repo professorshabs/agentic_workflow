@@ -51,7 +51,7 @@ ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claud
 
 With `pip install -e ".[dev,harnesses]"`, `pytest` also checks that the installed `google-antigravity` SDK still has every API the local builder calls (it is alpha, so re-run this after upgrading it).
 
-*(If you are using the local-first hybrid profile in `config/harness.yaml`, load Gemma 4 12B in LM Studio with `lms unload --all && lms load google/gemma-4-12b-qat --context-length 49152` — or start Ollama (`OLLAMA_CONTEXT_LENGTH=49152 ollama serve`) with `gemma4:12b-mlx` / `gemma4:12b` — and run `atlas doctor --config config/harness.yaml` and `atlas detect-local --config config/harness.yaml` before building to verify `agy`, `claude`, `OPENROUTER_API_KEY`, local daemons, and allowlisted skills.)*
+*(If you are using the local-first hybrid profile in `config/harness.yaml`, load Gemma 4 12B in LM Studio with `lms unload --all && lms load google/gemma-4-12b-qat --context-length 49152` — or start Ollama (`OLLAMA_CONTEXT_LENGTH=49152 ollama serve`) with `gemma4:12b-mlx` / `gemma4:12b` — and run `atlas doctor` (which prefers `config/harness.yaml` automatically) and `atlas detect-local --config config/harness.yaml` before building to verify `agy`, `claude`, `OPENROUTER_API_KEY`, local daemons, `Terminal:` diagnostics, and allowlisted skills.)*
 
 ---
 
@@ -66,14 +66,17 @@ pre-commit install --hook-type pre-commit --hook-type pre-push
 Opt-in contract tests against the real CLIs (not run by default or in CI):
 
 ```bash
+# Live macOS Seatbelt sandbox contract suite:
+ATLAS_SEATBELT_CONTRACT=1 pytest -p no:cacheprovider -q
+# Live 5-probe harness conformance across configured harnesses (uses your subscriptions):
+atlas doctor --conformance
 # Claude Code against a local mock API with a throwaway HOME (never your login):
 ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude
 # agy with your real login (a few tokens): checks that role calls ignore AGENTS.md/GEMINI.md
 ATLAS_AGY_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_agy
 ```
 
-`atlas doctor` shows whether Claude Code role calls run with `--safe-mode` (no CLAUDE.md,
-plugins or hooks from your own setup).
+`atlas doctor` prefers `config/harness.yaml` automatically, shows whether Claude Code role calls run with `--safe-mode` (no CLAUDE.md, plugins or hooks from your own setup), and prints `Terminal:` diagnostics (`--json` exposes the full block).
 
 ---
 

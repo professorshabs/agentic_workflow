@@ -1,6 +1,6 @@
 # Atlas Interactive CLI Plan
 
-> **Status:** Implemented (Phases 1–6: `local_bootstrap.py`, `src/atlas/tui/`, CLI `--resume`/`-c`/`chat`/`stop-local`, offline test suite) · 2026-11-27. User decisions are recorded under [Decisions](#decisions).
+> **Status:** Implemented (Phases 1–6: `local_bootstrap.py`, `src/atlas/tui/`, CLI `--resume`/`-c`/`chat`/`stop-local`; Wave 4 ergonomics; [ATLAS_TUI_PRESENTATION_DESIGN.md](ATLAS_TUI_PRESENTATION_DESIGN.md); [TUI_TIER1_DESIGN.md](TUI_TIER1_DESIGN.md); `/generate-skill`) · 2026-12-02. User decisions are recorded under [Decisions](#decisions).
 >
 > **Scope:** Plan only; no CLI implementation is included here.
 >
@@ -71,7 +71,8 @@ Also: `consolidator: always_neon` (Neon Medium) is the default (updated from Hyd
 | `atlas --conversation=<session-id>` | Alias for `--resume <id>` (`agy` 1.5.15 flag parity). |
 | `atlas stop-local` | Unload any model / stop any background LM Studio server or `ollama serve` daemon that Atlas started (tracked in `~/.atlas/runtime.json`). |
 | `atlas build <spec.md>` / `atlas run <spec.md>` | Existing build pipeline, unchanged (auto-starts local brain when configured with `local_harness`). |
-| `atlas plan`, `verify`, `ui`, `doctor`, `detect-local`, `tokens`, etc. | Unchanged. `atlas tokens --session <id>` adds per-session usage. |
+| `atlas doctor [--conformance] [--live] [--json]` | Now prefers `config/harness.yaml` automatically (matching `atlas chat`), prints `Terminal:` diagnostics, and runs 5 live probes per harness with `--conformance`. |
+| `atlas plan`, `verify`, `ui`, `detect-local`, `tokens`, `generate-skill`, etc. | `atlas tokens --session <id>` adds per-session usage; `atlas generate-skill` turns PDFs/Markdown into a standalone Agent Skill. |
 
 Chat commands:
 
@@ -95,11 +96,21 @@ Added by the harness upgrade (Wave 4, `docs/HARNESS_UPGRADE_BUILD_PLAN.md`):
 - `/rewind [n|event_id]` (alias `/undo`): step the conversation back. Nothing is deleted: the next turn starts a new branch. Files are not reverted; Atlas lists the ones those turns changed.
 - `/fork [name]`: copy the current branch into a new session and switch to it.
 - `/grill-me [topic]`: a design interview, one question at a time with a recommended answer. Saved as `design.md`; Atlas can then have the spec writer draft a spec from it.
-- `/goal [--check CMD] [--max N] [--no-changes] <objective>`: keep working until the critics pass. With `--check`, Atlas runs `CMD` itself after each step and stops when it exits 0.
+- `/goal [--check CMD] [--max N] [--scope GLOB] [--no-changes] <objective>`: keep working until the critics (including `ScopeCritic` when `--scope` is set) pass. With `--check`, Atlas runs `CMD` itself after each step and stops when it exits 0.
 - `/learn [@file] [note]`: save a lesson about a file to `.atlas/lessons.json`, only after you say yes. It is shown with that file (in `lookup_repo_map`) until the file changes.
 - `/btw <question>`: a side question on a copy of the context. Nothing is added to the conversation or the transcript.
 - `/diff [--stat]`: uncommitted changes (git), or the files this session touched.
 - `/artifact [name]`: list saved plans and designs, or show one.
+
+Added by TUI Presentation, Tier 1 upgrades (`docs/TUI_TIER1_DESIGN.md`), and Skill Gen:
+
+- `!<command>`, `Ctrl+B`, `/jobs [list|show <id>|kill <id>]`: run shell commands directly in its own process group (`PolicyRail`-gated, optional Seatbelt via `chat.shell_sandbox: true`), background running `!cmd` via `Ctrl+B`, and inspect/kill detached jobs.
+- `?`, `Shift+Tab`, `Ctrl+P`, `Ctrl+S` / `Alt+S`, `Esc Esc`, `Ctrl+G` / `/edit-prompt`, `/ml` (`/multiline`): shortcuts reference, live mode cycling (`ask → plan (next) → auto-edit → read-only`), Command Palette, draft stash/pop, quick clear/rewind (with 1s post-turn guard), `$EDITOR` drafting, and multiline input toggle.
+- Arrow-key / fuzzy pickers (`/model`, `/resume`, bare `/rewind`, `/theme`, `/expand`) and Deny-default approval cards (`y`/`n`/`a`/`e`, stopping active spinner/stream before prompting).
+- Structured tool blocks (`● Read/Edit/Write/Search/Bash ...` + preview tree) and `/expand [n]` (`Ctrl+O` for latest).
+- `/copy [n] [path]` and `/export [path]`: secret-masked Markdown clipboard (`pbcopy`/`wl-copy`/`xclip` + size-capped OSC 52 + `0600` `.atlas/last-copy.txt` backup) or workspace-contained export with symlink and overwrite guards.
+- `/theme [lungisi-dark|lungisi-light|terminal|auto]` and `/stream [on|off|status]`: theme switcher (`COLORFGBG` + macOS `AppleInterfaceStyle` for `auto`) and opt-in progressive block-streaming Markdown (`chat.stream_markdown: false` by default).
+- `/generate-skill <source>`: turn a PDF, Markdown docs folder, or `skill_gen.library_dirs` entry into a standalone Agent Skill.
 
 With `chat.agent_tools: true` (the default), the model can keep a live checklist (`update_steps`) and a focus line (`update_focus`), printed as they change.
 
@@ -329,6 +340,10 @@ chat:
   handoff: [sonnet, neon-medium]
   openrouter_fallback: ask         # ask | never
   spec_writer: sonnet              # fallback: neon-medium; OpenRouter only with opt-in
+  agent_tools: true                # live step checklist + focus line (update_steps/update_focus)
+  stream_markdown: false           # opt-in progressive Markdown streaming (or /stream on)
+  theme: lungisi-dark              # lungisi-dark | lungisi-light | terminal | auto
+  shell_sandbox: false             # true: run !commands under Seatbelt (workspace-only writes)
   escalation:
     tool_error_streak: 3
     repeat_failure: 2

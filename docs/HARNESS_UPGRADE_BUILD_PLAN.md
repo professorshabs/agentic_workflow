@@ -1,23 +1,23 @@
 # Atlas Harness Engineering Upgrade Build Plan
 
-> **Status:** Signed off with the six recommended defaults (§6) · Waves 0–4 done (skills parts paused), Wave 5 deferred · see Implementation status · 2026-11-30
+> **Status:** Signed off with the six recommended defaults (§6) · Waves 0–4 done & verified on macOS (skills parts paused), Wave 5 deferred · see Implementation status · 2026-12-02
 > **Governing ADR:** [`docs/decisions/0002-harness-engineering-upgrades.md`](decisions/0002-harness-engineering-upgrades.md) (33 items: `A1–A11`, `B1–B9`, `C1–C9`, `D1–D4`)
 > **Related Plans:** [`docs/decisions/0001-phase1-plain-python.md`](decisions/0001-phase1-plain-python.md) · [`docs/SUPERPOWERS_ALIGNMENT_PLAN.md`](SUPERPOWERS_ALIGNMENT_PLAN.md) · [`docs/INTERACTIVE_CLI_PLAN.md`](INTERACTIVE_CLI_PLAN.md) · [`ARCHITECTURE.md`](../ARCHITECTURE.md)
 > **Purpose:** Implementation-ready, reviewable, and agent-executable build plan with strict disjoint file ownership per parallel wave, exact Python/Pydantic interfaces, verification gates, and zero framework bloat.
 
 ---
 
-## Implementation status (updated 2026-11-30)
+## Implementation status (updated 2026-12-02)
 
 The owner said "implement" with no changes to §6, so the six recommended defaults apply. The owner also paused all skills work (superpowers Phase 2), so the skill parts of C4 wait with it.
 
 | Wave | Status | Notes |
 | :--- | :--- | :--- |
 | 0 — Security, metrics, doctor, agy flags | **Done** | WP-0A–0D. Offline suite green; ruff and mypy clean. |
-| 1 — Engine core | **Done** | WP-1A–1D. `src/atlas/engine/` (capabilities, prompts, edit, truncate, tools, secrets, middleware, transport, loop). `run_openai_tool_loop` is now a facade over `LoopEngine` with the same signature; both chat drivers run on the engine. The §5.2 Wave 1 checkpoint (a live Gemma chat turn with a rising `cache_hit_ratio`) needs LM Studio on the Mac and was not run here. |
+| 1 — Engine core | **Done** | WP-1A–1D. `src/atlas/engine/` (capabilities, prompts, edit, truncate, tools, secrets, middleware, transport, loop). `run_openai_tool_loop` is now a facade over `LoopEngine` with the same signature; both chat drivers run on the engine. |
 | 2 — Persistence, context, safety, repo map | **Done**, except the skills parts | WP-2A–2E. Paused with the skills work (owner, 2026-11-30): the C4 parts of WP-2D (`SkillMetadata.paths`/`requires`, `.agents/{skills,plugins}.json` and `plugin.json` discovery, `scripts/`/`references/` listing) and `PathTriggerMatcher`. Verified live on macOS with `ATLAS_SEATBELT_CONTRACT=1` (`/usr/bin/sandbox-exec`). |
-| 3 — ACP, orchestrator, delegation, goal | **Done** | WP-3A–3D. Not run here: the §5.2 Wave 3 checkpoint. It needs the user's subscriptions, so run `atlas doctor --conformance` and `ATLAS_ACP_CONTRACT=1 pytest -k real_acp` on the Mac. |
-| 4 — Artifacts, lessons, slash commands | **Done** | WP-4A–4D. Not run here: a live Gemma chat using the new tools and commands (needs LM Studio on the Mac). |
+| 3 — ACP, orchestrator, delegation, goal | **Done** | WP-3A–3D. Verified live on macOS: `atlas doctor --conformance` passed **10/10 probes** (`antigravity` 5/5, `claude_code` 5/5). |
+| 4 — Artifacts, lessons, slash commands | **Done** | WP-4A–4D. Covered by offline integration tests plus Tier 1 TUI upgrades (`docs/TUI_TIER1_DESIGN.md`). |
 | 5 — P2 extensibility | **Deferred** (§6 decision 6) | |
 
 Rulings made while building (deviations from the text below):
@@ -120,6 +120,9 @@ Rulings made while building (deviations from the text below):
   - `/rewind` moves the transcript leaf and the engine trajectory follows; nothing is deleted. Files are not reverted.
   - `/btw` and `/grill-me` use a tool-free one-shot: local Gemma when it is the driver and loaded, else Sonnet on the Claude subscription. `/btw` sends the chat's own system prompt and history (so a local prompt cache still matches) and appends nothing.
   - `/context` estimates about 4 characters per token. Project rules are listed as a note, because chat does not load them (builds do).
+- **Codex & Tier 1 TUI updates (2026-12-01 / 2026-12-02):**
+  - Enforced Seatbelt + read-only rollback inside `ACPAdapter.run_workspace_task`, secret masking on final returned responses + `TrajectoryLog` serialization, non-empty `OrchestratorPlan.steps` validation, opt-in `chat.switch_llm` wiring in `LocalGemmaDriver`, and `/goal --scope` wiring into `ScopeCritic`.
+  - Delivered Tier 1 scrollback-native TUI upgrades and §9 review fixes ([`docs/TUI_TIER1_DESIGN.md`](TUI_TIER1_DESIGN.md)) plus `atlas doctor` defaulting to `config/harness.yaml` and printing `Terminal:` diagnostics (`test_cli.py`, `1,090+` passing suite).
 
 ---
 

@@ -47,7 +47,7 @@ The sample config routes primary roles through OpenRouter (`openrouter/...`) wit
 
 | Command | What it does |
 | :--- | :--- |
-| `atlas` / `atlas chat` | Launch interactive DIY chat + spec-build TUI (`config/harness.yaml` auto-selected when present; auto-starts LM Studio first or Ollama second; supports `-c`, `--resume [<uuid>]`, `--conversation=<uuid>`, `--model`, `-p`). |
+| `atlas` / `atlas chat` | Launch interactive DIY chat + spec-build TUI (`config/harness.yaml` auto-selected when present; auto-starts LM Studio first or Ollama second; supports `-c`, `--resume [<uuid>]`, `--conversation=<uuid>`, `--model`, `-p`). Includes framed composer + live toolbar, `Shift+Tab` mode cycling (`ask → plan (next) → auto-edit → read-only`), `Ctrl+P` palette, arrow-key pickers & Deny-default approval cards, structured tool blocks (`Read`/`Edit`/`Search`/`Bash`), `!cmd` + `Ctrl+B` background `/jobs`, `/plan`, `/goal`, `/rewind`, `/copy`, `/export`, `/theme`, `/stream`, and `/generate-skill`. |
 | `atlas stop-local` | Unload or stop any local model server started by Atlas (`~/.atlas/runtime.json`). |
 | `atlas qdrant [<query>]` | List or search local Qdrant vector collections (`knowledge_base`, `ee_playbooks__active`). |
 | `atlas brain [<query>]` | Search or `--read` notes from the shared Obsidian brain/wiki (`open_brain`, read-only). |
@@ -64,7 +64,7 @@ The sample config routes primary roles through OpenRouter (`openrouter/...`) wit
 | `atlas tokens --all` | Show every recorded run from the project ledger `usage/ledger.jsonl`: totals by spec, model, and stage. |
 | `atlas changed-specs --before <sha> --after <sha>` | List specs added or changed between two commits (used by the workflow). |
 | `atlas validate-config [--config <path>]` | Check the model roles, harness backends, fallbacks, skills allowlist, and configured limits. |
-| `atlas doctor [--config <path>] [--live]` | Check CLI binaries, auth status (`agy`, `claude`, `OPENROUTER_API_KEY`), Antigravity SDK, local model daemons, and allowlisted skills. |
+| `atlas doctor [--config <path>] [--live] [--conformance] [--json]` | Prefers `config/harness.yaml` automatically (like `atlas chat`); checks CLI binaries, auth status (`agy`, `claude`, `OPENROUTER_API_KEY`), local model daemons, allowlisted skills, masked `whoami` credentials, `Terminal:` diagnostics, and optional `--conformance` (5 live probes per harness). |
 | `atlas detect-local [--config <path>]` | Probe Ollama and LM Studio, rank eligible local models by tool support, context, memory budget, and tool smoke check. |
 
 Verification currently supports Python and Node.js projects. Python checks include compilation and `pytest`, plus `ruff` when installed. Node checks run the package test script or Node's test runner, along with any declared `typecheck`, `build`, and `lint` scripts. A project with no tests fails verification. Other stacks need verification support added before Atlas can verify them automatically.
@@ -82,7 +82,7 @@ Instead of calling every stage via OpenRouter APIs, [`config/harness.yaml`](conf
 | **`parser` & `researcher`** | Antigravity CLI (`agy`) | Structured `--json-schema` + `--disable-slash-commands` single-turn calls (`gemini-4-neon-medium` / `gemini-4-neon-high`, `420s` timeout & `24K` fallback cap) with automatic fallback to `ModelRouter`. |
 | **`e2e`** | Claude Code (`claude`, read-only) | Claude Sonnet (`sonnet`, `--effort high`, zero write tools `--tools ""`, subscription login, `600s` timeout) generates black-box E2E tests and falls back to OpenRouter (`openrouter/anthropic/claude-sonnet-5.5`) only if `claude` errors. |
 | **`judge`** | Claude Code (`claude`, read-only) | Claude Opus 5.5 evaluates researched options per requirement with zero write tools (`--tools ""`, subscription billing guard), falling back to OpenRouter only if `claude` errors. |
-| **`builder`** | Antigravity Python SDK (`antigravity_sdk`) → offload | **Gemma 4 12B on your Mac** via LM Studio (`google/gemma-4-12b-qat`) or Ollama (`gemma4:12b-mlx` / `gemma4:12b`); nothing else is picked (`only_preferred`, `max_parameter_size_b: 14`). Checks tool calling (`ping` smoke test) and the context window the server actually loaded (`>= 48K`). It reads a short `BUILD_BRIEF.md` instead of the full `PLAN.md`. If the 12B can't finish — no model ready, error, `900s` timeout, no file written for `stall_seconds: 300`, or nothing built — the build is **offloaded** to Claude Sonnet (`claude_code` workspace harness using your subscription login, file-only tools `Read,Grep,Glob,Edit,Write`), then Gemini 4 Neon Medium (`agy` workspace harness), and finally OpenRouter only if those harnesses error. The run manifest records `build_offloaded_to` and `build_offload_harness`. |
+| **`builder`** | Native Python tool-loop (`local_openai`, backed by `src/atlas/engine/`; `antigravity_sdk` also supported) → offload | **Gemma 4 12B on your Mac** via LM Studio (`google/gemma-4-12b-qat`) or Ollama (`gemma4:12b-mlx` / `gemma4:12b`); nothing else is picked (`only_preferred`, `max_parameter_size_b: 14`). Checks tool calling (`ping` smoke test) and the context window the server actually loaded (`>= 48K`). It reads a short `BUILD_BRIEF.md` instead of the full `PLAN.md`. If the 12B can't finish — no model ready, error, `900s` timeout, `stall_seconds: 420`, or nothing built — the build is **offloaded** to Claude Sonnet (`claude_code` workspace harness using your subscription login, file-only tools `Read,Grep,Glob,Edit,Write`), then Gemini 4 Neon Medium (`agy` workspace harness), and finally OpenRouter only if those harnesses error. The run manifest records `build_offloaded_to` and `build_offload_harness`. |
 | **`fixer`** | Claude Code (`claude`, read-only) ↔ Antigravity CLI (`agy`) | Sequential `PatchResult` repairs alternating between `claude_code` (`sonnet`, subscription, `--tools ""`) and `agy` (`gemini-4-neon-medium`), falling back to OpenRouter only if the active harness errors, receiving previous diagnoses + `writing-clean-code`. |
 | **`supervisor`** | Dual Post-Build Panel (parallel) | Read-only Claude Opus (`claude_code`, fallback OpenRouter) + Gemini 4 Neon (`agy`, fallback OpenRouter) inspect the verified app independently and merge issues + an improvement plan back into the Fixer loop. |
 
@@ -91,7 +91,8 @@ Instead of calling every stage via OpenRouter APIs, [`config/harness.yaml`](conf
 ```bash
 lms unload --all && lms load google/gemma-4-12b-qat --context-length 49152   # LM Studio
 # or: OLLAMA_CONTEXT_LENGTH=49152 ollama serve   (then: ollama pull gemma4:12b)
-atlas doctor --config config/harness.yaml
+atlas doctor                      # auto-picks config/harness.yaml when present
+atlas doctor --conformance        # run 5 live probes per configured harness
 atlas detect-local --config config/harness.yaml
 atlas run specs/example-app.md --config config/harness.yaml
 ```
@@ -160,14 +161,17 @@ Use `atlas tokens runs/<run-id> --json` for the complete machine-readable breakd
 - `specs/` — project specifications and the reusable spec guide.
 - `requirements.txt`, `requirements-dev.txt`, `requirements-harnesses.txt` — pip-compatible dependency manifests mirrored from [`pyproject.toml`](pyproject.toml).
 - `app/` — built products (`app/<spec-name>/`); git-ignored (`app/*`, keeping `!app/.gitkeep`) so generated products stay local and untracked here, ready to verify with `atlas deploy-check` or move into their own repos.
-- `src/atlas/` — CLI, pipeline stages (`parse`, `research`, `clarify`, `judge`, `e2e`, `build`/`fix`/`supervise`, `verify`), `deploy_check`, harness adapters (`agy`, `antigravity_sdk`, `claude_code`), skills loader, local model discovery, and token telemetry.
+- `src/atlas/` — CLI, pipeline stages (`parse`, `research`, `clarify`, `judge`, `e2e`, `build`/`fix`/`supervise`, `verify`), inner coding engine (`src/atlas/engine/`), interactive TUI (`src/atlas/tui/`), document-to-skill generator (`src/atlas/skill_gen/`), `deploy_check`, harness adapters (`agy`, `claude_code`, `local_openai`, `antigravity_sdk`, `acp.py`), skills loader, local model discovery, and token telemetry.
 - `config/models.yaml` — pure cloud OpenRouter model routing, fallbacks, per-role output limits and timeouts, optional budgets, and verification switches.
-- `config/harness.yaml` — local-first harness profile (`agy` `parser`/`researcher` with OpenRouter fallback, read-only `claude` `judge` Opus & `e2e` Sonnet `--effort high`, Dual Post-Build Supervisor panel pairing Claude Opus + Gemini 4 Neon, Antigravity SDK local builder with ordered `sonnet -> neon-medium` offload, alternating `claude_code`/`agy` fixer, allowlisted skills, and pre-seeded E2E tests).
+- `config/harness.yaml` — local-first harness profile (`agy` `parser`/`researcher` with OpenRouter fallback, read-only `claude` `judge` Opus & `e2e` Sonnet `--effort high`, Dual Post-Build Supervisor panel pairing Claude Opus + Gemini 4 Neon, `local_openai` local builder with ordered `sonnet -> neon-medium` offload, alternating `claude_code`/`agy` fixer, allowlisted skills, pre-seeded E2E tests, and interactive `chat:`/`skill_gen:` defaults).
 - `usage/ledger.jsonl` — one line per run with its token totals; created locally or updated via PRs.
 - `.github/workflows/ci.yml` — Atlas framework CI quality checks (`ruff`, `mypy`, `pytest`, `pip-audit`) on pushes and pull requests to `main`.
 - `runs/` — local run artifacts; ignored by Git.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — plain async Python orchestration, end-to-end spec-to-app flow, model routing, and progressive skills.
 - [HARNESS_PLAN.md](docs/HARNESS_PLAN.md) — hybrid local-first builder + CLI harness design, auth pre-flight (`atlas doctor`), honest telemetry, dual post-build supervisor, and skills allowlist.
+- [HARNESS_UPGRADE_BUILD_PLAN.md](docs/HARNESS_UPGRADE_BUILD_PLAN.md) — Waves 0–4 inner-engine, ACP, Seatbelt sandbox, and ergonomics implementation record (governed by [ADR 0002](docs/decisions/0002-harness-engineering-upgrades.md)).
+- [INTERACTIVE_CLI_PLAN.md](docs/INTERACTIVE_CLI_PLAN.md), [ATLAS_TUI_PRESENTATION_DESIGN.md](docs/ATLAS_TUI_PRESENTATION_DESIGN.md), and [TUI_TIER1_DESIGN.md](docs/TUI_TIER1_DESIGN.md) — `atlas chat` architecture, Lungisi visual presentation, and Tier 1 scrollback-native TUI upgrades.
+- [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) — PDF and Markdown-to-Skill generator design (`atlas generate-skill` / `/generate-skill`).
 - [TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md) — step-by-step local validation, hybrid harness setup, and GitHub template deployment guide.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full pipeline & skills breakdown, and [ROADMAP.md](ROADMAP.md) for template experiments and the later hosted-framework direction.

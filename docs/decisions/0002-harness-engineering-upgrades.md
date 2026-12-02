@@ -1,7 +1,7 @@
 # ADR 0002: Harness Engineering Upgrades for Atlas (Nuggets & Architecture Backlog)
 
-- **Status:** proposed (architecture finalized; ready for user sign-off via [`HARNESS_UPGRADE_BUILD_PLAN.md`](../HARNESS_UPGRADE_BUILD_PLAN.md))
-- **Date:** 2026-11-30
+- **Status:** accepted — Waves 0–4 implemented & verified on macOS (skills parts of C4 paused; Wave 5 deferred)
+- **Date:** 2026-12-02
 - **Related:** [`0001-phase1-plain-python.md`](0001-phase1-plain-python.md) · [`HARNESS_UPGRADE_BUILD_PLAN.md`](../HARNESS_UPGRADE_BUILD_PLAN.md) · [`SUPERPOWERS_ALIGNMENT_PLAN.md`](../SUPERPOWERS_ALIGNMENT_PLAN.md) · [`INTERACTIVE_CLI_PLAN.md`](../INTERACTIVE_CLI_PLAN.md)
 - **Decision Drivers:**
   - *Harness Engineering: Anatomy, Architecture, and Evolution of Coding Agents* (`arXiv:2609.00006v1`, Barbaste et al., July 2026 — source-code study of 11 harnesses + Databricks `Omnigent`)

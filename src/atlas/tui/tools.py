@@ -41,11 +41,13 @@ from atlas.knowledge import (
 )
 from atlas.pipeline.build import _is_sensitive_snapshot_path
 from atlas.pipeline.verify import credential_free_env
+from atlas.skills import readable_skill_dirs
 
 ApprovalCallback = Callable[[str, str, str], Awaitable[str]]
 # Returns: "yes" | "no" | "auto" (switch session to auto-edit)
 
 _MAX_SEARCH_CHARS = 8_000
+_MAX_SKILL_FILE_BYTES = 256 * 1024
 
 
 def _unified_diff(path_label: str, old_text: str, new_text: str) -> str:
@@ -264,7 +266,10 @@ def chat_tool_schemas(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read line ranges from a UTF-8 file inside the workspace.",
+                "description": (
+                    "Read line ranges from a UTF-8 file inside the workspace, or from an active "
+                    "read-only chat skill via `skill:<name>/<rel_path>`."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -457,6 +462,7 @@ class WorkspaceToolkit:
         approval_cb: ApprovalCallback | None = None,
         consult_cb: Callable[[str, list[str], str], Awaitable[str]] | None = None,
         knowledge_cfg: KnowledgeConfig | None = None,
+        skills_cfg: dict[str, Any] | None = None,
         apply_arg_aliases: bool = True,
         output_max_chars: int = 12_000,
         agent_state: AgentToolState | None = None,
@@ -464,6 +470,7 @@ class WorkspaceToolkit:
         include_undo: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
+        self.skills_cfg: dict[str, Any] = dict(skills_cfg) if skills_cfg else {}
         # Live plan tools (`update_steps`, `update_focus`, `task_tracker`, `think`).
         self.agent_state = agent_state
         # Display hooks (the TUI's live tool label and tool blocks); never affect results.
@@ -501,6 +508,84 @@ class WorkspaceToolkit:
         # Time spent waiting on the user or on supervisors, excluded from Gemma's time limit.
         self.waiting_seconds = 0.0
         self._waiting_since: float | None = None
+
+    def _read_skill_file(
+        self,
+        raw_path: str,
+        *,
+        start_line: int = 1,
+        end_line: int = 500,
+    ) -> str:
+        spec = raw_path[6:].strip() if raw_path.lower().startswith("skill:") else ""
+        if not spec or "\\" in spec or spec.startswith("/") or "/" not in spec:
+            return f"Error: expected 'skill:<name>/<rel_path>', got '{raw_path}'."
+        if len(spec) >= 2 and spec[1] == ":":
+            return "Error: skill read target escapes skill directory."
+        skill_name, rel_raw = spec.split("/", 1)
+        skill_name = skill_name.strip()
+        rel_raw = rel_raw.strip()
+        if not skill_name or skill_name in (".", "..") or not rel_raw:
+            return f"Error: expected 'skill:<name>/<rel_path>', got '{raw_path}'."
+        if len(rel_raw) >= 2 and rel_raw[1] == ":":
+            return "Error: skill read target escapes skill directory."
+        parts = rel_raw.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            return "Error: skill read target escapes skill directory."
+
+        allowed_dirs = readable_skill_dirs("chat", self.skills_cfg)
+        if skill_name not in allowed_dirs:
+            return f"Error: skill '{skill_name}' is not allowed for chat."
+
+        skill_root = allowed_dirs[skill_name].resolve()
+        cursor = skill_root
+        for seg in parts:
+            cursor = cursor / seg
+            if cursor.is_symlink():
+                try:
+                    cursor.resolve().relative_to(skill_root)
+                except (OSError, ValueError):
+                    return "Error: skill read target escapes skill directory."
+        try:
+            target = cursor.resolve()
+            rel_posix = target.relative_to(skill_root).as_posix()
+        except (OSError, ValueError):
+            return "Error: skill read target escapes skill directory."
+
+        if not target.is_file():
+            return f"Error: skill file not found: {raw_path}"
+        if target.stat().st_size > _MAX_SKILL_FILE_BYTES:
+            return "Error: skill file exceeds maximum allowed size (256 KB)."
+        data = target.read_bytes()
+        if b"\x00" in data:
+            return "Error: skill file appears to be binary."
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return "Error: skill file is not valid UTF-8 text."
+
+        lines = text.splitlines()
+        total = len(lines)
+        source_label = f"skill:{skill_name}/{rel_posix}"
+        if total == 0:
+            return wrap_untrusted_tool_result(
+                f"{source_label} is empty (0 lines).", source=source_label
+            )
+        start = max(1, int(start_line or 1))
+        end = max(start, int(end_line or (start + 499)))
+        if start > total:
+            return wrap_untrusted_tool_result(
+                f"{source_label} has only {total} lines (requested start_line={start}).",
+                source=source_label,
+            )
+        slice_end = min(end, total)
+        selected = lines[start - 1 : slice_end]
+        body = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start))
+        if slice_end < total:
+            body += (
+                f"\n... [lines {start}-{slice_end} of {total}; next start_line={slice_end + 1}]"
+            )
+        clipped = maybe_truncate(body, max_chars=self.output_max_chars)
+        return wrap_untrusted_tool_result(clipped, source=source_label)
 
     async def _wait_outside_model(self, awaitable: Awaitable[Any]) -> Any:
         started = time.monotonic()
@@ -618,6 +703,12 @@ class WorkspaceToolkit:
             )
         if name == "read_file":
             raw_path = str(args.get("path") or "")
+            if raw_path.strip().lower().startswith("skill:"):
+                return self._read_skill_file(
+                    raw_path.strip(),
+                    start_line=int(args.get("start_line") or 1),
+                    end_line=int(args.get("end_line") or 500),
+                )
             target, rel_posix = _resolve_workspace_path(self.workspace, raw_path)
             try:
                 sensitive_rel = target.resolve().relative_to(self.workspace.resolve())
@@ -640,9 +731,11 @@ class WorkspaceToolkit:
                 end_line=int(args.get("end_line") or 500),
             )
         if name == "write_file":
+            raw_path = str(args.get("path") or "")
+            if raw_path.strip().lower().startswith("skill:"):
+                return "Denied: skill files are read-only and cannot be modified."
             if self.permission_mode == "read-only":
                 return "Denied: session is in read-only permission mode."
-            raw_path = str(args.get("path") or "")
             content = args.get("content", "")
             if not isinstance(content, str):
                 return "Error: 'content' must be a string."
@@ -660,9 +753,11 @@ class WorkspaceToolkit:
             self._note_mutation(rel_posix)
             return res
         if name == "edit_file":
+            raw_path = str(args.get("path") or "")
+            if raw_path.strip().lower().startswith("skill:"):
+                return "Denied: skill files are read-only and cannot be modified."
             if self.permission_mode == "read-only":
                 return "Denied: session is in read-only permission mode."
-            raw_path = str(args.get("path") or "")
             old_text = args.get("old_text", "")
             new_text = args.get("new_text", "")
             if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):

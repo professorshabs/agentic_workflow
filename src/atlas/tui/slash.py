@@ -13,6 +13,7 @@ COMMAND_ALIASES: dict[str, str] = {
     "grillme": "grill-me",
     "ml": "multiline",
     "t": "theme",
+    "generate_skill": "generate-skill",
 }
 
 # Arguments an alias implies when it is typed bare: `/undo` is "rewind one turn" (bare
@@ -24,7 +25,7 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
     {
         "build", "spec", "model", "supervise", "handoff", "qdrant", "brain", "permissions",
         "local", "tokens", "compact", "clear", "resume", "history", "verify", "doctor",
-        "help", "exit",
+        "generate-skill", "help", "exit",
         # Wave 4 (ADR 0002 D3/D4/B9/C7)
         "plan", "context", "rewind", "fork", "grill-me", "goal", "learn", "btw", "diff",
         "artifact",
@@ -123,3 +124,31 @@ def detect_natural_build_intent(raw: str) -> str | None:
     """Back-compat wrapper: the build target for a clear build request, else None."""
     intent = classify_build_intent(raw)
     return intent.target if intent is not None else None
+
+
+_NL_SKILL_GEN_RE = re.compile(
+    r"^(?:please\s+)?generate\s+(?:a\s+)?skill\s+(?:from\s+)?(?P<ref>.+?)\s*[.!]?$",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class SkillIntent:
+    """A chat message that looks like a request to run `atlas generate-skill`."""
+
+    target: str
+    confirm: bool = True
+
+
+def classify_skill_intent(raw: str) -> SkillIntent | None:
+    """Recognise clear `generate skill <ref>` requests while leaving questions as chat."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned.endswith("?"):
+        return None
+    match = _NL_SKILL_GEN_RE.match(cleaned)
+    if not match:
+        return None
+    ref = match.group("ref").strip().strip("\"'")
+    if not ref:
+        return None
+    return SkillIntent(target=ref, confirm=True)

@@ -748,6 +748,17 @@ class ModelRouter:
         if knowledge_cfg is not None:
             _validate_knowledge_config(knowledge_cfg)
 
+        self._skill_gen_warnings: list[str] = []
+        skill_gen_cfg = self.cfg.get("skill_gen")
+        if skill_gen_cfg is not None:
+            from atlas.skill_gen.config import validate_skill_gen_config
+
+            _, self._skill_gen_warnings = validate_skill_gen_config(skill_gen_cfg)
+
+    def skill_gen_warnings(self) -> list[str]:
+        """Return non-fatal warnings from `skill_gen` config validation (e.g. missing dirs)."""
+        return list(getattr(self, "_skill_gen_warnings", []))
+
     @property
     def repair_attempts(self) -> int:
         return int(self.cfg["limits"].get("repair_attempts", 1))

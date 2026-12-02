@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Coroutine, Iterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -59,8 +60,18 @@ from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_loca
 from atlas.local_models import LocalModelCandidate
 from atlas.pipeline.build import default_app_dir
 from atlas.pipeline.verify import credential_free_env, verify_app
-from atlas.router import ModelRouter, resolve_chat_config
+from atlas.router import ModelRouter, TokenBudgetExceededError, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
+from atlas.skill_gen import (
+    build_preview,
+    format_activation_yaml,
+    format_preview,
+    install_skill,
+    load_skill_gen_config,
+    resolve_source,
+    run_skill_gen_pipeline,
+    source_display_path,
+)
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
 
 from .background import (
@@ -85,7 +96,12 @@ from .keys import InterruptWatcher
 from .pickers import PickerOption, select_option
 from .renderer import TUIRenderer
 from .session import SessionMetadata, SessionStore, record_usage_on_session
-from .slash import canonical_command, classify_build_intent, parse_user_input
+from .slash import (
+    canonical_command,
+    classify_build_intent,
+    classify_skill_intent,
+    parse_user_input,
+)
 from .spec_writer import (
     draft_spec_with_harness,
     next_available_spec_path,
@@ -1039,6 +1055,7 @@ class AtlasInteractiveSession:
             allow_shell=self.meta.permissions != "read-only",
             approval_cb=self._approval_cb,
             knowledge_cfg=self.knowledge_cfg,
+            skills_cfg=self.router.skills_config(),
             agent_state=self.agent_state,
             history_dir=history_dir,
         )
@@ -1224,6 +1241,188 @@ class AtlasInteractiveSession:
                 "Build cancelled. The spec is kept; run /build again to retry.", style="yellow"
             )
 
+    async def _handle_generate_skill(self, raw_arg: str) -> None:
+        tokens = shlex.split(raw_arg) if raw_arg.strip() else []
+        dry_run = False
+        yes = False
+        name_override: str | None = None
+        out_dir: Path | None = None
+        pages: str | None = None
+        sections: str | None = None
+        from_run: Path | None = None
+        source_tokens: list[str] = []
+
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--dry-run":
+                dry_run = True
+            elif tok in ("--yes", "-y"):
+                yes = True
+            elif tok in (
+                "--name",
+                "--slug",
+                "--out",
+                "--output",
+                "--pages",
+                "--sections",
+                "--from-run",
+            ):
+                if idx + 1 >= len(tokens):
+                    self.renderer.render_error(f"Option `{tok}` requires a value.")
+                    return
+                val = tokens[idx + 1]
+                idx += 1
+                if tok in ("--name", "--slug"):
+                    name_override = val
+                elif tok in ("--out", "--output"):
+                    out_dir = Path(val)
+                elif tok == "--pages":
+                    pages = val
+                elif tok == "--sections":
+                    sections = val
+                elif tok == "--from-run":
+                    from_run = Path(val)
+            elif any(
+                tok.startswith(f"{flag}=")
+                for flag in (
+                    "--name",
+                    "--slug",
+                    "--out",
+                    "--output",
+                    "--pages",
+                    "--sections",
+                    "--from-run",
+                )
+            ):
+                flag, val = tok.split("=", 1)
+                if flag in ("--name", "--slug"):
+                    name_override = val
+                elif flag in ("--out", "--output"):
+                    out_dir = Path(val)
+                elif flag == "--pages":
+                    pages = val
+                elif flag == "--sections":
+                    sections = val
+                elif flag == "--from-run":
+                    from_run = Path(val)
+            elif tok.startswith("-"):
+                self.renderer.render_error(f"Unknown option `{tok}` for /generate-skill.")
+                return
+            else:
+                source_tokens.append(tok)
+            idx += 1
+
+        if pages is not None and sections is not None:
+            self.renderer.render_error("Pass either `--pages` or `--sections`, not both.")
+            return
+
+        source_arg = " ".join(source_tokens).strip()
+        if not source_arg:
+            self.renderer.render_error(
+                "Usage: /generate-skill <pdf|folder|short-name> "
+                "[--dry-run] [--name SLUG] [--out DIR] [--pages 1-20 | --sections 1,3] "
+                "[--from-run DIR] [--yes]"
+            )
+            return
+
+        try:
+            preview_report = await asyncio.to_thread(
+                build_preview,
+                source_arg,
+                router_cfg=self.router.cfg,
+                config_path=self.router.path,
+                skills_cfg=self.router.skills_config(),
+                name_override=name_override,
+                out_dir=out_dir,
+                pages=pages,
+                sections=sections,
+                from_run=from_run,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            self.renderer.render_error(str(exc))
+            return
+
+        self.renderer.render_markdown(f"```text\n{format_preview(preview_report)}\n```")
+        if preview_report.blocking_errors:
+            for err_msg in preview_report.blocking_errors:
+                self.renderer.render_error(err_msg)
+            return
+        if dry_run:
+            return
+        if not yes and not await self._confirm_yes_no(
+            f"Generate skill '{preview_report.suggested_slug}'?"
+        ):
+            self.renderer.render_notice("Cancelled.")
+            return
+
+        started_at = datetime.now(UTC).isoformat()
+        self._working.start(f"Generating skill '{preview_report.suggested_slug}'...")
+        try:
+            result = await run_skill_gen_pipeline(
+                preview_report,
+                router=self.router,
+                from_run=from_run,
+                on_progress=lambda msg: self._working.update(msg),
+            )
+            sg_cfg, _ = load_skill_gen_config(self.router.cfg)
+            src_res = resolve_source(source_arg, sg_cfg.library_dirs)
+            src_resolved = src_res.path or Path(source_arg)
+            installed_dir, val_report = install_skill(
+                result,
+                destination=Path(preview_report.destination),
+                skills_cfg=self.router.skills_config(),
+                source_path=src_resolved,
+                skill_gen_cfg=sg_cfg,
+            )
+        except (TokenBudgetExceededError, FileNotFoundError, ValueError, RuntimeError) as exc:
+            self.renderer.render_error(str(exc))
+            return
+        finally:
+            self._working.stop()
+
+        for warn in val_report.warnings:
+            self.renderer.render_notice(
+                f"WARN [{warn.code}] {warn.path}: {warn.message}", style="yellow"
+            )
+
+        usage_obj = TokenUsageSummary.model_validate(
+            result.usage_summary or summarize_usage([])
+        )
+        entry = ledger_entry(
+            run_id=Path(result.run_dir).name,
+            mode="generate-skill",
+            spec_path=source_display_path(src_resolved.resolve(), src_res.library_root),
+            status="installed" if val_report.passed else "validation_failed",
+            summary=usage_obj,
+            created_at=started_at,
+            completed_at=datetime.now(UTC).isoformat(),
+        )
+        append_ledger(self.workspace / DEFAULT_LEDGER, entry)
+
+        if not val_report.passed:
+            for val_err in val_report.errors:
+                self.renderer.render_error(
+                    f"ERROR [{val_err.code}] {val_err.path}: {val_err.message}"
+                )
+            return
+
+        chat_skills = list((self.router.skills_config().get("by_role") or {}).get("chat") or [])
+        self.renderer.render_notice(
+            f"Installed skill: {installed_dir} "
+            f"(run: {result.run_dir}; chunks: {result.resumed_chunks} resumed, "
+            f"{result.new_chunks} distilled; billed=${result.spend.billed_cost_usd:.4f}, "
+            f"api_eq=${result.spend.api_equivalent_cost_usd:.4f})",
+            style="green",
+        )
+        yaml_snippet = format_activation_yaml(
+            preview_report.suggested_slug, existing_chat_skills=chat_skills
+        )
+        self.renderer.render_markdown(
+            "Add these lines to `config/harness.yaml` to enable in chat:\n\n"
+            f"```yaml\n{yaml_snippet}\n```"
+        )
+
     async def handle_slash(self, name: str, args: list[str], raw_arg: str) -> str:
         """Handle slash command; returns `'exit'` to end the session, else `'continue'`."""
         name = canonical_command(name)
@@ -1246,6 +1445,9 @@ class AtlasInteractiveSession:
             return "continue"
         if name == "export":
             await self.ergonomics.export(args, raw_arg)
+            return "continue"
+        if name == "generate-skill":
+            await self._handle_generate_skill(raw_arg)
             return "continue"
         if name == "tokens":
             self.renderer.render_tokens(self.meta)
@@ -1897,6 +2099,10 @@ class AtlasInteractiveSession:
         if intent is not None:
             await self._handle_build_request(intent.target, save_only=False)
             return
+        skill_intent = classify_skill_intent(user_text)
+        if skill_intent is not None:
+            await self._handle_generate_skill(skill_intent.target)
+            return
 
         chat_cfg = self.router.chat_config()
         pending_knowledge = self._take_pending_knowledge_context()
@@ -2042,6 +2248,8 @@ class AtlasInteractiveSession:
                     opt_in_openrouter_cb=self._opt_in_openrouter_cb,
                     switch_profile_cb=self._switch_profile_cb,
                     cancel_event=self.cancel_event,
+                    active_skills=list(self.meta.active_skills),
+                    skill_text=user_text,
                 )
             except asyncio.CancelledError:
                 cancelled = True
@@ -2084,6 +2292,8 @@ class AtlasInteractiveSession:
                         / drv
                     ),
                     diff_approval_cb=self._diff_approval_cb,
+                    active_skills=list(self.meta.active_skills),
+                    skill_text=user_text,
                 )
             finally:
                 self._working.stop()
@@ -2100,6 +2310,8 @@ class AtlasInteractiveSession:
                     notify=lambda msg: _notify_during_stream(msg, style="yellow"),
                     on_text_delta=_on_delta,
                     on_activity=_on_activity,
+                    active_skills=list(self.meta.active_skills),
+                    skill_text=user_text,
                 )
             except asyncio.CancelledError:
                 cancelled = True
@@ -2115,6 +2327,8 @@ class AtlasInteractiveSession:
                     self._working.stop()
 
         assert res is not None
+        if res.active_skills != self.meta.active_skills:
+            self.meta.active_skills = list(res.active_skills)
         if res.guidance is not None:
             self.renderer.record_expandable(
                 f"Supervisor Guidance ({res.guidance.consolidator})",

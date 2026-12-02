@@ -25,6 +25,9 @@ roles:
   supervisor: [openrouter/google/gemini-4-neon]
   builder: [openrouter/anthropic/claude-sonnet-5.5]
   fixer: [openrouter/anthropic/claude-sonnet-5.5]
+  skill_outline: [openrouter/google/gemini-4-neon]
+  skill_distill: [openrouter/google/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-opus-5.5]
 
 role_fallbacks:
   parser: [gemini/gemini-4-neon]
@@ -34,6 +37,9 @@ role_fallbacks:
   supervisor: [gemini/gemini-4-neon]
   builder: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
   fixer: [openrouter/google/gemini-4-neon, openrouter/anthropic/claude-sonnet-5.5, gemini/gemini-4-neon]
+  skill_outline: [gemini/gemini-4-neon]
+  skill_distill: [gemini/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
 
 fallbacks: []
 
@@ -178,6 +184,33 @@ backends:
       fallback: router
       router_model: openrouter/anthropic/claude-opus-5.5
 
+  skill_outline:
+    type: harness
+    provider: antigravity
+    model: gemini-4-neon-medium
+    tools: []
+    timeout_seconds: 180
+    fallback: router
+
+  skill_distill:
+    type: harness
+    provider: antigravity
+    model: gemini-4-neon-medium
+    tools: []
+    timeout_seconds: 300
+    max_parallel: 3
+    fallback: router
+
+  skill_synth:
+    type: harness
+    provider: claude_code
+    model: opus
+    read_only: true
+    auth: subscription
+    max_budget_usd: 2.00
+    timeout_seconds: 420
+    fallback: router
+
 # Product history and fix-loop limits (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.5-3.6).
 pipeline:
   product_history: true              # git history inside app/<spec>/: a commit per build and fix round
@@ -193,10 +226,21 @@ skills:
     - writing-clean-code
     - writing-ee-blogin-posts
     - book-study
+    - paper-study
+    - docs-study
+    - obsidian-markdown
+    - json-canvas
+    - obsidian-bases
+    - obsidian-cli
+    - obsidian-headless
+    - defuddle
+    - knap
+    - fode
+    - llm-evals
   by_role:
     builder: [developing-fullstack-apps, writing-clean-code]
     fixer: [writing-clean-code]
-    chat: [book-study]
+    chat: [book-study, paper-study, docs-study, obsidian-markdown, json-canvas, obsidian-bases, obsidian-cli, obsidian-headless, defuddle, knap, fode, llm-evals]
 
 # Prices for the "API-equivalent cost" estimate only (USD per 1M tokens; OpenRouter list
 # prices on 2026-11-26). Calls on your Claude subscription or Google login aren't billed per
@@ -216,6 +260,9 @@ limits:
     e2e: 32000
     builder: 32000
     fixer: 48000
+    skill_outline: 8000
+    skill_distill: 8000
+    skill_synth: 16000
   timeout_seconds: 90
   timeout_seconds_by_role:
     researcher: 240
@@ -223,6 +270,9 @@ limits:
     e2e: 300
     builder: 900                      # fallback timeout for builder and offload targets
     fixer: 420
+    skill_outline: 180
+    skill_distill: 300
+    skill_synth: 420
   attempts_per_model: 2
   repair_attempts: 1
   max_fix_rounds: 3
@@ -275,3 +325,15 @@ knowledge:
   auto_context: true
   max_results: 5
   timeout_seconds: 15
+
+skill_gen:
+  library_dirs:
+    - ~/Documents/brain/open_brain/human/raw  # read-only; add extra folders if desired
+  output_dir: ~/Documents/skills
+  max_source_tokens: 400000
+  min_pdf_coverage: 0.8
+  chunk_tokens: 12000
+  chunk_max_bytes: 98304
+  synth_input_tokens: 60000
+  max_cost_usd: 5.0
+  verbatim_max_words: 25

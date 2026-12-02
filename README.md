@@ -30,8 +30,8 @@ Python 3.11 or newer is required. Node.js 20 is needed only when generating or v
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-# Or add the optional local Antigravity SDK harness:
-# pip install -e ".[dev,harnesses]"
+# Or add optional local Antigravity SDK harnesses and PDF skill extraction (`pypdf`):
+# pip install -e ".[dev,harnesses,pdf]"
 # Equivalent pip requirements files are also provided:
 # pip install -r requirements-dev.txt -r requirements-harnesses.txt
 cp .env.example .env
@@ -51,6 +51,7 @@ The sample config routes primary roles through OpenRouter (`openrouter/...`) wit
 | `atlas stop-local` | Unload or stop any local model server started by Atlas (`~/.atlas/runtime.json`). |
 | `atlas qdrant [<query>]` | List or search local Qdrant vector collections (`knowledge_base`, `ee_playbooks__active`). |
 | `atlas brain [<query>]` | Search or `--read` notes from the shared Obsidian brain/wiki (`open_brain`, read-only). |
+| `atlas generate-skill <source>` (alias `generate_skill`) | Turn a PDF, Markdown/Obsidian docs folder, or short name in `skill_gen.library_dirs` into a standalone Agent Skill (`SKILL.md`, `overview.md`, `glossary.md`, per-section notes, `source-manifest.json`). Supports `--dry-run`, `--pages`, `--sections`, `--from-run`, `--name`, `--out`, `--yes`, and in chat via `/generate-skill` or `generate skill <name>`. |
 | `atlas build <spec.md>` (or `atlas run <spec.md>`) | Parse the spec, research options + clarify ambiguities (`--clarify` / `--answers`), plan, generate authoritative E2E product tests (`--e2e-tests`), build the app under `app/<spec-name>/`, verify & fix, run optional Supervisor review, and write run artifacts. Pass `--from-run <run-dir>` to resume straight from build/verify using a prior run's plan and E2E tests. Streams live `[HH:MM:SS]` stage, `k/N` requirement, and check progress to `stderr` (`-q` / `--quiet` to suppress, `--verbose` for debug logs). |
 | `atlas build <spec.md> --skip-research --clean` | Skip research and planning stages (still clarifying `spec.open_questions` and optional E2E tests) and replace the contents of `app/<spec-name>/` with the generated app. |
 | `atlas plan <spec.md>` | Create a planning report (including clarifying questions & optional E2E test plan) without generating an app, streaming live stage progress (`-q` / `--quiet` to suppress, `--ui` to view in browser). |

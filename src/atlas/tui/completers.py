@@ -28,6 +28,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/history", "Toggle transcript persistence (/history off)"),
     ("/verify", "Run Atlas verification on app/<slug>"),
     ("/doctor", "Run Atlas environment & harness diagnostics"),
+    ("/generate-skill", "Generate an Agent Skill from a PDF, docs folder, or library name"),
     ("/plan", "Read-only exploration -> reviewable plan.md -> proceed / revise / cancel"),
     ("/context", "Show what fills the model's context window (system, history, tools...)"),
     ("/rewind", "Step the conversation back n turns (/rewind 2); files are not reverted"),
@@ -82,6 +83,15 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
                 ("status", "show current setting")),
     "/copy": (("1", "latest reply"), ("2", "second-latest reply")),
     "/expand": (("1", "detail #1"), ("2", "detail #2")),
+    "/generate-skill": (
+        ("--dry-run", "preview extraction, structure, and cost without calling models"),
+        ("--name", "override generated skill slug"),
+        ("--out", "override output directory"),
+        ("--pages", "PDF page range(s), e.g. 120-340"),
+        ("--sections", "1-based unit numbers from preview, e.g. 2,4-6"),
+        ("--from-run", "resume from a prior runs/<run-id> directory"),
+        ("--yes", "skip interactive confirmation before model stages"),
+    ),
 }
 
 

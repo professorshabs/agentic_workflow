@@ -12,6 +12,9 @@ roles:
   #   - Local Gemma 4 via Ollama (local CLI only; set OLLAMA_API_BASE): [ollama_chat/gemma4:26b]
   builder: [openrouter/google/gemini-4-neon]
   fixer: [openrouter/anthropic/claude-sonnet-5.5]
+  skill_outline: [openrouter/google/gemini-4-neon]
+  skill_distill: [openrouter/google/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-opus-5.5]
 
 # Fallbacks are applied after the requested model. Add credentials for every
 # provider you intend to use.
@@ -22,6 +25,9 @@ role_fallbacks:
   e2e: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
   builder: [gemini/gemini-4-neon, gemini/gemma-4-31b-it]
   fixer: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
+  skill_outline: [gemini/gemini-4-neon]
+  skill_distill: [gemini/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
 
 # Last-resort fallbacks if a role has no specific fallback configured.
 fallbacks: []
@@ -37,6 +43,9 @@ limits:
     e2e: 16000
     builder: 32000
     fixer: 32000
+    skill_outline: 8000
+    skill_distill: 8000
+    skill_synth: 16000
   timeout_seconds: 90
   # Long replies take minutes to generate; give those roles more time (fall back to above).
   timeout_seconds_by_role:
@@ -45,6 +54,9 @@ limits:
     e2e: 300
     builder: 600
     fixer: 300
+    skill_outline: 180
+    skill_distill: 300
+    skill_synth: 420
   attempts_per_model: 2
   repair_attempts: 1
   max_fix_rounds: 3
@@ -84,3 +96,14 @@ knowledge:
   auto_context: true
   max_results: 5
   timeout_seconds: 15
+
+skill_gen:
+  library_dirs: []
+  output_dir: ~/Documents/skills
+  max_source_tokens: 400000
+  min_pdf_coverage: 0.8
+  chunk_tokens: 12000
+  chunk_max_bytes: 98304
+  synth_input_tokens: 60000
+  max_cost_usd: 5.0
+  verbatim_max_words: 25

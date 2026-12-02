@@ -696,6 +696,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         auth: str | None = None,
         max_budget_usd: float | None = None,
         effort: str | None = None,
+        add_dirs: list[Path] | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`."""
         if effort is not None and effort not in ALLOWED_EFFORT_LEVELS:
@@ -732,6 +733,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
         ]
         if max_budget_usd is not None:
             args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
+        for directory in add_dirs or []:
+            args.extend(["--add-dir", str(Path(directory).expanduser().resolve())])
 
         started = time.monotonic()
         rc, out, err = await _run_cli(

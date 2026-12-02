@@ -62,6 +62,23 @@ _AUTH_ERROR_MARKERS = (
 
 
 _AGY_API_KEY_NAMES = {"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY"}
+_NO_TOOLS_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "deny": [
+            "command(*)",
+            "read_file(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        ]
+    },
+}
 
 
 @contextlib.contextmanager
@@ -598,16 +615,13 @@ class AntigravityCLIAdapter(HarnessAdapter):
         add_dirs: list[Path] | None = None,
         settings_path: Path | None = None,
     ) -> HarnessInvocationResult:
-        del max_budget_usd, tools
+        del max_budget_usd
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Antigravity CLI (`agy`) is not installed on PATH.")
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
-        optional = await _agy_optional_args(
-            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
-        )
         constraint = (
             "EXECUTION CONSTRAINT: Respond directly in a single turn with ONLY the requested "
             "JSON object. Do NOT call any tools, read or write files, run shell commands, "
@@ -623,25 +637,33 @@ class AntigravityCLIAdapter(HarnessAdapter):
             f"SYSTEM INSTRUCTIONS:\n{constraint}{system.strip()}\n\n"
             f"USER REQUEST:\n{user.strip()}"
         )
-        args = [
-            binary,
-            "-p",
-            prompt_text,
-            "--model",
-            model,
-            *optional,
-            *(["--mode", mode] if mode is not None else []),
-            *(["--conversation", conversation_id] if conversation_id is not None else []),
-            "--sandbox",
-            "--disable-slash-commands",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            f"{max(1, int(timeout_seconds))}s",
-        ]
 
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="atlas-agy-") as tmpdir:
+            effective_settings = settings_path
+            if effective_settings is None and tools == []:
+                lockdown_path = Path(tmpdir) / "no_tools_settings.json"
+                lockdown_path.write_text(json.dumps(_NO_TOOLS_SETTINGS), encoding="utf-8")
+                effective_settings = lockdown_path
+            optional = await _agy_optional_args(
+                binary, env, effort=effort, add_dirs=add_dirs, settings_path=effective_settings
+            )
+            args = [
+                binary,
+                "-p",
+                prompt_text,
+                "--model",
+                model,
+                *optional,
+                *(["--mode", mode] if mode is not None else []),
+                *(["--conversation", conversation_id] if conversation_id is not None else []),
+                "--sandbox",
+                "--disable-slash-commands",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                f"{max(1, int(timeout_seconds))}s",
+            ]
             if json_schema is not None:
                 schema_path = Path(tmpdir) / "schema.json"
                 schema_path.write_text(json.dumps(json_schema), encoding="utf-8")

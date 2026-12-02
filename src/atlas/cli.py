@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +34,20 @@ from atlas.pipeline.verify import (
 from atlas.router import ModelRouter, resolve_chat_config
 from atlas.runner import _load_resumed_artifacts, run_build, run_plan
 from atlas.schemas import TokenUsageSummary
+from atlas.skill_gen import (
+    build_preview,
+    format_activation_yaml,
+    format_preview,
+    install_skill,
+    load_skill_gen_config,
+    resolve_source,
+    run_skill_gen_pipeline,
+    source_display_path,
+)
 from atlas.telemetry import (
     DEFAULT_LEDGER,
+    append_ledger,
+    ledger_entry,
     ledger_totals,
     read_ledger,
     render_ledger_report_md,
@@ -440,6 +453,51 @@ def main() -> None:
     brain_parser.add_argument("--limit", type=int, default=None)
     brain_parser.add_argument("--config", type=Path, default=None)
 
+    gen_skill_parser = sub.add_parser(
+        "generate-skill",
+        aliases=["generate_skill"],
+        help="generate an Agent Skill from a PDF, Markdown folder, or library short name",
+    )
+    gen_skill_parser.add_argument(
+        "source",
+        type=str,
+        help="PDF path, Markdown/TXT file or folder, or short name in skill_gen.library_dirs",
+    )
+    gen_skill_parser.add_argument("--name", type=str, default=None, help="override skill slug")
+    gen_skill_parser.add_argument("--out", type=Path, default=None, help="override output dir")
+    gen_skill_parser.add_argument("--config", type=Path, default=None, help="YAML config path")
+    sel_group = gen_skill_parser.add_mutually_exclusive_group()
+    sel_group.add_argument(
+        "--pages",
+        type=str,
+        default=None,
+        help="PDF page range(s), e.g. 120-340 or 10-20,35",
+    )
+    sel_group.add_argument(
+        "--sections",
+        type=str,
+        default=None,
+        help="1-based unit numbers from preview, e.g. 2,4-6",
+    )
+    gen_skill_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="extract, detect structure, chunk, and print preview without calling models",
+    )
+    gen_skill_parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="skip interactive confirmation before model stages",
+    )
+    gen_skill_parser.add_argument(
+        "--from-run",
+        type=Path,
+        default=None,
+        help="resume model stages from an existing runs/<run-id> directory",
+    )
+    _add_ledger_args(gen_skill_parser)
+
     args = parser.parse_args()
     verbose = bool(getattr(args, "verbose", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -793,6 +851,8 @@ def main() -> None:
             print(f"Config valid: {router.path}")
             for warning in router.deprecated_model_warnings():
                 print(f"  warning: {warning}")
+            for warning in router.skill_gen_warnings():
+                print(f"  warning: {warning}")
         elif args.cmd == "deploy-check":
             if not args.product_dir.is_dir():
                 raise FileNotFoundError(f"Product folder not found: {args.product_dir}")
@@ -937,6 +997,89 @@ def main() -> None:
                     print(f"  rejected {name}: {why}")
             if res.selected is None:
                 sys.exit(1)
+        elif args.cmd in ("generate-skill", "generate_skill"):
+            cfg_path = resolve_chat_config(args.config or getattr(args, "top_config", None))
+            router = ModelRouter(cfg_path)
+            preview_report = build_preview(
+                args.source,
+                router_cfg=router.cfg,
+                config_path=router.path,
+                skills_cfg=router.skills_config(),
+                name_override=args.name,
+                out_dir=args.out,
+                pages=args.pages,
+                sections=args.sections,
+                from_run=args.from_run,
+            )
+            print(format_preview(preview_report))
+            if preview_report.blocking_errors:
+                sys.exit(1)
+            if args.dry_run:
+                return
+            if not args.yes and not asyncio.run(
+                _confirm_on_tty(f"Generate skill '{preview_report.suggested_slug}'?")
+            ):
+                print("Cancelled.")
+                return
+            started_at = datetime.now(UTC).isoformat()
+            result = asyncio.run(
+                run_skill_gen_pipeline(
+                    preview_report,
+                    router=router,
+                    from_run=args.from_run,
+                    on_progress=print,
+                )
+            )
+            sg_cfg, _ = load_skill_gen_config(router.cfg)
+            src_res = resolve_source(args.source, sg_cfg.library_dirs)
+            src_resolved = src_res.path or Path(args.source)
+            installed_dir, val_report = install_skill(
+                result,
+                destination=Path(preview_report.destination),
+                skills_cfg=router.skills_config(),
+                source_path=src_resolved,
+                skill_gen_cfg=sg_cfg,
+            )
+            for warn in val_report.warnings:
+                print(f"WARN [{warn.code}] {warn.path}: {warn.message}")
+
+            usage_obj = TokenUsageSummary.model_validate(
+                result.usage_summary or summarize_usage([])
+            )
+            if not args.no_ledger:
+                entry = ledger_entry(
+                    run_id=Path(result.run_dir).name,
+                    mode="generate-skill",
+                    # The source as given (folder or file), not the folder's first file.
+                    spec_path=source_display_path(src_resolved.resolve(), src_res.library_root),
+                    status="installed" if val_report.passed else "validation_failed",
+                    summary=usage_obj,
+                    created_at=started_at,
+                    completed_at=datetime.now(UTC).isoformat(),
+                )
+                append_ledger(args.ledger, entry)
+
+            if not val_report.passed:
+                for err in val_report.errors:
+                    print(
+                        f"ERROR [{err.code}] {err.path}: {err.message}",
+                        file=sys.stderr,
+                    )
+                sys.exit(1)
+
+            chat_skills = list((router.skills_config().get("by_role") or {}).get("chat") or [])
+            print(
+                f"Installed skill: {installed_dir} "
+                f"(run: {result.run_dir}; chunks: {result.resumed_chunks} resumed, "
+                f"{result.new_chunks} distilled; billed=${result.spend.billed_cost_usd:.4f}, "
+                f"api_eq=${result.spend.api_equivalent_cost_usd:.4f})"
+            )
+            print("\nAdd these lines to config/harness.yaml to enable in chat:")
+            print(
+                format_activation_yaml(
+                    preview_report.suggested_slug, existing_chat_skills=chat_skills
+                )
+            )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)

@@ -33,6 +33,7 @@ class SessionMetadata(StrictModel):
     config_path: str = ""
     linked_runs: list[str] = Field(default_factory=list)
     harness_sessions: dict[str, str] = Field(default_factory=dict)
+    active_skills: list[str] = Field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
@@ -246,6 +247,7 @@ class SessionStore:
         )
         child.title = title or (f"fork of {meta.title}" if meta.title else "fork")
         child.turn_count = meta.turn_count
+        child.active_skills = list(meta.active_skills)
         empty = self.is_head_empty(meta.session_id) or not entries
         child.head_is_empty = empty
         self._empty[child.session_id] = empty

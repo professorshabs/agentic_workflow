@@ -1350,6 +1350,8 @@ async def run_build(
         rounds_limit = (
             max_fix_rounds if max_fix_rounds is not None else active_router.max_fix_rounds
         )
+        # Review findings have a separate budget from automated verification fixes.
+        review_rounds_limit = active_router.max_review_fix_rounds
 
         product_repo = (
             ProductRepo.open_or_init(app_dir) if active_router.product_history else None
@@ -1433,95 +1435,127 @@ async def run_build(
         escalated = False
         last_chance_used = False
         review_sha: str | None = None
+        effective_limit = rounds_limit
+        review_fix_rounds = 0
+        pending_sup_check: CheckResult | None = None
         supervisor_enabled = bool(active_router.backend_for("supervisor").get("enabled", False))
-        while fix_attempt <= rounds_limit:
+        while fix_attempt <= effective_limit:
             if current_round.passed and supervisor_enabled:
-                sup_started = time.monotonic()
-                rnames = ", ".join(
-                    str(r.get("name") or r.get("provider") or "reviewer")
-                    for r in active_router.supervisor_reviewers()
-                )
-                logger.info("[supervisor] Running acceptance review (%s)...", rnames)
-                publish("stage", "supervisor", "running", reviewers=rnames.split(", "))
-                rereview: dict[str, Any] = {}
-                if latest_review is not None and not latest_review.approved:
-                    rereview["open_findings"] = list(latest_review.issues)
-                    if previous_diagnoses:
-                        rereview["fix_diagnosis"] = previous_diagnoses[-1]
-                    head_sha = product_repo.head() if product_repo is not None else None
-                    if product_repo is not None and review_sha and head_sha:
-                        rereview["fix_diff"] = product_repo.diff(review_sha, head_sha)
-                review = await supervise_app(
-                    active_router, spec, app_dir, current_round, plan=plan, **rereview
-                )
-                latest_review = review
-                review_sha = product_repo.head() if product_repo is not None else None
-                if rereview:
-                    run_ledger.note(
-                        f"Supervisor re-review scoped to {len(rereview['open_findings'])} open "
-                        f"finding(s){' and the fix diff' if 'fix_diff' in rereview else ''}"
+                if pending_sup_check is not None:
+                    current_round.checks = [*current_round.checks, pending_sup_check]
+                    current_round.passed = False
+                    pending_sup_check = None
+                else:
+                    sup_started = time.monotonic()
+                    rnames = ", ".join(
+                        str(r.get("name") or r.get("provider") or "reviewer")
+                        for r in active_router.supervisor_reviewers()
                     )
-                (out / "supervisor_review.json").write_text(
-                    review.model_dump_json(indent=2), encoding="utf-8"
-                )
-                manifest["supervisor_approved"] = review.approved
-                manifest["supervisor_reviewers"] = [v.reviewer for v in review.reviewers]
-                logger.info(
-                    "[supervisor] Verdict in %s: %s (%d issue(s))",
-                    _fmt_elapsed(sup_started),
-                    "APPROVED" if review.approved else "CHANGES REQUESTED",
-                    len(review.issues),
-                )
-                publish(
-                    "stage",
-                    "supervisor",
-                    "passed" if review.approved else "partial",
-                    approved=review.approved,
-                    issues=review.issues[:30],
-                    improvement_plan=review.improvement_plan[:30],
-                )
-                if review.approved:
-                    break
-                reviewer_names = ", ".join(v.reviewer for v in review.reviewers)
-                sup_cmd = (
-                    f"supervisor acceptance review ({reviewer_names})"
-                    if reviewer_names
-                    else "supervisor acceptance review"
-                )
-                stderr_sections: list[str] = []
-                if review.issues:
-                    stderr_sections.append(
-                        "Issues:\n" + "\n".join(f"- {item}" for item in review.issues)
+                    logger.info("[supervisor] Running acceptance review (%s)...", rnames)
+                    publish("stage", "supervisor", "running", reviewers=rnames.split(", "))
+                    rereview: dict[str, Any] = {}
+                    if latest_review is not None and not latest_review.approved:
+                        rereview["open_findings"] = list(latest_review.issues)
+                        if previous_diagnoses:
+                            rereview["fix_diagnosis"] = previous_diagnoses[-1]
+                        head_sha = product_repo.head() if product_repo is not None else None
+                        if product_repo is not None and review_sha and head_sha:
+                            rereview["fix_diff"] = product_repo.diff(review_sha, head_sha)
+                    review = await supervise_app(
+                        active_router, spec, app_dir, current_round, plan=plan, **rereview
                     )
-                if review.improvement_plan:
-                    stderr_sections.append(
-                        "Improvement plan:\n"
-                        + "\n".join(
-                            f"{idx}. {step}"
-                            for idx, step in enumerate(review.improvement_plan, 1)
+                    latest_review = review
+                    review_sha = product_repo.head() if product_repo is not None else None
+                    if rereview:
+                        run_ledger.note(
+                            f"Supervisor re-review scoped to {len(rereview['open_findings'])} open "
+                            f"finding(s){' and the fix diff' if 'fix_diff' in rereview else ''}"
                         )
+                    (out / "supervisor_review.json").write_text(
+                        review.model_dump_json(indent=2), encoding="utf-8"
                     )
-                if review.requirement_notes:
-                    stderr_sections.append(
-                        "Requirement notes:\n"
-                        + "\n".join(
-                            f"- {req_id}: {note}"
-                            for req_id, note in review.requirement_notes.items()
+                    manifest["supervisor_approved"] = review.approved
+                    manifest["supervisor_reviewers"] = [v.reviewer for v in review.reviewers]
+                    if review.reviewer_failures:
+                        manifest["supervisor_reviewer_failures"] = list(review.reviewer_failures)
+                        for failure in review.reviewer_failures:
+                            failed_name, _, failed_error = failure.partition(": ")
+                            run_ledger.ruling(
+                                f"supervisor verdict taken without reviewer '{failed_name}'",
+                                f"that reviewer failed ({failed_error[:240]})",
+                                "one fewer independent review of the product this round",
+                            )
+                    logger.info(
+                        "[supervisor] Verdict in %s: %s (%d issue(s))",
+                        _fmt_elapsed(sup_started),
+                        "APPROVED" if review.approved else "CHANGES REQUESTED",
+                        len(review.issues),
+                    )
+                    publish(
+                        "stage",
+                        "supervisor",
+                        "passed" if review.approved else "partial",
+                        approved=review.approved,
+                        issues=review.issues[:30],
+                        improvement_plan=review.improvement_plan[:30],
+                    )
+                    if review.approved:
+                        break
+                    reviewer_names = ", ".join(v.reviewer for v in review.reviewers)
+                    sup_cmd = (
+                        f"supervisor acceptance review ({reviewer_names})"
+                        if reviewer_names
+                        else "supervisor acceptance review"
+                    )
+                    stderr_sections: list[str] = []
+                    if review.issues:
+                        stderr_sections.append(
+                            "Issues:\n" + "\n".join(f"- {item}" for item in review.issues)
                         )
+                    if review.improvement_plan:
+                        stderr_sections.append(
+                            "Improvement plan:\n"
+                            + "\n".join(
+                                f"{idx}. {step}"
+                                for idx, step in enumerate(review.improvement_plan, 1)
+                            )
+                        )
+                    if review.requirement_notes:
+                        stderr_sections.append(
+                            "Requirement notes:\n"
+                            + "\n".join(
+                                f"- {req_id}: {note}"
+                                for req_id, note in review.requirement_notes.items()
+                            )
+                        )
+                    sup_stderr = "\n\n".join(stderr_sections) or review.summary
+                    sup_check = CheckResult(
+                        name="supervisor-review",
+                        command=sup_cmd,
+                        passed=False,
+                        exit_code=1,
+                        stdout=review.summary,
+                        stderr=sup_stderr,
                     )
-                sup_stderr = "\n\n".join(stderr_sections) or review.summary
-                sup_check = CheckResult(
-                    name="supervisor-review",
-                    command=sup_cmd,
-                    passed=False,
-                    exit_code=1,
-                    stdout=review.summary,
-                    stderr=sup_stderr,
-                )
-                current_round.checks = [*current_round.checks, sup_check]
-                current_round.passed = False
+                    current_round.checks = [*current_round.checks, sup_check]
+                    current_round.passed = False
 
-            if current_round.passed or fix_attempt >= rounds_limit:
+            active_sup_check = next(
+                (c for c in current_round.checks if c.name == "supervisor-review" and not c.passed),
+                None,
+            )
+            has_review_failure = active_sup_check is not None
+            if has_review_failure and review_fix_rounds >= review_rounds_limit:
+                break
+            if (
+                not current_round.passed
+                and has_review_failure
+                and fix_attempt >= effective_limit
+                and review_fix_rounds < review_rounds_limit
+            ):
+                effective_limit += 1
+
+            if current_round.passed or fix_attempt >= effective_limit:
                 break
 
             # A failure seen in two rounds in a row is stuck. A stuck code failure gets one
@@ -1547,7 +1581,7 @@ async def run_build(
                     ", ".join(f"{s.check_name} [{s.kind}]" for s in stuck),
                 )
                 publish(
-                    "stage", "fix", "failed", round=fix_attempt + 1, max_rounds=rounds_limit,
+                    "stage", "fix", "failed", round=fix_attempt + 1, max_rounds=effective_limit,
                     error="stuck: " + "; ".join(s.fingerprint for s in stuck)[:600],
                 )
                 break
@@ -1557,16 +1591,18 @@ async def run_build(
             escalate_now = (
                 fixer_escalation_available(active_router)
                 and not escalated
-                and (last_chance or fix_attempt + 1 == rounds_limit)
+                and (last_chance or fix_attempt + 1 == effective_limit)
             )
 
             fix_attempt += 1
+            if has_review_failure:
+                review_fix_rounds += 1
             fix_started = time.monotonic()
             failing_names = ", ".join(c.name for c in current_round.checks if not c.passed)
             logger.info(
                 "[fix] Round %d/%d: fixing [%s]%s...",
                 fix_attempt,
-                rounds_limit,
+                effective_limit,
                 failing_names,
                 " (escalated one tier up)" if escalate_now else "",
             )
@@ -1583,7 +1619,7 @@ async def run_build(
                 "fix",
                 "running",
                 round=fix_attempt,
-                max_rounds=rounds_limit,
+                max_rounds=effective_limit,
                 failing=[c.name for c in current_round.checks if not c.passed],
                 model=cur_fixer,
             )
@@ -1606,7 +1642,13 @@ async def run_build(
                 # A round that returns no usable patch should not end a long run while rounds
                 # remain: move on to the next round (the next fixer in the rotation, or the
                 # same one again) and tell it what went wrong.
-                if fix_attempt >= rounds_limit:
+                if (
+                    has_review_failure
+                    and fix_attempt >= effective_limit
+                    and review_fix_rounds < review_rounds_limit
+                ):
+                    effective_limit += 1
+                elif fix_attempt >= effective_limit:
                     raise
                 next_fixer = fixer_model_for_round(active_router, fix_attempt + 1)
                 reason = (
@@ -1616,21 +1658,21 @@ async def run_build(
                 logger.warning(
                     "[fix] Round %d/%d (%s) failed (%s); %s for round %d/%d.",
                     fix_attempt,
-                    rounds_limit,
+                    effective_limit,
                     cur_fixer,
                     reason,
                     f"rotating to {next_fixer}"
                     if next_fixer != cur_fixer
                     else f"retrying {next_fixer}",
                     fix_attempt + 1,
-                    rounds_limit,
+                    effective_limit,
                 )
                 publish(
                     "stage",
                     "fix",
                     "failed",
                     round=fix_attempt,
-                    max_rounds=rounds_limit,
+                    max_rounds=effective_limit,
                     model=cur_fixer,
                     error=reason,
                 )
@@ -1679,14 +1721,14 @@ async def run_build(
             tracked_files.difference_update(safe_deletes)
             diag_line = patch.diagnosis.splitlines()[0][:120] if patch.diagnosis else ""
             run_ledger.note(
-                f"Fix round {fix_attempt}/{rounds_limit} ({cur_fixer}): "
+                f"Fix round {fix_attempt}/{effective_limit} ({cur_fixer}): "
                 f"{diag_line or 'no diagnosis'}"
             )
             if patch_lacks_evidence(patch):
                 logger.warning(
                     "[fix] Round %d/%d patched without naming a root cause and its evidence",
                     fix_attempt,
-                    rounds_limit,
+                    effective_limit,
                 )
                 run_ledger.note(
                     f"Fix round {fix_attempt} gave no root cause/evidence for its patch"
@@ -1699,7 +1741,7 @@ async def run_build(
             logger.info(
                 "[fix] Round %d/%d done in %s — updated %d file(s)%s",
                 fix_attempt,
-                rounds_limit,
+                effective_limit,
                 _fmt_elapsed(fix_started),
                 len(updated),
                 f" — {diag_line}" if diag_line else "",
@@ -1709,7 +1751,7 @@ async def run_build(
                 "fix",
                 "passed",
                 round=fix_attempt,
-                max_rounds=rounds_limit,
+                max_rounds=effective_limit,
                 updated=updated[:50],
                 diagnosis=patch.diagnosis[:1500],
             )
@@ -1727,6 +1769,11 @@ async def run_build(
                 stack_detected=stack_detected,
                 checks=checks,
             )
+            if active_sup_check is not None and not current_round.passed:
+                # A review-directed fix can break automated checks. Keep the review request
+                # attached so the fixer can recover both the check failure and review finding,
+                # including when product history is disabled and there is nothing to revert.
+                current_round.checks.append(active_sup_check)
             rounds.append(current_round)
             _log_verification_round(current_round, time.monotonic() - verify_started)
 
@@ -1742,7 +1789,7 @@ async def run_build(
                     "[fix] Round %d/%d made things worse (%d -> %d failing checks); "
                     "reverted the product to the previous round.",
                     fix_attempt,
-                    rounds_limit,
+                    effective_limit,
                     before_failing,
                     after_failing,
                 )
@@ -1757,7 +1804,7 @@ async def run_build(
                     f"{after_failing} failing checks) and was reverted; take a different approach."
                 )
                 publish(
-                    "stage", "fix", "failed", round=fix_attempt, max_rounds=rounds_limit,
+                    "stage", "fix", "failed", round=fix_attempt, max_rounds=effective_limit,
                     error=f"reverted: {before_failing} -> {after_failing} failing checks",
                 )
                 round_num += 1
@@ -1772,6 +1819,13 @@ async def run_build(
                 )
                 rounds.append(current_round)
                 _log_verification_round(current_round, time.monotonic() - verify_started)
+                if (
+                    active_sup_check is not None
+                    and current_round.passed
+                    and review_sha is not None
+                    and product_repo.head() == review_sha
+                ):
+                    pending_sup_check = active_sup_check
             elif round_sha is not None:
                 last_good_sha = round_sha
                 last_good_round = current_round

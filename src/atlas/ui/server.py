@@ -84,6 +84,17 @@ def _index_html() -> bytes:
     return resources.files("atlas.ui").joinpath("static/index.html").read_bytes()
 
 
+# Brand images: the masthead lockup (crest + LUNGISI wordmark) and the crest-only favicon.
+_STATIC_PNGS = {
+    "/static/lungisi-logo.png": "lungisi-logo.png",
+    "/static/lungisi-mark.png": "lungisi-mark.png",
+}
+
+
+def _static_png(name: str) -> bytes:
+    return resources.files("atlas.ui").joinpath(f"static/{name}").read_bytes()
+
+
 def _announce(message: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] [ui] {message}", file=sys.stderr, flush=True)
 
@@ -279,6 +290,8 @@ def _make_handler(ui: WorkflowUIServer) -> type[BaseHTTPRequestHandler]:
             path = parts.path
             if path in ("/", "/index.html"):
                 self._send(200, _index_html(), "text/html; charset=utf-8")
+            elif path in _STATIC_PNGS:
+                self._send(200, _static_png(_STATIC_PNGS[path]), "image/png")
             elif path == "/api/info":
                 self._json(
                     {

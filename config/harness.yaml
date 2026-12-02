@@ -98,7 +98,7 @@ backends:
         type: harness
         provider: antigravity
         model: gemini-4-neon-high
-        timeout_seconds: 300
+        timeout_seconds: 420
         fallback: router
         router_model: openrouter/google/gemini-4-neon
         # Or set `type: openrouter` + `model: openrouter/google/gemini-4-neon` directly.
@@ -258,6 +258,7 @@ limits:
     researcher: 24000
     judge: 16000
     e2e: 32000
+    supervisor: 24000
     builder: 32000
     fixer: 48000
     skill_outline: 8000
@@ -268,6 +269,7 @@ limits:
     researcher: 240
     judge: 300
     e2e: 300
+    supervisor: 300
     builder: 900                      # fallback timeout for builder and offload targets
     fixer: 420
     skill_outline: 180
@@ -276,6 +278,7 @@ limits:
   attempts_per_model: 2
   repair_attempts: 1
   max_fix_rounds: 3
+  max_review_fix_rounds: 2
   verify_timeout_seconds: 180
   max_total_tokens: null
   max_cost_usd: 2.0

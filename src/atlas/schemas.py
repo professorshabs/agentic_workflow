@@ -276,6 +276,8 @@ class Review(StrictModel):
     # Minor findings never reopen the fix loop; they are listed in the report instead.
     deferred_minors: list[str] = Field(default_factory=list)
     declined_to_judge: list[str] = Field(default_factory=list)
+    # Reviewers that errored (`name: ErrorType: message`); the verdict rests on the others.
+    reviewer_failures: list[str] = Field(default_factory=list)
 
 
 class GeneratedFile(StrictModel):

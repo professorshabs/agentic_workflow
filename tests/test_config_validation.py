@@ -28,6 +28,7 @@ CASES: list[tuple[str, Any, str]] = [
     ("limits.attempts_per_model", 0, "attempts_per_model must be >= 1"),
     ("limits.repair_attempts", -1, "repair_attempts must be >= 0"),
     ("limits.max_fix_rounds", -1, "max_fix_rounds must be >= 0"),
+    ("limits.max_review_fix_rounds", -1, "max_review_fix_rounds must be >= 0"),
     ("limits.verify_timeout_seconds", 0, "verify_timeout_seconds must be > 0"),
     ("limits.max_total_tokens", 0, "max_total_tokens must be >= 1"),
     ("limits.max_cost_usd", 0, "max_cost_usd must be > 0"),

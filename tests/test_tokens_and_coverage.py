@@ -175,6 +175,53 @@ def test_shipped_config_enables_role_limits_and_coverage():
     assert router.require_requirement_tests is True
 
 
+def test_shipped_configs_give_supervisor_reasoning_token_and_timeout_headroom():
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("config/harness.yaml", "config/models.yaml"):
+        router = ModelRouter(root / rel)
+        assert router.max_tokens_for("supervisor") >= 24000, rel
+        assert router.timeout_for("supervisor") >= 300, rel
+
+    harness = ModelRouter(root / "config" / "harness.yaml")
+    neon = next(r for r in harness.supervisor_reviewers() if r.get("name") == "neon")
+    assert int(neon["timeout_seconds"]) >= 420
+
+
+def test_supervisor_role_inherits_judge_or_researcher_limits_when_omitted(tmp_path):
+    cfg1 = tmp_path / "judge_only.yaml"
+    cfg1.write_text(
+        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
+        "  timeout_seconds: 90\n  max_tokens_by_role:\n    judge: 16000\n"
+        "  timeout_seconds_by_role:\n    judge: 300\n",
+        encoding="utf-8",
+    )
+    r1 = ModelRouter(cfg1)
+    assert r1.max_tokens_for("supervisor") == 16000
+    assert r1.timeout_for("supervisor") == 300.0
+
+    cfg2 = tmp_path / "researcher_only.yaml"
+    cfg2.write_text(
+        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
+        "  timeout_seconds: 90\n  max_tokens_by_role:\n    researcher: 24000\n"
+        "  timeout_seconds_by_role:\n    researcher: 240\n",
+        encoding="utf-8",
+    )
+    r2 = ModelRouter(cfg2)
+    assert r2.max_tokens_for("supervisor") == 24000
+    assert r2.timeout_for("supervisor") == 240.0
+
+    cfg3 = tmp_path / "explicit.yaml"
+    cfg3.write_text(
+        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
+        "  timeout_seconds: 90\n  max_tokens_by_role:\n    judge: 16000\n    supervisor: 28000\n"
+        "  timeout_seconds_by_role:\n    judge: 300\n    supervisor: 360\n",
+        encoding="utf-8",
+    )
+    r3 = ModelRouter(cfg3)
+    assert r3.max_tokens_for("supervisor") == 28000
+    assert r3.timeout_for("supervisor") == 360.0
+
+
 # ---------------------------------------------------------------- ledger
 
 

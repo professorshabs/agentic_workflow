@@ -363,6 +363,32 @@ def test_workspace_guards_reject_symlink_escape_and_git_escape(tmp_path):
         snapshot_file_hashes(app_dir)
 
 
+def test_find_git_changes_outside_app_ignores_usage_ledger_only(tmp_path):
+    repo = tmp_path / "repo"
+    app_dir = repo / "app" / "demo"
+    app_dir.mkdir(parents=True)
+    (repo / "usage").mkdir()
+    (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r1"}\n', encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    git("add", "usage/ledger.jsonl")
+    git("commit", "-m", "init")
+
+    before_git = snapshot_git_status(app_dir)
+    # Concurrent usage telemetry updates outside app_dir must not trip the escape guard.
+    (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r2"}\n', encoding="utf-8")
+    assert find_git_changes_outside_app(app_dir, before_git) == []
+
+    # Other outside-app modifications in the repo are still caught.
+    (repo / "src_leak.py").write_text("leak\n", encoding="utf-8")
+    assert find_git_changes_outside_app(app_dir, before_git) == ["src_leak.py"]
+
+
 def test_honest_telemetry_tracks_unpriced_auth_mode_and_run_metadata():
     summary = summarize_usage(
         [

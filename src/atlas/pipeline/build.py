@@ -927,18 +927,52 @@ async def supervise_app(
         )
 
     outcomes = await asyncio.gather(*(_run_one(r) for r in reviewers), return_exceptions=True)
-    failed = [
-        f"{rcfg.get('name', 'supervisor')}: {type(out).__name__}: {out}"
+    # A spent token/cost budget or a cancellation still stops the run. Any other reviewer
+    # error (timeout, truncated output, bad JSON after repairs) is survivable while at least
+    # one reviewer returned a verdict: the run continues on that verdict and records the gap.
+    for out in outcomes:
+        if isinstance(out, TokenBudgetExceededError) or (
+            isinstance(out, BaseException) and not isinstance(out, Exception)
+        ):
+            raise out
+    failures = [
+        (str(rcfg.get("name", "supervisor")), out)
         for rcfg, out in zip(reviewers, outcomes, strict=True)
         if isinstance(out, BaseException)
     ]
-    if failed:
+    failed = [f"{name}: {type(exc).__name__}: {exc}" for name, exc in failures]
+    verdicts = [out for out in outcomes if isinstance(out, ReviewerVerdict)]
+    if not verdicts:
         raise RuntimeError(
             f"Supervisor review failed for {len(failed)} of {len(reviewers)} reviewer(s): "
             + " | ".join(failed)
         )
-    verdicts = [out for out in outcomes if isinstance(out, ReviewerVerdict)]
-    return merge_supervisor_reviews(verdicts, mode=mode)
+    review = merge_supervisor_reviews(verdicts, mode=mode)
+    if not failures:
+        return review
+    survivors = ", ".join(v.reviewer for v in verdicts)
+    for name, exc in failures:
+        publish(
+            "reviewer",
+            "supervisor",
+            "failed",
+            reviewer=name,
+            approved=None,
+            issues=[],
+            summary="",
+            error=f"{type(exc).__name__}: {exc}"[:800],
+        )
+    logger.warning(
+        "[supervisor] %d of %d reviewer(s) failed; continuing on the verdict from %s: %s",
+        len(failures),
+        len(reviewers),
+        survivors,
+        " | ".join(failed),
+    )
+    gap = "; ".join(f"[{name}: FAILED, verdict rests on {survivors}]" for name, _ in failures)
+    return review.model_copy(
+        update={"reviewer_failures": failed, "summary": f"{review.summary} | {gap}"}
+    )
 
 
 _PLAN_FILE = "PLAN.md"

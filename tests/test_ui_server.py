@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import logging
+import struct
 import time
 
 import pytest
@@ -276,3 +277,32 @@ def test_publish_reaches_an_attached_live_ui(monkeypatch):
 def test_latest_run_dir_reports_missing_runs_directory(tmp_path):
     with pytest.raises(FileNotFoundError, match="Runs directory not found"):
         latest_run_dir(tmp_path / "missing")
+
+
+def test_lungisi_logo_is_served_and_referenced_in_masthead(server):
+    resp, html = _get(server, "/")
+    assert resp.status == 200
+    assert b'src="/static/lungisi-logo.png"' in html
+    assert b'alt="Lungisi"' in html
+
+    logo_resp, logo_bytes = _get(server, "/static/lungisi-logo.png")
+    assert logo_resp.status == 200
+    assert logo_resp.getheader("Content-Type") == "image/png"
+    assert logo_resp.getheader("X-Content-Type-Options") == "nosniff"
+    assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    # Horizontal lockup so the LUNGISI wordmark stays legible: wide, and >= 2x the 72px CSS height.
+    width, height = struct.unpack(">II", logo_bytes[16:24])
+    assert width >= 3 * height and height >= 144
+
+    assert b'rel="icon" type="image/png" href="/static/lungisi-mark.png"' in html
+    mark_resp, mark_bytes = _get(server, "/static/lungisi-mark.png")
+    assert mark_resp.status == 200
+    assert mark_resp.getheader("Content-Type") == "image/png"
+    assert mark_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", mark_bytes[16:24]) == (192, 192)
+
+    for static_path in ("/static/lungisi-logo.png", "/static/lungisi-mark.png"):
+        bad_resp, _ = _get(server, static_path, {"Host": "evil.example"})
+        assert bad_resp.status == 403
+    missing_resp, _ = _get(server, "/static/../server.py")
+    assert missing_resp.status == 404

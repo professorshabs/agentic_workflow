@@ -827,7 +827,9 @@ class LocalOpenAIAdapter:
         app_dir.mkdir(parents=True, exist_ok=True)
         resolved_app_dir = app_dir.resolve()
         before_hashes = snapshot_file_hashes(resolved_app_dir)
-        before_git = snapshot_git_status(resolved_app_dir)
+        # When allow_shell=False, every write goes through in-process path-jailed file tools,
+        # so diffing the parent repo's git status would only catch unrelated concurrent edits.
+        before_git = snapshot_git_status(resolved_app_dir) if allow_shell else None
         protected_lower = _normalize_protected_set(before_hashes, protected_files)
 
         shell_hint = ", `run_command`" if allow_shell else ""

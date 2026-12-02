@@ -712,3 +712,85 @@ async def test_local_openai_adapter_blocks_modification_of_preseeded_and_protect
     assert res.created_files == ["index.html"]
     assert res.modified_files == []
     assert all("pre-seeded read-only file" in out for out in tool_outputs[:4])
+
+
+async def test_local_openai_allow_shell_false_ignores_concurrent_parent_repo_edits(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    app_dir = repo / "app" / "demo"
+    app_dir.mkdir(parents=True)
+    (repo / "usage").mkdir()
+    (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r0"}\n', encoding="utf-8")
+    (repo / "README.md").write_text("# Root\n", encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Tester")
+    git("config", "user.email", "tester@example.com")
+    git("add", "README.md", "usage/ledger.jsonl")
+    git("commit", "-m", "init")
+
+    u = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+    step = 0
+
+    def make_handler(outside_filename: str):
+        nonlocal step
+        step = 0
+
+        def handler(_path: str, _payload: dict[str, Any]):
+            nonlocal step
+            step += 1
+            if step == 1:
+                # Simulate unrelated concurrent work in the enclosing repo during the build.
+                (repo / outside_filename).write_text("concurrent edit\n", encoding="utf-8")
+                (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r1"}\n', encoding="utf-8")
+                return (
+                    200,
+                    "text/event-stream",
+                    _sse_tool_turn(
+                        "c1",
+                        "write_file",
+                        json.dumps({"path": "app.py", "content": "print('ok')\n"}),
+                        usage=u,
+                    ),
+                )
+            return 200, "text/event-stream", _sse_text_turn("Done.", usage=u)
+
+        return handler
+
+    # With allow_shell=False, writes are path-jailed in-process so parent-repo edits stay ignored.
+    base_url, srv, thread = _start_mock_openai_server(make_handler("concurrent_edit.txt"))
+    try:
+        build, _ = await LocalOpenAIAdapter().run_workspace_task(
+            candidate=_candidate(base_url),
+            prompt_text="Build app.py.",
+            app_dir=app_dir,
+            allow_shell=False,
+            stall_seconds=None,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert build.created_files == ["app.py"]
+
+    # With allow_shell=True, parent-repo modifications outside app_dir are still flagged.
+    base_url2, srv2, thread2 = _start_mock_openai_server(make_handler("escaped_shell.txt"))
+    try:
+        with pytest.raises(HarnessError, match="Local builder modified files outside"):
+            await LocalOpenAIAdapter().run_workspace_task(
+                candidate=_candidate(base_url2),
+                prompt_text="Build app.py.",
+                app_dir=app_dir,
+                allow_shell=True,
+                sandbox=False,
+                stall_seconds=None,
+            )
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        thread2.join(timeout=2.0)

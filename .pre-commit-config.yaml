@@ -23,26 +23,26 @@ repos:
         files: ^(answers\.json|\.env)$
       - id: ruff-check
         name: ruff check
-        entry: ruff check --fix --force-exclude
+        entry: sh -c 'if [ -x .venv/bin/ruff ]; then exec .venv/bin/ruff check --fix --force-exclude "$@"; else exec ruff check --fix --force-exclude "$@"; fi' --
         language: system
         types: [python]
       # Manual until the one-off `ruff format .` commit lands (56 files would change today);
       # then delete the `stages` line so every commit is formatted.
       - id: ruff-format
         name: ruff format
-        entry: ruff format --force-exclude
+        entry: sh -c 'if [ -x .venv/bin/ruff ]; then exec .venv/bin/ruff format --force-exclude "$@"; else exec ruff format --force-exclude "$@"; fi' --
         language: system
         types: [python]
         stages: [manual]
       - id: mypy
         name: mypy src/
-        entry: mypy src/ --ignore-missing-imports
+        entry: sh -c 'if [ -x .venv/bin/mypy ]; then exec .venv/bin/mypy src/ --ignore-missing-imports; else exec mypy src/ --ignore-missing-imports; fi'
         language: system
         pass_filenames: false
         stages: [pre-push]
       - id: pytest
         name: pytest (offline suite)
-        entry: python -m pytest -q -p no:cacheprovider
+        entry: sh -c 'if [ -x .venv/bin/python ]; then exec .venv/bin/python -m pytest -q -p no:cacheprovider; elif command -v python >/dev/null 2>&1; then exec python -m pytest -q -p no:cacheprovider; else exec python3 -m pytest -q -p no:cacheprovider; fi'
         language: system
         pass_filenames: false
         stages: [pre-push]

@@ -18,8 +18,8 @@ repos:
     hooks:
       - id: no-local-answers-or-env
         name: keep answers.json and .env out of git
-        entry: "answers.json and .env hold personal data or keys; keep them local"
-        language: fail
+        entry: sh -c 'bad=""; for f in "$@"; do if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then bad="$bad $f"; fi; done; if [ -n "$bad" ]; then echo "answers.json and .env hold personal data or keys; keep them local:$bad" >&2; exit 1; fi' --
+        language: system
         files: ^(answers\.json|\.env)$
       - id: ruff-check
         name: ruff check
@@ -42,7 +42,7 @@ repos:
         stages: [pre-push]
       - id: pytest
         name: pytest (offline suite)
-        entry: sh -c 'if [ -x .venv/bin/python ]; then exec .venv/bin/python -m pytest -q -p no:cacheprovider; elif command -v python >/dev/null 2>&1; then exec python -m pytest -q -p no:cacheprovider; else exec python3 -m pytest -q -p no:cacheprovider; fi'
+        entry: sh -c 'unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy; if [ -x .venv/bin/python ]; then exec .venv/bin/python -m pytest -q -p no:cacheprovider; elif command -v python >/dev/null 2>&1; then exec python -m pytest -q -p no:cacheprovider; else exec python3 -m pytest -q -p no:cacheprovider; fi'
         language: system
         pass_filenames: false
         stages: [pre-push]

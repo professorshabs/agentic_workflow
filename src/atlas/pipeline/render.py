@@ -392,6 +392,14 @@ def render_run_report(
                 )
         else:
             lines.append(f"- **Summary:** {supervisor_review.summary}")
+        if supervisor_review.reviewer_failures:
+            lines.extend([
+                "",
+                "**Reviewer failures.** These reviewers errored, so the verdict rests on the "
+                "reviewers above:",
+                "",
+            ])
+            lines.extend(f"- {item}" for item in supervisor_review.reviewer_failures)
         if supervisor_review.issues:
             lines.extend(["", "### Issues", ""])
             lines.extend(f"- {item}" for item in supervisor_review.issues)

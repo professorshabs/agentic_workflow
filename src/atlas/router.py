@@ -509,6 +509,8 @@ class ModelRouter:
             raise ValueError("limits.repair_attempts must be >= 0")
         if int(limits.get("max_fix_rounds", 3)) < 0:
             raise ValueError("limits.max_fix_rounds must be >= 0")
+        if int(limits.get("max_review_fix_rounds", 2)) < 0:
+            raise ValueError("limits.max_review_fix_rounds must be >= 0")
         if float(limits.get("verify_timeout_seconds", 180)) <= 0:
             raise ValueError("limits.verify_timeout_seconds must be > 0")
         max_total_tokens = limits.get("max_total_tokens")
@@ -768,6 +770,10 @@ class ModelRouter:
         return int(self.cfg["limits"].get("max_fix_rounds", 3))
 
     @property
+    def max_review_fix_rounds(self) -> int:
+        return int(self.cfg["limits"].get("max_review_fix_rounds", 2))
+
+    @property
     def verify_timeout_seconds(self) -> float:
         return float(self.cfg["limits"].get("verify_timeout_seconds", 180))
 
@@ -833,6 +839,10 @@ class ModelRouter:
             for fallback_role in ("builder", "fixer", "judge", "researcher"):
                 if fallback_role in by_role:
                     return int(by_role[fallback_role])
+        if role == "supervisor":
+            for fallback_role in ("judge", "researcher", "builder"):
+                if fallback_role in by_role:
+                    return int(by_role[fallback_role])
         return int(self.cfg["limits"]["max_tokens"])
 
     def timeout_for(self, role: str | None) -> float:
@@ -842,6 +852,10 @@ class ModelRouter:
             return float(by_role[role])
         if role == "e2e":
             for fallback_role in ("fixer", "judge", "researcher"):
+                if fallback_role in by_role:
+                    return float(by_role[fallback_role])
+        if role == "supervisor":
+            for fallback_role in ("judge", "researcher", "fixer"):
                 if fallback_role in by_role:
                     return float(by_role[fallback_role])
         return float(self.cfg["limits"].get("timeout_seconds", 90))

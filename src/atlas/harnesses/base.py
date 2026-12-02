@@ -195,6 +195,9 @@ def snapshot_git_status(path: Path) -> tuple[Path, set[str]] | None:
         return None
 
 
+_IGNORED_OUTSIDE_APP_PATHS: frozenset[str] = frozenset({"usage/ledger.jsonl"})
+
+
 def find_git_changes_outside_app(app_dir: Path, before: tuple[Path, set[str]] | None) -> list[str]:
     """Return newly dirty git status paths outside `app_dir` after a workspace run."""
     if before is None:
@@ -214,7 +217,10 @@ def find_git_changes_outside_app(app_dir: Path, before: tuple[Path, set[str]] | 
         raw_path = line[3:].strip()
         if " -> " in raw_path:
             raw_path = raw_path.split(" -> ", 1)[1].strip()
-        candidate = (root / raw_path.strip('"')).resolve()
+        cleaned = raw_path.strip('"').replace("\\", "/")
+        if cleaned in _IGNORED_OUTSIDE_APP_PATHS:
+            continue
+        candidate = (root / cleaned).resolve()
         if candidate != app_resolved and app_resolved not in candidate.parents:
             escaped.append(raw_path)
     return escaped

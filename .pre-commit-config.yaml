@@ -42,7 +42,7 @@ repos:
         stages: [pre-push]
       - id: pytest
         name: pytest (offline suite)
-        entry: sh -c 'unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy; if [ -x .venv/bin/python ]; then exec .venv/bin/python -m pytest -q -p no:cacheprovider; elif command -v python >/dev/null 2>&1; then exec python -m pytest -q -p no:cacheprovider; else exec python3 -m pytest -q -p no:cacheprovider; fi'
+        entry: sh -c 'export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"; export no_proxy="$NO_PROXY"; if [ -x .venv/bin/python ]; then exec .venv/bin/python -m pytest -q -p no:cacheprovider; elif command -v python >/dev/null 2>&1; then exec python -m pytest -q -p no:cacheprovider; else exec python3 -m pytest -q -p no:cacheprovider; fi'
         language: system
         pass_filenames: false
         stages: [pre-push]

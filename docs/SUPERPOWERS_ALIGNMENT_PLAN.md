@@ -1,5 +1,7 @@
 # Atlas (`Lungisi`) × Superpowers: Build, Test, Deploy & Core Skills Plan
 
+> **History (2026-12-03).** Most of this plan targeted the spec-to-app pipeline (E2E red check, fix loop, graded reviews, deploy-check, run ledger), which was removed. The working rules it introduced live on in [AGENTS.md](../AGENTS.md). Kept as a record.
+
 > **Status:** All decisions locked · Phases 0–1 implemented & verified on branch `fix/phase-0-1-review-and-ci` (see Implementation status) · 2026-11-30.
 > **Compared:** [`obra/superpowers`](https://github.com/obra/superpowers) v7.0.2 (`22f0b46`, 2026-11-03) against Atlas `main` at `2c4a6a5` + `c69996a` (ADR 0002, `knowledge.py`, TUI changes, Lungisi logo, Phase 0–1 gates).
 > **Related:** [Architecture](../ARCHITECTURE.md) · [Harness Plan](HARNESS_PLAN.md) · [Interactive CLI Plan](INTERACTIVE_CLI_PLAN.md) · [Testing & Deploying](TESTING_AND_DEPLOYING.md)

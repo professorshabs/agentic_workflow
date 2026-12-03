@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import contextlib
 import json
 import logging
 import sys
@@ -11,8 +10,6 @@ from typing import Any
 from dotenv import load_dotenv
 
 from atlas import __version__
-from atlas.changes import changed_specs
-from atlas.deploy_check import run_deploy_check
 from atlas.harnesses import run_doctor
 from atlas.local_bootstrap import ensure_local_brain, stop_local_brain
 from atlas.local_models import (
@@ -21,18 +18,7 @@ from atlas.local_models import (
     local_resolution_kwargs,
     resolve_local_model,
 )
-from atlas.pipeline.build import default_app_dir
-from atlas.pipeline.clarify import load_answers_file
-from atlas.pipeline.verify import (
-    check_e2e_tests,
-    check_product_contract,
-    check_requirement_coverage,
-    check_test_hygiene,
-    e2e_file_hashes,
-    verify_app,
-)
 from atlas.router import ModelRouter, resolve_chat_config
-from atlas.runner import _load_resumed_artifacts, run_build, run_plan
 from atlas.schemas import TokenUsageSummary
 from atlas.skill_gen import (
     build_preview,
@@ -54,21 +40,13 @@ from atlas.telemetry import (
     render_token_report_md,
     summarize_usage,
 )
+from atlas.verify import (
+    check_product_contract,
+    check_test_hygiene,
+    verify_app,
+)
 
 logger = logging.getLogger("atlas")
-
-
-def _live_ui(args: argparse.Namespace, enabled: bool) -> contextlib.AbstractContextManager[object]:
-    """The live workflow UI around a run, or a no-op context when it is off."""
-    if not enabled:
-        return contextlib.nullcontext()
-    from atlas.ui import LiveWorkflowUI
-
-    return LiveWorkflowUI(
-        port=args.ui_port,
-        open_browser=not args.no_open,
-        keep_open=bool(getattr(args, "ui_keep_open", False)),
-    )
 
 
 def _find_latest_run(runs_root: Path) -> Path:
@@ -107,40 +85,6 @@ def _add_ledger_args(p: argparse.ArgumentParser) -> None:
         help=f"append this run's token totals to a project ledger (default: {DEFAULT_LEDGER})",
     )
     p.add_argument("--no-ledger", action="store_true", help="do not write to the ledger")
-
-
-def _add_clarify_and_e2e_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--clarify",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="prompt interactively for researcher/spec clarifying questions (default: TTY auto)",
-    )
-    p.add_argument(
-        "--answers",
-        type=Path,
-        default=None,
-        help="JSON file mapping clarifying question text or 1-based index to answers",
-    )
-    p.add_argument(
-        "--e2e-tests",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="generate authoritative black-box E2E product tests before build",
-    )
-
-
-def _verify_app_dir(from_run: Path | None) -> Path:
-    """Product folder for `atlas verify`: the one the run built, else `app`."""
-    if from_run is not None:
-        try:
-            manifest = json.loads((from_run / "manifest.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = None
-        recorded = manifest.get("app_dir") if isinstance(manifest, dict) else None
-        if isinstance(recorded, str) and recorded.strip():
-            return Path(recorded)
-    return Path("app")
 
 
 async def _confirm_on_tty(message: str) -> bool:
@@ -184,7 +128,11 @@ def main() -> None:
         "--model",
         dest="chat_model",
         default=None,
-        help="chat driver (gemma, sonnet, opus, neon-medium, neon-high, or OpenRouter model)",
+        help=(
+            "chat driver (gemma, any Claude Code model like sonnet/opus/haiku/fable, "
+            "any AGY model like neon-medium/neon-high/carbon/hydrogen/orchestrator, "
+            "or OpenRouter model)"
+        ),
     )
     parser.add_argument(
         "--config",
@@ -209,7 +157,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=False)
 
     chat_parser = sub.add_parser(
-        "chat", help="start or resume an interactive DIY chat & spec-build session"
+        "chat", help="start or resume an interactive Lungisi (Atlas) CLI session"
     )
     chat_parser.add_argument("--model", dest="chat_model", default=None)
     chat_parser.add_argument("--config", type=Path, default=None)
@@ -219,153 +167,29 @@ def main() -> None:
     chat_parser.add_argument("--conversation", dest="conversation_id", default=None)
     chat_parser.add_argument("-p", "--prompt", dest="one_shot_prompt", default=None)
 
-    plan_parser = sub.add_parser("plan", help="specification -> research -> plan")
-    plan_parser.add_argument("spec", type=Path)
-    plan_parser.add_argument("--out", type=Path, default=Path("runs"))
-    plan_parser.add_argument("--config", type=Path, default=None)
-    plan_parser.add_argument("--verbose", action="store_true")
-    plan_parser.add_argument(
-        "-q", "--quiet", action="store_true", help="suppress step-by-step progress output"
-    )
-    _add_ledger_args(plan_parser)
-    _add_clarify_and_e2e_args(plan_parser)
-    plan_parser.add_argument(
-        "--ui",
-        action="store_true",
-        help="open the live workflow UI in your browser during planning",
-    )
-    plan_parser.add_argument(
-        "--ui-port", type=int, default=0, help="port for the workflow UI (default: any free)"
-    )
-    plan_parser.add_argument(
-        "--no-open",
-        action="store_true",
-        help="start the workflow UI but only print its URL instead of opening a browser",
-    )
-    plan_parser.add_argument(
-        "--ui-keep-open",
-        action="store_true",
-        help="keep the workflow UI server open after completion until Ctrl+C",
-    )
-
-    build_parser = sub.add_parser(
-        "build",
-        aliases=["run"],
-        help="specification -> (plan) -> build app -> test/verify -> token report",
-    )
-    build_parser.add_argument("spec", type=Path)
-    build_parser.add_argument(
-        "--app-dir",
-        type=Path,
-        default=None,
-        help="output directory for the built product (default: app/<spec-name>)",
-    )
-    build_parser.add_argument("--out", type=Path, default=Path("runs"))
-    build_parser.add_argument("--config", type=Path, default=None)
-    build_parser.add_argument("--skip-research", action="store_true")
-    build_parser.add_argument("--clean", action="store_true")
-    build_parser.add_argument("--max-fix-rounds", type=int, default=None)
-    build_parser.add_argument("--report-out", type=Path, default=None)
-    build_parser.add_argument(
-        "--local-model",
-        type=str,
-        default=None,
-        help="override explicit local model for workspace builder",
-    )
-    build_parser.add_argument(
-        "--no-local-start",
-        action="store_true",
-        help="skip automatic LM Studio / Ollama startup before building",
-    )
-    build_parser.add_argument(
-        "--from-run",
-        type=Path,
-        default=None,
-        help="reuse parsed spec, clarifications, plan, and E2E tests from an earlier run dir",
-    )
-    build_parser.add_argument("--verbose", action="store_true")
-    build_parser.add_argument(
-        "-q", "--quiet", action="store_true", help="suppress step-by-step progress output"
-    )
-    _add_ledger_args(build_parser)
-    _add_clarify_and_e2e_args(build_parser)
-    build_parser.add_argument(
-        "--ui",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="live workflow UI in your browser (default: on in an interactive terminal, "
-        "off in CI and pipes)",
-    )
-    build_parser.add_argument(
-        "--ui-port", type=int, default=0, help="port for the workflow UI (default: any free)"
-    )
-    build_parser.add_argument(
-        "--no-open",
-        action="store_true",
-        help="start the workflow UI but only print its URL instead of opening a browser",
-    )
-    build_parser.add_argument(
-        "--ui-keep-open",
-        action="store_true",
-        help="keep the workflow UI server open after completion until Ctrl+C",
-    )
-
-    ui_parser = sub.add_parser(
-        "ui", help="open the workflow UI for a past or running run (replay from runs/<run-id>)"
-    )
-    ui_parser.add_argument(
-        "run_dir", type=Path, nargs="?", default=None, help="run folder (default: newest)"
-    )
-    ui_parser.add_argument("--runs-root", type=Path, default=Path("runs"))
-    ui_parser.add_argument("--port", type=int, default=0)
-    ui_parser.add_argument("--no-open", action="store_true", help="only print the URL")
-
     verify_parser = sub.add_parser(
         "verify", help="detect stack and run test/lint/build verification checks"
     )
     verify_parser.add_argument(
         "--app-dir",
         type=Path,
-        default=None,
-        help="product folder to verify (default: the run's folder with --from-run, else app)",
+        default=Path("."),
+        help="project folder to verify (default: current directory)",
     )
     verify_parser.add_argument("--timeout", type=float, default=180.0)
     verify_parser.add_argument(
         "--product-contract",
         action="store_true",
-        help="also run the README/DEPLOYMENT/test-suite product contract check",
+        help="also run the README/test-suite standalone contract check",
     )
     verify_parser.add_argument(
         "--test-hygiene",
         action="store_true",
         help="also fail on skipped, empty or constant-only tests (`assert True`)",
     )
-    verify_parser.add_argument(
-        "--from-run",
-        type=Path,
-        default=None,
-        help="run folder whose spec.json and e2e_tests.json enforce coverage and E2E integrity",
-    )
     verify_parser.add_argument("--json", action="store_true")
 
-    deploy_parser = sub.add_parser(
-        "deploy-check",
-        help="check a product is safe to containerize: Dockerfile hygiene, secret scan, smoke run",
-    )
-    deploy_parser.add_argument("product_dir", type=Path, help="product folder, e.g. app/<spec>")
-    deploy_parser.add_argument(
-        "--build", action="store_true", help="also build the image and run it once (needs docker)"
-    )
-    deploy_parser.add_argument("--image", default=None, help="image name:tag to build")
-    deploy_parser.add_argument(
-        "--smoke-arg",
-        action="append",
-        default=None,
-        help="argument for the smoke run of a CLI image (repeatable; default: --help)",
-    )
-    deploy_parser.add_argument("--json", action="store_true")
-
-    tokens_parser = sub.add_parser("tokens", help="show token usage and cost for a run")
+    tokens_parser = sub.add_parser("tokens", help="show token usage and cost for a run or session")
     tokens_parser.add_argument("run_dir", type=Path, nargs="?", default=None)
     tokens_parser.add_argument("--runs-root", type=Path, default=Path("runs"))
     tokens_parser.add_argument("--json", action="store_true")
@@ -380,20 +204,9 @@ def main() -> None:
         help="show token usage for an interactive chat session UUID",
     )
 
-    changes_parser = sub.add_parser(
-        "changed-specs", help="list specs added or changed between two commits (used by CI)"
+    val_parser = sub.add_parser(
+        "validate-config", help="validate config/models.yaml or harness.yaml"
     )
-    changes_parser.add_argument("--before", required=True)
-    changes_parser.add_argument("--after", default="HEAD")
-    changes_parser.add_argument("--repo", type=Path, default=Path("."))
-
-    app_dir_parser = sub.add_parser(
-        "app-dir", help="print default output directory for a spec (app/<spec-name>)"
-    )
-    app_dir_parser.add_argument("spec", type=Path)
-    app_dir_parser.add_argument("--app-root", type=Path, default=Path("app"))
-
-    val_parser = sub.add_parser("validate-config", help="validate config/models.yaml")
     val_parser.add_argument("--config", type=Path, default=None)
 
     doctor_parser = sub.add_parser(
@@ -499,29 +312,9 @@ def main() -> None:
     _add_ledger_args(gen_skill_parser)
 
     args = parser.parse_args()
-    verbose = bool(getattr(args, "verbose", False))
-    quiet = bool(getattr(args, "quiet", False))
-    if verbose:
-        log_level = logging.DEBUG
-        log_format = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-    elif quiet:
-        log_level = logging.WARNING
-        log_format = "[%(asctime)s] %(levelname)s: %(message)s"
-    else:
-        log_level = logging.INFO
-        log_format = "[%(asctime)s] %(message)s"
-    logging.basicConfig(level=log_level, format=log_format, datefmt="%H:%M:%S")
-    logging.getLogger("atlas").setLevel(log_level)
-    for handler in logging.getLogger().handlers:
-        if getattr(handler, "_atlas_cli", False) or (
-            type(handler) is logging.StreamHandler
-            and getattr(handler, "stream", None) is sys.stderr
-        ):
-            handler._atlas_cli = True  # type: ignore[attr-defined]
-            handler.setLevel(log_level)
-            handler.setFormatter(logging.Formatter(log_format, datefmt="%H:%M:%S"))
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     # LiteLLM attaches StreamHandlers writing to sys.stdout; clear them so logs only go
-    # through root stderr, and mute third-party HTTP/LLM INFO chatter unless --verbose.
+    # through root stderr, and mute third-party HTTP/LLM INFO chatter.
     for name in (
         "LiteLLM",
         "LiteLLM Router",
@@ -536,19 +329,7 @@ def main() -> None:
         if name.lower().startswith("litellm"):
             third_party.handlers.clear()
             third_party.propagate = True
-        third_party.setLevel(logging.DEBUG if verbose else logging.WARNING)
-
-    show_ui = False
-    if args.cmd in ("build", "run"):
-        from atlas.ui import ui_enabled
-
-        show_ui = ui_enabled(args.ui)
-    elif args.cmd == "plan":
-        show_ui = bool(args.ui)
-    if show_ui and quiet:
-        # The terminal stays quiet (its handler is at WARNING); the browser log still
-        # needs the INFO progress lines.
-        logging.getLogger("atlas").setLevel(logging.INFO)
+        third_party.setLevel(logging.WARNING)
 
     try:
         has_chat_flags = bool(
@@ -656,137 +437,12 @@ def main() -> None:
                     query_txt, kcfg, scope=args.scope, limit=args.limit
                 )
                 print(format_brain_results(bres))
-        elif args.cmd == "plan":
-            interactive_clarify = (
-                sys.stdin.isatty() if args.clarify is None else bool(args.clarify)
-            )
-            clarification_answers = load_answers_file(args.answers) if args.answers else None
-            # The summary prints inside the block so `--ui-keep-open` shows it before waiting.
-            with _live_ui(args, show_ui):
-                out = asyncio.run(
-                    run_plan(
-                        args.spec,
-                        args.out,
-                        args.config,
-                        ledger_path=None if args.no_ledger else args.ledger,
-                        interactive_clarify=interactive_clarify,
-                        clarification_answers=clarification_answers,
-                        generate_e2e=args.e2e_tests,
-                    )
-                )
-                summary = _load_token_summary(out)
-                print(f"Plan written to {out / 'plan.md'}")
-                print(
-                    f"Tokens: {summary.total_tokens} total "
-                    f"(prompt={summary.prompt_tokens}, completion={summary.completion_tokens}, "
-                    f"calls={summary.total_calls})"
-                )
-        elif args.cmd in ("build", "run"):
-            app_dir = (
-                args.app_dir if args.app_dir is not None else default_app_dir(args.spec)
-            )
-            interactive_clarify = (
-                sys.stdin.isatty() if args.clarify is None else bool(args.clarify)
-            )
-            clarification_answers = load_answers_file(args.answers) if args.answers else None
-            if (
-                sys.stdin.isatty()
-                and sys.stdout.isatty()
-                and not getattr(args, "no_local_start", False)
-            ):
-                try:
-                    boot_router = ModelRouter(args.config)
-                    bcfg = boot_router.backend_for("builder")
-                    lb_cfg = boot_router.chat_config().get("local_bootstrap") or {}
-                    lb_enabled = (
-                        bool(lb_cfg.get("enabled", True))
-                        if isinstance(lb_cfg, dict)
-                        else True
-                    )
-                    if bcfg.get("type") == "local_harness" and lb_enabled:
-                        asyncio.run(
-                            ensure_local_brain(
-                                bcfg,
-                                lb_cfg if isinstance(lb_cfg, dict) else None,
-                                on_status=lambda m: print(m, file=sys.stderr),
-                                confirm_unload_fn=_confirm_on_tty,
-                            )
-                        )
-                except Exception as exc:
-                    logger.debug("Local bootstrap preflight skipped: %s", exc)
-            with _live_ui(args, show_ui):
-                out = asyncio.run(
-                    run_build(
-                        args.spec,
-                        args.out,
-                        app_dir,
-                        config_path=args.config,
-                        skip_research=args.skip_research,
-                        clean_app_dir=args.clean,
-                        max_fix_rounds=args.max_fix_rounds,
-                        report_out=args.report_out,
-                        ledger_path=None if args.no_ledger else args.ledger,
-                        local_model=args.local_model,
-                        interactive_clarify=interactive_clarify,
-                        clarification_answers=clarification_answers,
-                        generate_e2e=args.e2e_tests,
-                        from_run=args.from_run,
-                    )
-                )
-                manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-                summary = _load_token_summary(out)
-                print(f"Build status: {manifest['status']}")
-                print(f"Product written to {app_dir}")
-                print(f"Report written to {out / 'report.md'}")
-                print(
-                    f"Tokens: {summary.total_tokens} total "
-                    f"(prompt={summary.prompt_tokens}, completion={summary.completion_tokens}, "
-                    f"calls={summary.total_calls})"
-                )
-            if manifest.get("status") != "verified":
-                sys.exit(1)
-        elif args.cmd == "ui":
-            from atlas.ui import serve_replay
-            from atlas.ui.server import latest_run_dir
-
-            run_dir = args.run_dir if args.run_dir is not None else latest_run_dir(args.runs_root)
-            if not run_dir.is_dir():
-                raise FileNotFoundError(f"Run folder not found: {run_dir}")
-            serve_replay(run_dir, port=args.port, open_browser=not args.no_open)
         elif args.cmd == "verify":
-            if args.app_dir is None:
-                args.app_dir = _verify_app_dir(args.from_run)
-            resumed = _load_resumed_artifacts(args.from_run) if args.from_run is not None else None
-            protected = (
-                sorted(e2e_file_hashes(resumed[4].files))
-                if resumed is not None and resumed[4] is not None
-                else None
-            )
-            if protected:
-                stack, checks = asyncio.run(
-                    verify_app(args.app_dir, timeout_seconds=args.timeout, lint_exclude=protected)
-                )
-            else:
-                stack, checks = asyncio.run(verify_app(args.app_dir, timeout_seconds=args.timeout))
-            if resumed is not None:
-                spec, _, _, _, e2e_suite = resumed
-                functional_ids = [r.id for r in spec.requirements if r.kind == "functional"]
-                if functional_ids:
-                    checks.append(check_requirement_coverage(args.app_dir, functional_ids))
-                if e2e_suite is not None:
-                    checks.append(
-                        check_e2e_tests(
-                            args.app_dir,
-                            [f.path for f in e2e_suite.files],
-                            verifiable=e2e_suite.verifiable,
-                            unverifiable_reason=e2e_suite.unverifiable_reason,
-                            expected_hashes=e2e_file_hashes(e2e_suite.files),
-                        )
-                    )
+            stack, checks = asyncio.run(verify_app(args.app_dir, timeout_seconds=args.timeout))
             if args.product_contract:
                 checks.append(check_product_contract(args.app_dir))
             if args.test_hygiene:
-                checks.append(check_test_hygiene(args.app_dir, exclude=protected or ()))
+                checks.append(check_test_hygiene(args.app_dir))
             passed = bool(checks) and all(c.passed for c in checks)
             if args.json:
                 print(
@@ -832,11 +488,6 @@ def main() -> None:
                 print(json.dumps(ledger_totals(entries), indent=2))
             else:
                 print(render_ledger_report_md(entries))
-        elif args.cmd == "changed-specs":
-            for path in changed_specs(args.repo, args.before, args.after):
-                print(path)
-        elif args.cmd == "app-dir":
-            print(default_app_dir(args.spec, args.app_root).as_posix())
         elif args.cmd == "tokens":
             target_dir = (
                 args.run_dir if args.run_dir is not None else _find_latest_run(args.runs_root)
@@ -853,32 +504,6 @@ def main() -> None:
                 print(f"  warning: {warning}")
             for warning in router.skill_gen_warnings():
                 print(f"  warning: {warning}")
-        elif args.cmd == "deploy-check":
-            if not args.product_dir.is_dir():
-                raise FileNotFoundError(f"Product folder not found: {args.product_dir}")
-            deploy_report = run_deploy_check(
-                args.product_dir,
-                build=args.build,
-                image=args.image,
-                smoke_args=args.smoke_arg or ["--help"],
-            )
-            if args.json:
-                print(json.dumps(deploy_report, indent=2))
-            else:
-                if deploy_report["passed"]:
-                    print(f"Deploy check passed: {deploy_report['product_dir']}")
-                else:
-                    print(f"Deploy check FAILED: {deploy_report['product_dir']}")
-                for label, key in (
-                    ("problem", "problems"),
-                    ("secret", "secrets"),
-                    ("build", "build"),
-                    ("warning", "warnings"),
-                ):
-                    for item in deploy_report.get(key) or []:
-                        print(f"  [{label}] {item}")
-            if not deploy_report["passed"]:
-                sys.exit(1)
         elif args.cmd == "doctor":
             cfg_path = resolve_chat_config(args.config or getattr(args, "top_config", None))
             router = ModelRouter(cfg_path)

@@ -1,13 +1,14 @@
 # Working on Atlas — instructions for coding agents
 
-> **Scope.** This file is for agents working on the Atlas framework itself (this repository).
-> If your working directory is inside `app/` (a product Atlas is building), or you were started
-> by Atlas as a pipeline role (parser, researcher, judge, e2e, builder, fixer, supervisor),
-> **ignore this file** and follow only the instructions in your prompt.
+> **Scope.** This file is for agents working on Atlas itself (this repository). If Atlas
+> started you as a supervisor, consolidator, hand-off target or skill-generator role, or you
+> are working in another folder through Atlas, **ignore this file** and follow only the
+> instructions in your prompt.
 
-Atlas turns a Markdown spec into a verified app under `app/<spec-name>/`. Read
-[ARCHITECTURE.md](ARCHITECTURE.md) first. The current engineering plan is
-[docs/SUPERPOWERS_ALIGNMENT_PLAN.md](docs/SUPERPOWERS_ALIGNMENT_PLAN.md).
+Atlas is a terminal coding agent: it works in any folder through the model harnesses (local
+Gemma 4, Claude Code, `agy`, OpenRouter on request), with read-only supervisors and a
+plan -> review -> build flow for new projects. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
+The spec-to-app pipeline was removed on 2026-12-03; older plans in `docs/` are history.
 
 ## Standing rules from the owner
 
@@ -15,7 +16,8 @@ Atlas turns a Markdown spec into a verified app under `app/<spec-name>/`. Read
    experiments in your own scratch space, not in someone else's folders.
 2. **Harness first, OpenRouter only as fallback.** Every harness stage in
    `config/harness.yaml` keeps `fallback: router`
-   (`test_every_harness_stage_falls_back_to_openrouter` enforces it).
+   (`test_every_harness_stage_falls_back_to_openrouter` enforces it); in chat, OpenRouter is
+   used only when the user picks it or says yes (`chat.openrouter_fallback`).
 3. **Say up front when a test can't use the owner's harnesses** (`agy`, `lms`, `ollama`,
    LM Studio, the owner's `claude` login) and ask before substituting an OpenRouter-only or
    mocked run.
@@ -57,11 +59,13 @@ Install the hooks once per clone: `pre-commit install --hook-type pre-commit --h
 
 ## Things that need extra care
 
-- **Prompts and role configs are behavior code.** Changes to `src/atlas/prompts/*.md`,
-  `config/*.yaml` roles, or skills need before/after evidence on fixture specs (status, fix
-  rounds, offloads, tokens, cost), not just unit tests.
-- **Products are standalone.** Code under `app/<spec-name>/` never imports `atlas`, never
-  reaches outside its folder, and carries its own tests, README and dependency file.
+- **Prompts and role configs are behavior code.** Changes to `src/atlas/prompts/*.md`, the
+  chat/plan/supervisor prompts in `src/atlas/tui/`, `config/*.yaml`, or skills need
+  before/after evidence on real tasks (answers, escalations, hand-offs, tokens, cost), not
+  just unit tests.
+- **Tests never call the real harnesses.** Stub `consult_supervisors_parallel`, the chat
+  drivers, `run_scratch_handoff` and `discover_available_harness_models` (it runs
+  `agy models`); see `tests/test_plan_review_build.py`.
 - **Real CLI contract tests are opt-in** and never use the owner's login:
   `ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude`
   (mock Anthropic API, throwaway HOME). `ATLAS_AGY_CONTRACT=1 … -k real_agy` uses the real

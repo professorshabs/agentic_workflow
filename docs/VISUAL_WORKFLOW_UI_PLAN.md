@@ -1,5 +1,7 @@
 # Atlas Visual Workflow UI Plan
 
+> **History (2026-12-03).** The workflow UI (`atlas ui`, `--ui`) was removed together with the spec-to-app pipeline. Kept as a record.
+
 > **Status:** v1 implemented 2026-11-25 (see "Review and what was built" below; it lists where the code differs from this plan)
 > **Related:** [ARCHITECTURE.md](../ARCHITECTURE.md) | [HARNESS_PLAN.md](HARNESS_PLAN.md) | [TESTING_AND_DEPLOYING.md](TESTING_AND_DEPLOYING.md)
 

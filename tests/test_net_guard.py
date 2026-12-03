@@ -12,7 +12,6 @@ from collections.abc import Iterator
 
 import pytest
 
-from atlas.events import RunEventBus
 from atlas.harnesses.antigravity import _local_openai_proxy
 from atlas.net_guard import (
     MAX_PROXY_BODY_BYTES,
@@ -20,7 +19,6 @@ from atlas.net_guard import (
     is_local_client_request,
     is_safe_request_target,
 )
-from atlas.ui import WorkflowUIServer
 
 PORT = 8765
 
@@ -136,43 +134,6 @@ def _raw_request(port: int, request: bytes, *, timeout: float = 5.0) -> int:
             data += chunk
     status_line = data.split(b"\r\n", 1)[0].decode("latin-1")
     return int(status_line.split()[1])
-
-
-@pytest.fixture
-def ui_server() -> Iterator[WorkflowUIServer]:
-    bus = RunEventBus()
-    bus.add("run", "run", "passed", "", {"result": "verified"})
-    srv = WorkflowUIServer(bus, mode="replay")
-    srv.start()
-    yield srv
-    srv.stop()
-    bus.close()
-
-
-def _ui_get(port: int, target: str, *extra_headers: str, host: str | None = None) -> bytes:
-    lines = [f"GET {target} HTTP/1.1", f"Host: {host or f'127.0.0.1:{port}'}"]
-    lines.extend(extra_headers)
-    lines.append("Connection: close")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
-
-
-def test_ui_server_accepts_a_plain_loopback_request(ui_server):
-    assert _raw_request(ui_server.port, _ui_get(ui_server.port, "/api/info")) == 200
-
-
-@pytest.mark.parametrize(
-    "request_builder",
-    [
-        lambda port: _ui_get(port, "/api/info", "Host: evil.example"),
-        lambda port: _ui_get(port, "/api/info", f"Origin: http://127.0.0.1:{port}", "Origin: x"),
-        lambda port: _ui_get(port, "//evil.com/api/info"),
-        lambda port: _ui_get(port, "http://evil.com/api/info"),
-        lambda port: _ui_get(port, "/api/info", host="evil.example"),
-    ],
-    ids=["duplicate-host", "duplicate-origin", "protocol-relative", "absolute-form", "bad-host"],
-)
-def test_ui_server_refuses_forged_requests(ui_server, request_builder):
-    assert _raw_request(ui_server.port, request_builder(ui_server.port)) == 403
 
 
 class _EchoUpstream(http.server.BaseHTTPRequestHandler):

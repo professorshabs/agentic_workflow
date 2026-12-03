@@ -43,6 +43,23 @@ _QUERY_RE = re.compile(
 )
 _USERINFO_RE = re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^:/@\s]+:)[^@/\s]+(@)", re.IGNORECASE)
 REDACTED = "[redacted]"
+_MAX_REDACT_TEXT = 4000
+_SECRET_TOKEN_RE = re.compile(
+    r"(sk-ant-[A-Za-z0-9_\-]{12,}|sk-or-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,}"
+    r"|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|(?i:bearer)\s+[A-Za-z0-9._\-]{16,})"
+)
+
+
+def redact(text: str, limit: int = _MAX_REDACT_TEXT) -> str:
+    """Mask secrets and cap the length of stored text."""
+    registry = active_secret_registry()
+    cleaned = registry.mask_text(text) if registry is not None else text
+    cleaned = _SECRET_TOKEN_RE.sub(REDACTED, cleaned)
+    if "=" in cleaned or "@" in cleaned:
+        cleaned = redact_url_query(cleaned)
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit] + " ...[truncated]"
+    return cleaned
 
 
 class SkipSecretMasking(BaseModel):
@@ -239,6 +256,7 @@ __all__ = [
     "StreamOutputMask",
     "TTLStateMap",
     "active_secret_registry",
+    "redact",
     "redact_headers",
     "redact_url_query",
     "set_active_secret_registry",

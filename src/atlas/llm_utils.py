@@ -9,7 +9,7 @@ from pydantic import BaseModel, ValidationError
 
 from atlas.router import ModelRouter
 
-logger = logging.getLogger("atlas.pipeline")
+logger = logging.getLogger("atlas.llm")
 T = TypeVar("T", bound=BaseModel)
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)

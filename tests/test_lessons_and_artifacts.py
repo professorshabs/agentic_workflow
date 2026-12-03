@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 from pathlib import Path
 
 import pytest
 
-from atlas import events
-from atlas.artifacts import ArtifactStore, normalize_artifact_name, run_artifacts_dir
-from atlas.events import RunEventBus
+from atlas.artifacts import ArtifactStore, normalize_artifact_name
 from atlas.lessons import (
     LESSONS_REL,
     WORKSPACE_KEY,
@@ -20,7 +17,6 @@ from atlas.lessons import (
     normalize_rel_path,
 )
 from atlas.repo_map import lookup_repo_map
-from atlas.ui import WorkflowUIServer
 
 # -- LessonStore -----------------------------------------------------------------------------
 
@@ -175,72 +171,3 @@ def test_symlinked_artifact_outside_the_folder_is_refused(tmp_path):
     (folder / "plan.md").symlink_to(tmp_path / "outside.md")
     with pytest.raises(ValueError):
         ArtifactStore(folder).read_artifact("plan.md")
-
-
-def test_writing_an_artifact_publishes_an_event(tmp_path):
-    bus = RunEventBus(persist=False)
-    events.attach(bus)
-    try:
-        ArtifactStore(tmp_path).write_artifact("review.md", "# R\n", summary="Review")
-    finally:
-        events.detach(bus)
-    created = [e for e in bus.events_after(0) if e["kind"] == "artifact_created"]
-    assert created and created[0]["data"]["name"] == "review.md"
-
-
-# -- UI endpoints ----------------------------------------------------------------------------
-
-
-def _get(server: WorkflowUIServer, path: str) -> tuple[int, bytes]:
-    conn = http.client.HTTPConnection(server.host, server.port, timeout=5)
-    conn.request("GET", path)
-    resp = conn.getresponse()
-    body = resp.read()
-    conn.close()
-    return resp.status, body
-
-
-@pytest.fixture
-def run_server(tmp_path):
-    out = tmp_path / "runs" / "r1"
-    out.mkdir(parents=True)
-    (out / "report.md").write_text("# Report\n", encoding="utf-8")
-    store = ArtifactStore(run_artifacts_dir(out))
-    store.write_artifact("plan.md", "# Plan\nkey sk-or-v1-abcdefghijklmno123456\n",
-                         summary="Plan")
-    (tmp_path / "runs" / "secret.md").write_text("nope", encoding="utf-8")
-    bus = RunEventBus(persist=False)
-    bus.add("run", "run", "running", "", {"run_id": "r1", "out_dir": str(out)})
-    bus.add("run", "run", "passed", "", {"result": "verified"})
-    srv = WorkflowUIServer(bus, mode="replay")
-    srv.start()
-    yield srv
-    srv.stop()
-    bus.close()
-
-
-def test_api_artifacts_lists_and_serves_redacted(run_server):
-    status, body = _get(run_server, "/api/artifacts")
-    assert status == 200
-    names = [a["name"] for a in json.loads(body)["artifacts"]]
-    assert names == ["plan.md"]
-    status, body = _get(run_server, "/api/artifacts/plan.md")
-    assert status == 200
-    payload = json.loads(body)
-    assert payload["artifact"]["name"] == "plan.md"
-    assert "[redacted]" in payload["content"] and "sk-or-" not in payload["content"]
-
-
-@pytest.mark.parametrize(
-    "path",
-    ["/api/artifacts/..%2Fsecret.md", "/api/artifacts/../../secret.md",
-     "/api/artifacts/index.json", "/api/artifacts/missing.md", "/api/artifacts/%2Fetc%2Fpasswd"],
-)
-def test_api_artifacts_refuses_traversal_and_unknown(run_server, path):
-    status, _ = _get(run_server, path)
-    assert status == 404
-
-
-def test_singular_artifact_endpoint_still_works(run_server):
-    status, body = _get(run_server, "/api/artifact/report.md")
-    assert status == 200 and body.startswith(b"# Report")

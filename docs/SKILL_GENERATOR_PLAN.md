@@ -1,5 +1,7 @@
 # Atlas Document-to-Skill Generator Plan
 
+> **Note (2026-12-03).** `pipeline/util.py` mentioned below is now `src/atlas/llm_utils.py`; `atlas ui` and chat `/build` were removed with the spec-to-app pipeline.
+
 > **Status:** Approved — §10 and §10.1 decisions signed off on 2026-12-01 (rounds 1–4 complete);
 > ready for M1.
 > The owner signs off before implementation (AGENTS.md, "Design before build").

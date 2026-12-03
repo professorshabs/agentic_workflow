@@ -10,11 +10,11 @@ from atlas.engine.secrets import (
     SkipSecretMasking,
     StreamOutputMask,
     TTLStateMap,
+    redact,
     redact_headers,
     redact_url_query,
     set_active_secret_registry,
 )
-from atlas.events import _clean, redact
 
 KEY = "sk-ant-12345-abcdefghijklmnop"
 
@@ -106,8 +106,6 @@ def test_events_redact_uses_the_active_registry_and_url_rules(registry):
         out = redact(f"calling https://h/x?api_key=zzz with {custom}")
         assert "[REDACTED:CUSTOM]" in out and "api_key=[redacted]" in out
         assert custom not in out
-        cleaned = _clean({"headers": {"Authorization": "Bearer x", "Accept": "a"}})
-        assert cleaned["headers"] == {"Authorization": "[redacted]", "Accept": "a"}
     finally:
         set_active_secret_registry(None)
     assert redact(custom) == custom  # no registry: only shape-based masking

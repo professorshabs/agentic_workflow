@@ -9,7 +9,6 @@ import yaml
 
 from atlas.harnesses.claude_code import _claude_usage
 from atlas.router import ModelRouter
-from atlas.runner import _fmt_usage_brief
 from atlas.telemetry import (
     api_equivalent_cost,
     price_per_token,
@@ -114,7 +113,6 @@ def test_router_records_the_estimate_and_summaries_add_it_up(tmp_path):
     report = render_token_report_md(summary)
     assert "API-equivalent cost (estimate, USD) | $2.000000" in report
     assert "1 call(s) had no price" in report
-    assert "~$2.00 at API prices" in _fmt_usage_brief(summary)
 
 
 @pytest.mark.parametrize(

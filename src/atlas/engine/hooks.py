@@ -183,7 +183,7 @@ class HookDispatcher:
     async def _run(self, cmd: HookCommand, stdin: bytes) -> HookDecision:
         env = self.env
         if env is None:
-            from atlas.pipeline.verify import credential_free_env
+            from atlas.verify import credential_free_env
 
             env = credential_free_env()
         try:

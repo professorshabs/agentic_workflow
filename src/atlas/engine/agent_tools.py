@@ -23,7 +23,6 @@ from typing import Any, Literal
 
 from pydantic import ValidationError, model_validator
 
-from atlas import events
 from atlas.engine.capabilities import ModelCapabilities
 from atlas.engine.tools import MAX_LOCAL_TOOLS, ToolAnnotations, ToolRegistry, ToolSpec
 from atlas.schemas import StrictModel
@@ -152,7 +151,6 @@ class AgentToolState:
     # -- events ------------------------------------------------------------------------
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
-        events.publish(kind, self.stage, None, "", **payload)
         if self.on_event is not None:
             self.on_event(kind, payload)
 

@@ -4,13 +4,15 @@
 They live here, not in `app.py`, so the session loop stays readable: `handle_slash`
 forwards any name in `ERGONOMIC_COMMANDS` to `SessionErgonomics.handle`.
 
-- `/plan [topic]`: one read-only turn writes a plan, saved as `.atlas/artifacts/plan.md`
-  with its SHA-256; you then proceed (the approval is bound to that hash), revise, or cancel.
+- `/plan [topic]`: one read-only turn writes a plan to `PLAN.md` (with a hashed copy in
+  `.atlas/artifacts/plan.md`); the active supervisors review it read-only and the plan is
+  revised once from their review; you then build (pick the model; the approval is bound to
+  the plan's hash), revise, or cancel. Typing requirements into an empty folder offers this.
 - `/context`: estimated tokens per part of the prompt against the context window.
 - `/rewind [n|event_id]` (`/undo`): step the conversation back; files are not reverted.
 - `/fork [name]`: copy the active branch into a new session and switch to it.
 - `/grill-me [topic]`: a design interview, one question at a time with a recommended
-  answer; saved as `design.md`, optionally drafted into a spec by the spec writer.
+  answer; saved as `design.md` (`/plan` can turn it into a plan).
 - `/goal [--check CMD] [--max N] [--no-changes] <objective>`: keep working until the
   structural critics pass (and `CMD`, which Atlas runs itself, exits 0).
 - `/learn [@file] [note]`: propose a lesson; saved to `.atlas/lessons.json` only if you say yes.
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -47,6 +50,7 @@ from atlas.engine.critics import (
     ScopeCritic,
     VerifyExitCritic,
 )
+from atlas.engine.edit import atomic_write_text
 from atlas.engine.goal import GoalController
 from atlas.engine.policy import PolicyRailSecurityAnalyzer
 from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
@@ -56,14 +60,16 @@ from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_r
 from atlas.rules import discover_hierarchy_rules, render_rules_block
 
 from .clipboard import copy_text, write_private_text
-from .drivers import _GEMMA_CHAT_SYSTEM, HarnessChatDriver, invocation_to_call_dict
+from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
+from .models import is_harness_model, resolve_harness_model
 from .pickers import PickerOption
 from .session import active_branch
-from .spec_writer import (
-    draft_spec_with_harness,
-    next_available_spec_path,
-    validate_spec_markdown,
-    write_spec_file,
+from .supervisors import (
+    ConsolidatedGuidance,
+    consult_supervisors_parallel,
+    format_guidance_for_gemma,
+    format_raw_reports,
+    format_supervisors_label,
 )
 from .tools import chat_tool_schemas
 
@@ -108,9 +114,25 @@ Use exactly these Markdown headings:
 """
 
 _IMPLEMENT_PROMPT = """\
-The plan in .atlas/artifacts/plan.md (sha256 {sha}) is approved. Implement it now, step by
-step, in order. Run the tests each step names before moving on, and report what changed.
+The plan in {path} (sha256 {sha}) is approved. Implement it now, step by step, in order.
+Run the tests each step names before moving on, and report what changed.
 """
+
+PLAN_FILE = "PLAN.md"
+
+_PLAN_REVIEW_QUESTION = """\
+Review the implementation plan in {path} (read it from the workspace) against the
+requirements below. Do not write code and do not change any file: review the plan only.
+Put the most important problem with the plan in root_cause ("No blocking issues" if it is
+sound), the concrete changes the plan needs in recommended_steps (most important first),
+files it misses or gets wrong in target_files, the checks the build must run in
+commands_to_verify, and remaining risks in risks."""
+
+_REVIEW_FEEDBACK = """\
+Supervisor review of the previous plan. Apply what is right; under "Risks and open
+questions" say briefly what you chose not to apply and why.
+
+{review}"""
 
 _GRILL_SYSTEM = """\
 You interview a developer to pin down a design before anything is built. Ask exactly ONE
@@ -118,7 +140,7 @@ question at a time, the most important open decision first. Offer 2-4 concrete o
 recommend one. Reply with JSON only:
 {"question": "...", "options": ["...", "..."], "recommended": 0, "why": "...", "done": false}
 Set "done": true (and leave the other fields empty) once the design is clear enough to
-write a spec."""
+write an implementation plan."""
 
 _LEARN_SYSTEM = """\
 From the conversation, propose ONE durable lesson a future developer working on this code
@@ -346,8 +368,9 @@ class SessionErgonomics:
             f"{str(m.get('role') or 'user').upper()}: {str(m.get('content') or '')[:2000]}"
             for m in messages
         )[-24_000:]
-        provider, model = HarnessChatDriver.MODEL_MAP.get(
-            self.s.meta.driver, ("claude_code", "sonnet")
+        resolved = resolve_harness_model(self.s.meta.driver)
+        provider, model, _ = (
+            resolved if resolved is not None else ("claude_code", "sonnet", "sonnet")
         )
         if provider == "agy":
             adapter = self._agy or AntigravityCLIAdapter()
@@ -400,48 +423,40 @@ class SessionErgonomics:
     # -- /plan ----------------------------------------------------------------------------
 
     async def plan(self, args: list[str], raw_arg: str) -> None:
+        """Requirements -> PLAN.md -> supervisor review -> one revision -> build / revise."""
         del args
         topic = raw_arg.strip() or self.s.last_prompt.strip()
         if not topic:
             self.s.renderer.render_error("Usage: /plan <what to plan>")
             return
+        # The planning turns go through handle_chat_turn: never re-offer planning from there.
+        self.s._empty_folder_offered = True
         feedback = ""
+        reviewed = False
         for _ in range(MAX_PLAN_REVISIONS):
-            previous = self.s.meta.permissions
-            self.s.meta.permissions = "read-only"
-            try:
-                await self.s.handle_chat_turn(
-                    _PLAN_PROMPT.format(
-                        topic=topic,
-                        feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
-                        if feedback else "",
-                    )
-                )
-            finally:
-                self.s.meta.permissions = previous
-            plan_text = _last_assistant(self.s.history).strip()
+            plan_text = await self._draft_plan(topic, feedback)
             if not plan_text:
                 self.s.renderer.render_error("No plan came back; nothing saved.")
                 return
-            meta = self.artifacts.write_artifact(
-                "plan.md",
-                f"# Plan: {topic}\n\n{plan_text}\n",
-                summary=f"Plan: {topic}",
-                request_feedback=True,
-            )
-            self.s.renderer.render_notice(
-                f"Saved .atlas/artifacts/plan.md (sha256 {meta.sha256[:12]}).", style="cyan"
-            )
+            plan_path = await self._save_plan(topic, plan_text)
+            if not reviewed and self._plan_review_enabled():
+                reviewed = True
+                guidance = await self._review_plan(topic, plan_path)
+                if guidance is not None:
+                    revised = await self._draft_plan(
+                        topic, _REVIEW_FEEDBACK.format(review=format_guidance_for_gemma(guidance))
+                    )
+                    if revised:
+                        plan_path = await self._save_plan(topic, revised)
+                        self.s.renderer.render_notice(
+                            "Revised the plan using the supervisors' review.", style="cyan"
+                        )
+            rel = self._rel(plan_path)
             answer = (
-                await self.s._ask("[p]roceed / [r]evise / [c]ancel: ", default="c")
+                await self.s._ask(f"{rel}: [b]uild / [r]evise / [c]ancel: ", default="c")
             ).lower()
-            if answer.startswith("p"):
-                approval = self.artifacts.record_approval("plan.md")
-                self.s.renderer.render_notice(
-                    f"Plan approved (sha256 {approval['sha256'][:12]}); implementing.",
-                    style="green",
-                )
-                await self.s.handle_chat_turn(_IMPLEMENT_PROMPT.format(sha=approval["sha256"]))
+            if answer.startswith(("b", "p")):  # "p" (proceed) kept for muscle memory
+                await self._build_from_plan(topic, plan_path)
                 return
             if answer.startswith("r"):
                 feedback = await self.s._ask("What should change? ", default="")
@@ -449,11 +464,155 @@ class SessionErgonomics:
                     self.s.renderer.render_notice("No feedback given; plan kept as is.")
                     return
                 continue
-            self.s.renderer.render_notice("Plan kept in .atlas/artifacts/plan.md; nothing changed.")
+            self.s.renderer.render_notice(f"Plan kept in {rel}; nothing changed.")
             return
         self.s.renderer.render_notice(
             f"Stopped after {MAX_PLAN_REVISIONS} revisions; the last plan is saved."
         )
+
+    def _rel(self, path: Path) -> str:
+        try:
+            return path.relative_to(self.s.workspace).as_posix()
+        except ValueError:
+            return str(path)
+
+    def _plan_review_enabled(self) -> bool:
+        return bool(self.s.router.chat_config().get("plan_review", True))
+
+    async def _draft_plan(self, topic: str, feedback: str) -> str:
+        """One read-only chat turn that returns the plan text (permissions restored after)."""
+        previous = self.s.meta.permissions
+        self.s.meta.permissions = "read-only"
+        try:
+            await self.s.handle_chat_turn(
+                _PLAN_PROMPT.format(
+                    topic=topic,
+                    feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
+                    if feedback else "",
+                )
+            )
+        finally:
+            self.s.meta.permissions = previous
+        return _last_assistant(self.s.history).strip()
+
+    async def _save_plan(self, topic: str, plan_text: str) -> Path:
+        """Write `PLAN.md` plus the hashed artifact copy; keep a PLAN.md Atlas didn't write."""
+        content = f"# Plan: {topic}\n\n{plan_text}\n"
+        store = self.artifacts
+        target: Path | None = self.s.workspace / PLAN_FILE
+        assert target is not None
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            target = None
+        elif target.is_file():
+            current = target.read_text(encoding="utf-8", errors="replace")
+            ours = store.get("plan.md")
+            digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
+            if (ours is None or ours.sha256 != digest) and not await self.s._confirm_yes_no(
+                f"{PLAN_FILE} already exists and Atlas didn't write it (or it was edited). "
+                "Overwrite it?"
+            ):
+                target = None
+        meta = store.write_artifact(
+            "plan.md", content, summary=f"Plan: {topic}", request_feedback=True
+        )
+        if target is not None:
+            atomic_write_text(target, content)
+            self.s.renderer.render_notice(
+                f"Saved {PLAN_FILE} (sha256 {meta.sha256[:12]}).", style="cyan"
+            )
+            return target
+        artifact = store.directory / "plan.md"
+        self.s.renderer.render_notice(
+            f"Saved {self._rel(artifact)} instead; your {PLAN_FILE} is untouched.", style="cyan"
+        )
+        return artifact
+
+    async def _review_plan(self, topic: str, plan_path: Path) -> ConsolidatedGuidance | None:
+        """The active supervisors read the plan file (read-only) and return one review."""
+        sups = self.s._active_supervisors()
+        if not sups:
+            return None
+        rel = self._rel(plan_path)
+        self.s.renderer.render_notice(
+            f"Asking {format_supervisors_label(sups)} to review {rel} (read-only)...",
+            style="cyan",
+        )
+        chat_cfg = self.s.router.chat_config()
+        try:
+            guidance = await consult_supervisors_parallel(
+                question=_PLAN_REVIEW_QUESTION.format(path=rel),
+                workspace=self.s.workspace,
+                context_summary=f"Requirements:\n{topic[:3000]}",
+                relevant_files=[rel],
+                supervisors=sups,
+                consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
+                claude_adapter=self._claude,
+                agy_adapter=self._agy,
+            )
+        except Exception as exc:  # a broken harness must not lose the plan
+            self.s.renderer.render_notice(f"Plan review failed ({exc}); continuing without it.")
+            return None
+        if guidance is None:
+            self.s.renderer.render_notice(
+                "No supervisor could review the plan; continuing without a review."
+            )
+            return None
+        for notice in guidance.notices:
+            self.s.renderer.render_notice(notice)
+        from .app import _guidance_calls  # app imports this module
+
+        self.s._record_calls(_guidance_calls(guidance, self.s.router.pricing()))
+        review_md = format_guidance_for_gemma(guidance)
+        self.artifacts.write_artifact(
+            "review.md",
+            f"# Plan review: {topic}\n\n{review_md}\n\n---\n\n{format_raw_reports(guidance)}\n",
+            summary=f"Supervisor review of the plan for: {topic}",
+        )
+        self.s.renderer.render_markdown(review_md)
+        return guidance
+
+    async def _pick_build_model(self) -> str | None:
+        current = self.s.meta.driver
+        options: list[PickerOption] = []
+        seen: set[str] = set()
+
+        def add(option: PickerOption) -> None:
+            if option.value not in seen:
+                seen.add(option.value)
+                options.append(option)
+
+        add(PickerOption(current, f"{current} (current chat model)", "Keep the current model"))
+        add(PickerOption("gemma", "gemma", "Local Gemma 4 (LM Studio / Ollama)"))
+        for option in await self.s._harness_model_options():
+            add(option)
+        picked = await self.s._pick_option(
+            "Build with which model?", options, initial_value=current
+        )
+        return picked.value if picked is not None else None
+
+    async def _build_from_plan(self, topic: str, plan_path: Path) -> None:
+        rel = self._rel(plan_path)
+        model = await self._pick_build_model()
+        if model is None:
+            self.s.renderer.render_notice(f"No model picked; plan kept in {rel}.")
+            return
+        if model != self.s.meta.driver:
+            # Same path as /model: validates the name and starts the local model if needed.
+            await self.s.handle_slash("model", [model], model)
+            if self.s.meta.driver != model:
+                self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
+                return
+        # Approve exactly what is in the file now (you may have edited it in your editor).
+        text = plan_path.read_text(encoding="utf-8", errors="replace")
+        store = self.artifacts
+        if plan_path != store.directory / "plan.md":
+            store.write_artifact("plan.md", text, summary=f"Plan: {topic}", request_feedback=True)
+        approval = store.record_approval("plan.md")
+        self.s.renderer.render_notice(
+            f"Plan approved (sha256 {approval['sha256'][:12]}); building with {model}.",
+            style="green",
+        )
+        await self.s.handle_chat_turn(_IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"]))
 
     # -- /context -------------------------------------------------------------------------
 
@@ -470,8 +629,7 @@ class SessionErgonomics:
         else:
             lb = (s.router.chat_config() or {}).get("local_bootstrap") or {}
             window = int(lb.get("lm_studio_context") or DEFAULT_CONTEXT_WINDOW)
-        native = driver == "gemma" or driver not in ("sonnet", "opus", "neon-medium",
-                                                     "neon-high", "neon")
+        native = driver == "gemma" or not is_harness_model(driver)
         if native:
             shell_hint = ", `run_command`" if s.meta.permissions != "read-only" else ""
             rows.append(("System prompt", _text_tokens(_GEMMA_CHAT_SYSTEM.format(
@@ -712,35 +870,6 @@ class SessionErgonomics:
             f"{meta.sha256[:12]}).",
             style="cyan",
         )
-        if await self.s._confirm_yes_no("Draft a spec from this design now?"):
-            await self._draft_spec(brief)
-
-    async def _draft_spec(self, description: str) -> None:
-        chat_cfg = self.s.router.chat_config() or {}
-        self.s.renderer.render_notice("Drafting spec...", style="cyan")
-        generated, usage, notice = await draft_spec_with_harness(
-            description=description,
-            workspace=self.s.workspace,
-            conversation_context="",
-            spec_writer=str(chat_cfg.get("spec_writer") or "sonnet"),
-        )
-        if notice:
-            self.s.renderer.render_notice(notice)
-        missing = validate_spec_markdown(generated.markdown)
-        if missing:
-            self.s.renderer.render_notice(
-                "Drafted spec missing recommended section(s): " + ", ".join(missing)
-            )
-        path = write_spec_file(
-            next_available_spec_path(self.s.workspace, generated.slug), generated.markdown
-        )
-        self.s._record_calls(
-            [invocation_to_call_dict("chat_spec_writer", usage, self.s.router.pricing())]
-        )
-        self.s.renderer.render_notice(
-            f"Saved spec to {path}. Run /build @{path.relative_to(self.s.workspace)} to build.",
-            style="green",
-        )
 
     # -- /goal ----------------------------------------------------------------------------
 
@@ -804,9 +933,7 @@ class SessionErgonomics:
             if scope_patterns
             else ""
         )
-        native = self.s.meta.driver == "gemma" or self.s.meta.driver not in (
-            "sonnet", "opus", "neon-medium", "neon-high", "neon"
-        )
+        native = self.s.meta.driver == "gemma" or not is_harness_model(self.s.meta.driver)
         critics: list[CriticBase] = [EmptyPatchCritic(), ScopeCritic()]
         if check or native:
             critics[1:1] = [AgentFinishedCritic(), VerifyExitCritic()]

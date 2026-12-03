@@ -14,7 +14,7 @@ import pytest
 import atlas.harnesses.antigravity as agy_mod
 from atlas.engine.truncate import wrap_untrusted_tool_result
 from atlas.harnesses.antigravity import _NO_TOOLS_SETTINGS, AntigravityCLIAdapter
-from atlas.pipeline.util import prompt
+from atlas.llm_utils import prompt
 from atlas.router import ModelRouter, OutputTruncatedError, TokenBudgetExceededError
 from atlas.skill_gen.pipeline import load_prior_spend, run_skill_gen_pipeline
 from atlas.skill_gen.preview import build_preview, format_preview

@@ -14,7 +14,6 @@ import yaml
 
 from atlas.engine.capabilities import resolve_model_capabilities
 from atlas.engine.prompts import apply_anthropic_cache_control
-from atlas.events import publish, publishing
 from atlas.harnesses.acp_contracts import ACP_PRESETS
 from atlas.schemas import TokenUsageSummary
 from atlas.telemetry import api_equivalent_cost, extract_usage_metrics, summarize_usage
@@ -42,24 +41,13 @@ _PROVIDER_DOWN_STATUSES = {401, 402}
 _MODEL_DOWN_STATUSES = {403, 404}
 # Client errors that the same request will hit again: do not retry the same model.
 _NO_RETRY_STATUSES = {400, 401, 402, 403, 404, 422}
-_ROLE_STAGE = {
-    "parser": "parse",
-    "researcher": "research",
-    "judge": "judge",
-    "e2e": "e2e_tests",
-    "builder": "build",
-    "fixer": "fix",
-    "supervisor": "supervisor",
-}
 _ALLOWED_BACKEND_TYPES = {"openrouter", "litellm", "harness", "local_harness"}
 _ALLOWED_HARNESS_PROVIDERS = {"antigravity", "claude_code", "acp"}
 _DEPRECATED_GEMINI_RE = re.compile(r"gemini-(?:1\.0|1\.5|2\.0|2\.5)-")
 _ALLOWED_LOCAL_HARNESSES = {"antigravity_sdk", "local_openai"}
 _ALLOWED_LOCAL_PROVIDERS = {"ollama", "lm_studio"}
 _ALLOWED_AUTH_MODES = {"subscription", "oauth_token", "api"}
-_ALLOWED_SUPERVISOR_TOOLS = {"Read", "Grep", "Glob"}
-_ALLOWED_SUPERVISOR_MODES = {"unanimous", "any_approve"}
-_ALLOWED_SUPERVISOR_TYPES = {"harness", "openrouter", "litellm"}
+_ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
 _ALLOWED_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
 _ALLOWED_CHAT_PERMISSIONS = {"ask", "auto-edit", "read-only"}
 _ALLOWED_CHAT_CONSOLIDATORS = {"on_conflict", "always_neon", "always_hydrogen"}
@@ -86,6 +74,9 @@ def _validate_chat_config(chat: Any) -> None:
         raise ValueError(
             f"chat.permissions must be one of {sorted(_ALLOWED_CHAT_PERMISSIONS)}"
         )
+    plan_review = chat.get("plan_review")
+    if plan_review is not None and not isinstance(plan_review, bool):
+        raise ValueError("chat.plan_review must be true or false")
     consolidator = chat.get("consolidator")
     if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
         raise ValueError(
@@ -99,9 +90,6 @@ def _validate_chat_config(chat: Any) -> None:
         raise ValueError(
             f"chat.openrouter_fallback must be one of {sorted(_ALLOWED_CHAT_OPENROUTER_FALLBACK)}"
         )
-    spec_writer = chat.get("spec_writer")
-    if spec_writer is not None and (not isinstance(spec_writer, str) or not spec_writer.strip()):
-        raise ValueError("chat.spec_writer must be a non-empty string")
     if "status_line_command" in chat:
         raise ValueError(
             "chat.status_line_command is only allowed in ~/.atlas/config.yaml or "
@@ -200,49 +188,6 @@ def _validate_knowledge_config(knowledge: Any) -> None:
         raise ValueError("knowledge.timeout_seconds must be > 0")
 
 
-def _validate_offload_targets(label: str, targets: Any) -> None:
-    """`offload`: ordered cloud builders used when the local model cannot finish a build."""
-    if targets is None:
-        return
-    if not isinstance(targets, list):
-        raise ValueError(f"{label}.offload must be a list of targets")
-    for idx, target in enumerate(targets):
-        tlabel = f"{label}.offload[{idx}]"
-        if not isinstance(target, dict):
-            raise ValueError(f"{tlabel} must be a mapping")
-        ttype = str(target.get("type") or "harness").strip()
-        if ttype == "harness":
-            prov = target.get("provider", "antigravity")
-            if prov not in _ALLOWED_HARNESS_PROVIDERS:
-                raise ValueError(
-                    f"{tlabel}.provider must be one of {sorted(_ALLOWED_HARNESS_PROVIDERS)}"
-                )
-        elif ttype in ("openrouter", "litellm"):
-            model = target.get("model")
-            if not isinstance(model, str) or not model.strip():
-                raise ValueError(f"{tlabel}.model must be a non-empty string")
-        else:
-            raise ValueError(f"{tlabel}.type must be 'harness', 'openrouter' or 'litellm'")
-        auth_val = target.get("auth")
-        if auth_val is not None and auth_val not in _ALLOWED_AUTH_MODES:
-            raise ValueError(f"{tlabel}.auth must be one of {sorted(_ALLOWED_AUTH_MODES)}")
-        effort = target.get("effort")
-        if effort is not None and (
-            not isinstance(effort, str) or effort not in _ALLOWED_EFFORT_LEVELS
-        ):
-            raise ValueError(
-                f"{tlabel}.effort must be one of {sorted(_ALLOWED_EFFORT_LEVELS)}"
-            )
-        max_budget = target.get("max_budget_usd")
-        if max_budget is not None and (
-            isinstance(max_budget, bool) or float(max_budget) <= 0
-        ):
-            raise ValueError(f"{tlabel}.max_budget_usd must be > 0")
-        timeout = target.get("timeout_seconds")
-        if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
-            raise ValueError(f"{tlabel}.timeout_seconds must be > 0")
-
-
 def _cache_marked_messages(model: str, system: str, user: str) -> list[dict[str, Any]]:
     """System + user messages; first-party Anthropic models get prompt-cache breakpoints."""
     messages: list[dict[str, Any]] = [
@@ -285,10 +230,10 @@ def _validate_harness_fields(
     if prov == "claude_code" and not allow_workspace and cfg.get("tools") is not None:
         tools = cfg["tools"]
         if not isinstance(tools, list) or any(
-            t not in _ALLOWED_SUPERVISOR_TOOLS for t in tools
+            t not in _ALLOWED_READONLY_TOOLS for t in tools
         ):
             raise ValueError(
-                f"{label}.tools must be a subset of {sorted(_ALLOWED_SUPERVISOR_TOOLS)}"
+                f"{label}.tools must be a subset of {sorted(_ALLOWED_READONLY_TOOLS)}"
             )
     auth_val = cfg.get("auth")
     if auth_val is not None and auth_val not in _ALLOWED_AUTH_MODES:
@@ -315,34 +260,6 @@ def _validate_harness_fields(
         not isinstance(cfg["router_model"], str) or not cfg["router_model"].strip()
     ):
         raise ValueError(f"{label}.router_model must be a non-empty string")
-
-
-def _validate_fixer_rotate(rotate: Any) -> None:
-    """Validate `backends.fixer.rotate`: non-empty list of model strings or target dicts."""
-    if not isinstance(rotate, list) or not rotate:
-        raise ValueError("backends['fixer'].rotate must be a non-empty list")
-    for idx, entry in enumerate(rotate):
-        elabel = f"backends['fixer'].rotate[{idx}]"
-        if isinstance(entry, str):
-            if not entry.strip():
-                raise ValueError("backends['fixer'].rotate must be a non-empty list")
-            continue
-        if not isinstance(entry, dict):
-            raise ValueError(f"{elabel} must be a model string or mapping")
-        etype = str(entry.get("type") or "openrouter").strip()
-        if etype == "harness":
-            _validate_harness_fields(elabel, entry)
-        elif etype in ("openrouter", "litellm"):
-            rmodel = entry.get("model")
-            if not isinstance(rmodel, str) or not rmodel.strip():
-                raise ValueError(f"{elabel}.model must be a non-empty string")
-            timeout = entry.get("timeout_seconds")
-            if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
-                raise ValueError(f"{elabel}.timeout_seconds must be > 0")
-        else:
-            raise ValueError(
-                f"{elabel}.type '{etype}' must be 'harness', 'openrouter' or 'litellm'"
-            )
 
 
 def _status_code(exc: BaseException) -> int | None:
@@ -507,12 +424,6 @@ class ModelRouter:
             raise ValueError("limits.attempts_per_model must be >= 1")
         if int(limits.get("repair_attempts", 1)) < 0:
             raise ValueError("limits.repair_attempts must be >= 0")
-        if int(limits.get("max_fix_rounds", 3)) < 0:
-            raise ValueError("limits.max_fix_rounds must be >= 0")
-        if int(limits.get("max_review_fix_rounds", 2)) < 0:
-            raise ValueError("limits.max_review_fix_rounds must be >= 0")
-        if float(limits.get("verify_timeout_seconds", 180)) <= 0:
-            raise ValueError("limits.verify_timeout_seconds must be > 0")
         max_total_tokens = limits.get("max_total_tokens")
         if max_total_tokens is not None and int(max_total_tokens) < 1:
             raise ValueError("limits.max_total_tokens must be >= 1")
@@ -531,12 +442,6 @@ class ModelRouter:
         for role, value in timeouts_by_role.items():
             if isinstance(value, bool) or float(value) <= 0:
                 raise ValueError(f"limits.timeout_seconds_by_role['{role}'] must be > 0")
-        verification = self.cfg.get("verification", {})
-        if not isinstance(verification, dict):
-            raise ValueError("'verification' must be a mapping")
-        pipeline_cfg = self.cfg.get("pipeline", {})
-        if not isinstance(pipeline_cfg, dict):
-            raise ValueError("'pipeline' must be a mapping")
 
         backends = self.cfg.get("backends")
         if backends is not None:
@@ -545,100 +450,27 @@ class ModelRouter:
             for role, bcfg in backends.items():
                 if not isinstance(bcfg, dict):
                     raise ValueError(f"backends['{role}'] must be a mapping")
-                if role == "supervisor" and "reviewers" in bcfg:
-                    mode_val = bcfg.get("mode")
-                    if mode_val is not None and mode_val not in _ALLOWED_SUPERVISOR_MODES:
-                        raise ValueError(
-                            f"backends['supervisor'].mode must be one of "
-                            f"{sorted(_ALLOWED_SUPERVISOR_MODES)}"
-                        )
-                    reviewers = bcfg["reviewers"]
-                    if not isinstance(reviewers, list) or not reviewers:
-                        raise ValueError(
-                            "backends['supervisor'].reviewers must be a non-empty list"
-                        )
-                    seen_names: set[str] = set()
-                    for idx, rcfg in enumerate(reviewers):
-                        rlabel = f"backends['supervisor'].reviewers[{idx}]"
-                        if not isinstance(rcfg, dict):
-                            raise ValueError(f"{rlabel} must be a mapping")
-                        rtype = str(rcfg.get("type", "openrouter")).strip()
-                        if rtype not in _ALLOWED_SUPERVISOR_TYPES:
-                            raise ValueError(
-                                f"{rlabel}.type '{rtype}' must be one of "
-                                f"{sorted(_ALLOWED_SUPERVISOR_TYPES)}"
-                            )
-                        if rtype == "harness":
-                            _validate_harness_fields(rlabel, rcfg)
-                        else:
-                            rmodel = rcfg.get("model")
-                            if not isinstance(rmodel, str) or not rmodel.strip():
-                                raise ValueError(
-                                    f"{rlabel}.model must be a non-empty string"
-                                )
-                            if rcfg.get("timeout_seconds") is not None and (
-                                isinstance(rcfg["timeout_seconds"], bool)
-                                or float(rcfg["timeout_seconds"]) <= 0
-                            ):
-                                raise ValueError(f"{rlabel}.timeout_seconds must be > 0")
-                        rname = str(
-                            rcfg.get("name")
-                            or rcfg.get("provider")
-                            or rcfg.get("model")
-                            or ""
-                        ).strip()
-                        if not rname:
-                            raise ValueError(f"{rlabel}.name must not be empty")
-                        key = rname.lower()
-                        if key in seen_names:
-                            raise ValueError(
-                                f"backends['supervisor'].reviewers has duplicate name: '{rname}'"
-                            )
-                        seen_names.add(key)
-                    continue
                 btype = str(bcfg.get("type", "openrouter")).strip()
                 if btype not in _ALLOWED_BACKEND_TYPES:
                     raise ValueError(
                         f"backends['{role}'].type '{btype}' must be one of "
                         f"{sorted(_ALLOWED_BACKEND_TYPES)}"
                     )
-                if btype != "local_harness" and bcfg.get("offload") is not None:
-                    raise ValueError(
-                        f"backends['{role}'].offload is only supported with type local_harness"
-                    )
                 if btype == "harness":
-                    if role == "fixer" and "rotate" in bcfg and bcfg.get("provider") is None:
-                        fb_mode = bcfg.get("fallback")
-                        if fb_mode is not None and fb_mode != "router":
-                            raise ValueError("backends['fixer'].fallback must be 'router' or null")
-                    else:
-                        _validate_harness_fields(
-                            f"backends['{role}']", bcfg, allow_workspace=(role == "builder")
-                        )
+                    _validate_harness_fields(
+                        f"backends['{role}']", bcfg, allow_workspace=(role == "builder")
+                    )
                 elif btype == "local_harness":
+                    if bcfg.get("allow_cloud_fallback"):
+                        raise ValueError(
+                            f"backends['{role}'] is strictly local-only "
+                            "(allow_cloud_fallback must be false)"
+                        )
                     lh = bcfg.get("local_harness", "antigravity_sdk")
                     if lh not in _ALLOWED_LOCAL_HARNESSES:
                         raise ValueError(
                             f"backends['{role}'].local_harness must be one of "
                             f"{sorted(_ALLOWED_LOCAL_HARNESSES)}"
-                        )
-                    if bcfg.get("allow_cloud_fallback"):
-                        raise ValueError(
-                            f"backends['{role}'].allow_cloud_fallback is not supported; "
-                            "builder is local-only unless you list `offload` targets"
-                        )
-                    _validate_offload_targets(f"backends['{role}']", bcfg.get("offload"))
-                    build_mode = bcfg.get("mode")
-                    if build_mode is not None and build_mode not in ("whole", "orchestrator"):
-                        raise ValueError(
-                            f"backends['{role}'].mode must be 'whole' or 'orchestrator'"
-                        )
-                    if build_mode == "orchestrator" and (
-                        str(bcfg.get("local_harness") or "") != "local_openai"
-                    ):
-                        raise ValueError(
-                            f"backends['{role}'].mode: orchestrator needs "
-                            "local_harness: local_openai"
                         )
                     for flag in (
                         "allow_shell", "sandbox", "sandbox_allow_localhost", "repo_map",
@@ -691,14 +523,6 @@ class ModelRouter:
                             f"backends['{role}'].local_providers must be a non-empty dict or "
                             f"list of {sorted(_ALLOWED_LOCAL_PROVIDERS)}"
                         )
-                if role == "fixer" and bcfg.get("rotate") is not None:
-                    _validate_fixer_rotate(bcfg["rotate"])
-                if role == "fixer" and bcfg.get("escalate") is not None:
-                    try:
-                        _validate_fixer_rotate([bcfg["escalate"]])
-                    except ValueError as exc:
-                        message = str(exc).replace("rotate[0]", "escalate")
-                        raise ValueError(message.replace(".rotate", ".escalate")) from None
 
         limits_extra = self.cfg.get("limits_extra")
         if limits_extra is not None:
@@ -766,18 +590,6 @@ class ModelRouter:
         return int(self.cfg["limits"].get("repair_attempts", 1))
 
     @property
-    def max_fix_rounds(self) -> int:
-        return int(self.cfg["limits"].get("max_fix_rounds", 3))
-
-    @property
-    def max_review_fix_rounds(self) -> int:
-        return int(self.cfg["limits"].get("max_review_fix_rounds", 2))
-
-    @property
-    def verify_timeout_seconds(self) -> float:
-        return float(self.cfg["limits"].get("verify_timeout_seconds", 180))
-
-    @property
     def max_total_tokens(self) -> int | None:
         extra = (self.cfg.get("limits_extra") or {}).get("max_total_tokens_per_run")
         if extra is not None:
@@ -790,59 +602,11 @@ class ModelRouter:
         val = self.cfg["limits"].get("max_cost_usd")
         return float(val) if val is not None else None
 
-    @property
-    def require_requirement_tests(self) -> bool:
-        """Fail verification when a functional requirement has no test mentioning its ID."""
-        return bool((self.cfg.get("verification") or {}).get("require_requirement_tests", False))
-
-    @property
-    def require_product_contract(self) -> bool:
-        """Fail verification when `app/<spec-name>/` is not self-contained."""
-        return bool((self.cfg.get("verification") or {}).get("require_product_contract", False))
-
-    @property
-    def require_e2e_tests(self) -> bool:
-        """Generate authoritative black-box E2E product tests before building."""
-        return bool((self.cfg.get("verification") or {}).get("require_e2e_tests", False))
-
-    def pipeline_config(self) -> dict[str, Any]:
-        """The optional `pipeline:` section (product history, fix-loop limits)."""
-        raw = self.cfg.get("pipeline")
-        return dict(raw) if isinstance(raw, dict) else {}
-
-    @property
-    def product_history(self) -> bool:
-        """Keep a git history inside each product folder (commit per build and fix round)."""
-        return bool(self.pipeline_config().get("product_history", False))
-
-    @property
-    def stuck_after_rounds(self) -> int:
-        """Consecutive failing verification rounds after which a failure counts as stuck."""
-        return max(2, int(self.pipeline_config().get("stuck_after_rounds", 2)))
-
-    @property
-    def e2e_red_check(self) -> bool:
-        """Run new E2E tests once with no product: they must compile and must not all pass."""
-        return bool((self.cfg.get("verification") or {}).get("e2e_red_check", False))
-
-    @property
-    def test_hygiene_check(self) -> bool:
-        """Fail verification on skipped, empty or constant-only tests in the product."""
-        return bool((self.cfg.get("verification") or {}).get("test_hygiene", False))
-
     def max_tokens_for(self, role: str | None) -> int:
         """Output token limit for a role: limits.max_tokens_by_role, else limits.max_tokens."""
         by_role = self.cfg["limits"].get("max_tokens_by_role") or {}
         if role is not None and role in by_role:
             return int(by_role[role])
-        if role == "e2e":
-            for fallback_role in ("builder", "fixer", "judge", "researcher"):
-                if fallback_role in by_role:
-                    return int(by_role[fallback_role])
-        if role == "supervisor":
-            for fallback_role in ("judge", "researcher", "builder"):
-                if fallback_role in by_role:
-                    return int(by_role[fallback_role])
         return int(self.cfg["limits"]["max_tokens"])
 
     def timeout_for(self, role: str | None) -> float:
@@ -850,14 +614,6 @@ class ModelRouter:
         by_role = self.cfg["limits"].get("timeout_seconds_by_role") or {}
         if role is not None and role in by_role:
             return float(by_role[role])
-        if role == "e2e":
-            for fallback_role in ("fixer", "judge", "researcher"):
-                if fallback_role in by_role:
-                    return float(by_role[fallback_role])
-        if role == "supervisor":
-            for fallback_role in ("judge", "researcher", "fixer"):
-                if fallback_role in by_role:
-                    return float(by_role[fallback_role])
         return float(self.cfg["limits"].get("timeout_seconds", 90))
 
     def models_for(self, role: str, *, fallback_role: str | None = None) -> list[str]:
@@ -938,31 +694,6 @@ class ModelRouter:
             return dict(backends[role])
         return {"type": "openrouter"}
 
-    def supervisor_reviewers(self) -> list[dict[str, Any]]:
-        """Return normalized supervisor reviewer configs (multi-reviewer or flat single)."""
-        cfg = self.backend_for("supervisor")
-        raw_reviewers = cfg.get("reviewers")
-        if isinstance(raw_reviewers, list) and raw_reviewers:
-            normalized: list[dict[str, Any]] = []
-            for idx, entry in enumerate(raw_reviewers):
-                item = dict(entry)
-                item["name"] = str(
-                    item.get("name")
-                    or item.get("provider")
-                    or item.get("model")
-                    or f"reviewer-{idx + 1}"
-                ).strip()
-                normalized.append(item)
-            return normalized
-        single = dict(cfg)
-        single["name"] = str(
-            single.get("name")
-            or single.get("provider")
-            or single.get("model")
-            or "supervisor"
-        ).strip()
-        return [single]
-
     def skills_config(self) -> dict[str, Any]:
         """Return parsed `skills` configuration mapping, or empty dict when omitted."""
         skills = self.cfg.get("skills")
@@ -984,28 +715,11 @@ class ModelRouter:
         return dict(table) if isinstance(table, dict) else {}
 
     def _append_call(self, entry: dict[str, Any]) -> None:
-        """Record one billed (or free) model call and tell a listening UI about it."""
+        """Record one billed (or free) model call."""
         entry["api_cost_usd"], entry["api_cost_source"] = api_equivalent_cost(
             entry, self.pricing()
         )
         self.call_log.append(entry)
-        if publishing():
-            role = str(entry.get("role") or "")
-            publish(
-                "usage",
-                _ROLE_STAGE.get(role, "run"),
-                "failed" if entry.get("error") else "passed",
-                role=role,
-                model=entry.get("used_model") or entry.get("requested_model"),
-                harness=entry.get("harness"),
-                tokens=int(entry.get("total_tokens") or 0),
-                input_tokens=int(entry.get("prompt_tokens") or 0),
-                output_tokens=int(entry.get("completion_tokens") or 0),
-                cost_usd=entry.get("cost_usd"),
-                cost_source=entry.get("cost_source"),
-                api_cost_usd=entry.get("api_cost_usd"),
-                error=str(entry.get("error") or "")[:300],
-            )
 
     def record_harness_call(
         self,

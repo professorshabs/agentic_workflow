@@ -1,10 +1,9 @@
-"""Stack-agnostic verification runner for generated applications."""
+"""Stack-agnostic verification runner for applications."""
 
 from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
 import importlib.util
 import json
 import os
@@ -17,7 +16,7 @@ import time
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Literal
 
 from atlas.schemas import CheckResult
 
@@ -173,7 +172,6 @@ async def _run_subprocess(
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.CancelledError:
-        # A cancelled build must not leave test/lint processes running.
         try:
             proc.kill()
         except ProcessLookupError:
@@ -292,11 +290,6 @@ async def _run_python_checks(
             timeout,
             env=env,
         )
-        if lint_exclude:
-            ruff_res.stdout = (
-                f"{ruff_res.stdout}\n(not linted: authoritative E2E test file(s) "
-                f"{', '.join(lint_exclude)}; nobody may edit them)"
-            ).strip()
         checks.append(ruff_res)
 
     return checks
@@ -472,56 +465,6 @@ async def _verify_node(app_dir: Path, timeout: float) -> list[CheckResult]:
     return checks
 
 
-def check_requirement_coverage(app_dir: Path, requirement_ids: list[str]) -> CheckResult:
-    """Pass only if every requirement ID is mentioned in at least one test file.
-
-    Plain text search, no model call. It catches generated suites that skip a requirement;
-    it cannot prove a test is meaningful, so reviewing the PR still matters.
-    """
-    started = time.monotonic()
-    root = app_dir.resolve() if app_dir.is_dir() else app_dir
-    test_texts: dict[str, str] = {}
-    for path in _iter_source_files(app_dir):
-        rel = path.relative_to(root).as_posix()
-        if _TEST_PATH_RE.search(rel):
-            try:
-                test_texts[rel] = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-
-    found: dict[str, list[str]] = {}
-    missing: list[str] = []
-    for req_id in requirement_ids:
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9]){re.escape(req_id)}(?![0-9])", flags=re.IGNORECASE
-        )
-        files = sorted(rel for rel, text in test_texts.items() if pattern.search(text))
-        if files:
-            found[req_id] = files
-        else:
-            missing.append(req_id)
-
-    stdout = "\n".join(f"{rid}: {', '.join(files)}" for rid, files in found.items())
-    stderr = ""
-    if not test_texts:
-        stderr = "No test files found."
-    elif missing:
-        stderr = (
-            f"No test mentions requirement(s): {', '.join(missing)}. Add tests for them and put "
-            f"the requirement ID in the test name or a comment next to it (e.g. `# {missing[0]}`)."
-        )
-    passed = bool(test_texts) and not missing
-    return CheckResult(
-        name="spec-coverage",
-        command=f"every requirement has a test mentioning its ID ({', '.join(requirement_ids)})",
-        passed=passed,
-        exit_code=0 if passed else 1,
-        duration_ms=round((time.monotonic() - started) * 1000, 1),
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
 _PRODUCT_ATLAS_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+atlas(?:\.|\b)|import\s+atlas(?:\.|\b))", re.M
 )
@@ -557,7 +500,7 @@ def _is_runnable_product(root: Path) -> bool:
 
 
 def check_product_contract(app_dir: Path) -> CheckResult:
-    """Verify the built product is self-contained (README, deps, tests, no `import atlas`)."""
+    """Verify the product is self-contained (README, deps, tests, no `import atlas`)."""
     started = time.monotonic()
     root = app_dir.resolve() if app_dir.is_dir() else app_dir
     top_names = {p.name.lower() for p in root.iterdir()} if root.is_dir() else set()
@@ -621,11 +564,6 @@ def check_product_contract(app_dir: Path) -> CheckResult:
     )
 
 
-_E2E_DEF_RE = re.compile(
-    r"(?:^\s*(?:async\s+)?def\s+test_|\b(?:test|it)\s*\()",
-    flags=re.MULTILINE,
-)
-_E2E_ASSERT_RE = re.compile(r"\b(?:assert|expect|raises)\b|assert\.", flags=re.MULTILINE)
 _E2E_SKIP_RE = re.compile(
     r"@pytest\.mark\.skip\b|pytest\.skip\s*\(|(?:test|it)\.skip\s*\(",
     flags=re.MULTILINE,
@@ -640,7 +578,7 @@ def _is_pytest_skip(node: ast.AST, *, decorator: bool = False) -> bool:
         return False
     owner = target.value
     is_mark = (isinstance(owner, ast.Attribute) and owner.attr == "mark") or (
-        isinstance(owner, ast.Name) and owner.id == "mark"  # `from pytest import mark`
+        isinstance(owner, ast.Name) and owner.id == "mark"
     )
     if decorator or is_mark:
         return is_mark
@@ -648,13 +586,7 @@ def _is_pytest_skip(node: ast.AST, *, decorator: bool = False) -> bool:
 
 
 def _unconditional_python_skips(text: str) -> list[int] | None:
-    """Line numbers of skips that always fire; None when the file does not parse.
-
-    Unconditional: `@pytest.mark.skip` on a test, a module-level `pytestmark` skip, a
-    `pytest.skip(...)` statement at module level, or one that is the first statement of a test
-    function. A skip inside `if`/`try`/`with`/a loop (no browser available, say), after other
-    statements (a helper's fallback), or `skipif` is conditional.
-    """
+    """Line numbers of skips that always fire; None when the file does not parse."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -681,7 +613,7 @@ def _unconditional_python_skips(text: str) -> list[int] | None:
                     and isinstance(body[0].value, ast.Constant)
                     and isinstance(body[0].value.value, str)
                 ):
-                    body = body[1:]  # docstring
+                    body = body[1:]
                 direct_skip_calls(body[:1])
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
@@ -821,7 +753,6 @@ def _js_hygiene_issues(text: str) -> list[tuple[int, str]]:
         name_end = text.find(quote, match.end())
         if name_end < 0:
             continue
-        # The callback: first `=>` or `function` after the name, then its `{`.
         rest = text[name_end + 1 : name_end + 400]
         fn = re.match(
             r"\s*,\s*(?:async\s*)?(?:function\s*\w*\s*\([^)]*\)|\([^)]*\)\s*=>|\w+\s*=>)\s*\{",
@@ -842,12 +773,7 @@ def _js_hygiene_issues(text: str) -> list[tuple[int, str]]:
 
 
 def check_test_hygiene(app_dir: Path, *, exclude: Sequence[str] = ()) -> CheckResult:
-    """Fail on product tests that can never fail: unconditional skips, empty bodies, `assert True`.
-
-    Static and conservative: a skip inside a condition, or a constant assert next to real
-    code, passes. Files in `exclude` (the authoritative E2E files, which have their own
-    `e2e-product-tests` check and can't be edited by the fixer) are not inspected.
-    """
+    """Fail on tests that can never fail: unconditional skips, empty bodies, `assert True`."""
     started = time.monotonic()
     root = app_dir.resolve() if app_dir.is_dir() else app_dir
     excluded = {normalize_rel_path(p).casefold() for p in exclude}
@@ -892,106 +818,6 @@ def normalize_rel_path(path: str) -> str:
     return PurePosixPath(path.replace("\\", "/")).as_posix()
 
 
-def e2e_file_hashes(files: Sequence[Any]) -> dict[str, str]:
-    """Compute SHA-256 digests keyed by normalized path for authoritative E2E test files."""
-    hashes: dict[str, str] = {}
-    for entry in files:
-        rel = normalize_rel_path(str(entry.path))
-        content = str(entry.content)
-        # materialize_files canonicalizes generated text files with a final newline.
-        if content and not content.endswith("\n"):
-            content += "\n"
-        hashes[rel] = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    return hashes
-
-
-def check_e2e_tests(
-    app_dir: Path,
-    expected_files: list[str],
-    *,
-    verifiable: bool = True,
-    unverifiable_reason: str | None = None,
-    expected_hashes: dict[str, str] | None = None,
-) -> CheckResult:
-    """Verify researcher/QA-generated black-box E2E product tests remain intact and runnable."""
-    started = time.monotonic()
-    root = app_dir.resolve() if app_dir.is_dir() else app_dir
-    issues: list[str] = []
-    notes: list[str] = []
-    present: list[str] = []
-
-    if not verifiable and not expected_files:
-        reason = (unverifiable_reason or "Marked unverifiable offline").strip()
-        return CheckResult(
-            name="e2e-product-tests",
-            command="black-box E2E product test applicability check",
-            passed=True,
-            exit_code=0,
-            duration_ms=round((time.monotonic() - started) * 1000, 1),
-            stdout=f"unverifiable offline: {reason}",
-            stderr="",
-        )
-
-    if not expected_files:
-        issues.append("No E2E test files were generated.")
-
-    for rel in expected_files:
-        target = (root / rel).resolve()
-        if root not in target.parents:
-            issues.append(f"{rel}: path escapes app directory")
-            continue
-        if not target.is_file():
-            issues.append(f"Missing required E2E product test file: {rel}")
-            continue
-        try:
-            text = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            issues.append(f"{rel}: unreadable ({exc})")
-            continue
-        present.append(rel)
-        untouched = False
-        if expected_hashes is not None:
-            expected_sha = expected_hashes.get(normalize_rel_path(rel))
-            if expected_sha is None:
-                issues.append(f"{rel}: no authoritative SHA-256 digest was provided")
-            else:
-                # Hash the bytes on disk: reading as text folds \r\n into \n.
-                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-                if actual_sha != expected_sha:
-                    issues.append(
-                        f"{rel}: modified from authoritative E2E suite (sha256 mismatch)"
-                    )
-                else:
-                    untouched = True
-        content_issues: list[str] = []
-        if not _E2E_DEF_RE.search(text):
-            content_issues.append(f"{rel}: contains no test definitions")
-        if not _E2E_ASSERT_RE.search(text):
-            content_issues.append(f"{rel}: contains no assertions")
-        skip_lines = unconditional_skip_lines(rel, text)
-        if skip_lines:
-            where = ", ".join(str(n) for n in skip_lines[:5])
-            content_issues.append(f"{rel}: contains unconditional skip marker (line {where})")
-        if untouched:
-            # The file is exactly what the E2E stage wrote, and nobody may change it, so these
-            # can't be fixed by the builder or fixer: report them without failing the check.
-            notes.extend(f"note (authoritative file, not failing): {i}" for i in content_issues)
-        else:
-            issues.extend(content_issues)
-
-    passed = not issues
-    cmd_files = ", ".join(expected_files) if expected_files else "none"
-    return CheckResult(
-        name="e2e-product-tests",
-        command=f"black-box E2E product test integrity ({cmd_files})",
-        passed=passed,
-        exit_code=0 if passed else 1,
-        duration_ms=round((time.monotonic() - started) * 1000, 1),
-        stdout="\n".join([", ".join(present), *notes]).strip(),
-        stderr="\n".join(issues),
-    )
-
-
 async def verify_app(
     app_dir: Path,
     *,
@@ -1000,11 +826,7 @@ async def verify_app(
     allow_custom_commands: bool = False,
     lint_exclude: list[str] | None = None,
 ) -> tuple[str, list[CheckResult]]:
-    """Detect the project stack and run automated build, lint, and test checks.
-
-    `lint_exclude` lists files (relative to `app_dir`) that the lint step skips: the
-    authoritative E2E tests, which the builder and fixer are not allowed to change.
-    """
+    """Detect the project stack and run automated build, lint, and test checks."""
     if not app_dir.is_dir():
         return (
             "other",

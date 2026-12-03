@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas.pipeline import verify
+from atlas import verify
 from atlas.schemas import CheckResult
 
 

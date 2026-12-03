@@ -129,8 +129,8 @@ limits:
         ),
         (
             "roles:\n  p: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 10\n"
-            "  timeout_seconds: 5\n  max_fix_rounds: -1\n",
-            "max_fix_rounds",
+            "  timeout_seconds: 5\n  repair_attempts: -1\n",
+            "repair_attempts",
         ),
         (
             "roles:\n  p: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 10\n"

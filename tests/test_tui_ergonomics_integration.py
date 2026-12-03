@@ -18,6 +18,7 @@ from rich.console import Console
 from atlas.lessons import LESSONS_REL, LessonStore
 from atlas.router import ModelRouter
 from atlas.tui import drivers as drivers_module
+from atlas.tui import ergonomics as ergonomics_module
 from atlas.tui import tools as tui_tools
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
@@ -93,6 +94,18 @@ async def _echo(text: str, _toolkit: Any) -> str:
     return f"answer to: {text[:40]}"
 
 
+def _no_review(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Plan review stand-in: records the call, returns no review (never runs claude/agy)."""
+    seen: list[dict[str, Any]] = []
+
+    async def fake_consult(**kwargs: Any) -> None:
+        seen.append(kwargs)
+        return None
+
+    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", fake_consult)
+    return seen
+
+
 # -- /btw ------------------------------------------------------------------------------------
 
 
@@ -143,15 +156,23 @@ async def test_plan_is_read_only_saved_and_approval_binds_hash(monkeypatch, tmp_
         return "Implemented."
 
     calls = _script_model(monkeypatch, turn)
-    _answers(monkeypatch, sess, ["p"])
+    _no_review(monkeypatch)
+
+    async def offline_models(**_kwargs: Any) -> list[Any]:
+        return []  # never run `agy models` in tests
+
+    monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", offline_models)
+    _answers(monkeypatch, sess, ["p", "1"])  # build, then option 1 = the current model
     await sess.handle_slash("plan", ["add", "login"], "add login")
 
     assert calls[0]["permission_mode"] == "read-only" and calls[0]["allow_shell"] is False
     assert calls[1]["permission_mode"] == "ask"  # restored for the implementation turn
     assert sess.meta.permissions == "ask"
     folder = sess.workspace / ".atlas" / "artifacts"
-    plan_text = (folder / "plan.md").read_text(encoding="utf-8")
+    plan_text = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
     assert plan_text.startswith("# Plan: add login") and "Test first" in plan_text
+    assert (folder / "plan.md").read_text(encoding="utf-8") == plan_text
+    assert "PLAN.md" in calls[1]["user_text"]
     approval = json.loads((folder / "plan.approval.json").read_text(encoding="utf-8"))
     assert approval["sha256"] in calls[1]["user_text"]
     assert not (sess.workspace / "x.py").exists()
@@ -161,6 +182,7 @@ async def test_plan_is_read_only_saved_and_approval_binds_hash(monkeypatch, tmp_
 async def test_plan_revise_then_cancel(monkeypatch, tmp_path):
     sess, console = _session(tmp_path)
     calls = _script_model(monkeypatch, _echo)
+    _no_review(monkeypatch)
     _answers(monkeypatch, sess, ["r", "use OAuth", "c"])
     await sess.handle_slash("plan", ["login"], "login")
     assert len(calls) == 2
@@ -176,6 +198,7 @@ async def test_plan_restores_permissions_when_the_turn_fails(monkeypatch, tmp_pa
         raise RuntimeError("model down")
 
     _script_model(monkeypatch, boom)
+    _no_review(monkeypatch)
     sess.meta.permissions = "auto-edit"
     with pytest.raises(RuntimeError):
         await sess.handle_slash("plan", ["x"], "x")

@@ -61,6 +61,7 @@ from .handoff import (
     run_scratch_handoff,
     workspace_hashes,
 )
+from .models import AGY_FALLBACK_MODELS, CLAUDE_CODE_MODELS, resolve_harness_model
 from .supervisors import (
     ConsolidatedGuidance,
     consult_supervisors_parallel,
@@ -408,7 +409,22 @@ class LocalGemmaDriver:
 
             switcher = SwitchLLMTool(
                 _switch_fn,
-                allowed_profiles=("sonnet", "opus", "neon-medium", "neon-high", "neon"),
+                allowed_profiles=tuple(
+                    dict.fromkeys(
+                        [
+                            *(m.id for m in CLAUDE_CODE_MODELS),
+                            *(m.id for m in AGY_FALLBACK_MODELS),
+                            "neon",
+                            "neon-low",
+                            "neon-medium",
+                            "neon-high",
+                            "neon-xhigh",
+                            "carbon",
+                            "hydrogen",
+                            "orchestrator",
+                        ]
+                    )
+                ),
             )
             tools = [*tools, SWITCH_LLM_SCHEMA]
         # Live plan tools fill whatever is left of the local tool budget.
@@ -708,14 +724,19 @@ class LocalGemmaDriver:
 
 
 class HarnessChatDriver:
-    """Direct Claude Code (`sonnet`/`opus`) or Antigravity (`neon-medium`/`neon-high`) driver."""
+    """Direct Claude Code or Antigravity CLI chat driver supporting all harness models."""
 
     MODEL_MAP = {
         "sonnet": ("claude_code", "sonnet"),
         "opus": ("claude_code", "opus"),
+        "haiku": ("claude_code", "haiku"),
+        "fable": ("claude_code", "fable"),
         "neon-medium": ("agy", "gemini-4-neon-medium"),
         "neon": ("agy", "gemini-4-neon-medium"),
         "neon-high": ("agy", "gemini-4-neon-high"),
+        "neon-xhigh": ("agy", "gemini-4-neon-xhigh"),
+        "neon-low": ("agy", "gemini-4-neon-low"),
+        **{m.id: (m.provider, m.model) for m in AGY_FALLBACK_MODELS},
     }
 
     def __init__(
@@ -726,10 +747,11 @@ class HarnessChatDriver:
         claude_adapter: ClaudeCodeAdapter | None = None,
         agy_adapter: AntigravityCLIAdapter | None = None,
     ) -> None:
-        if driver_name not in self.MODEL_MAP:
+        resolved = resolve_harness_model(driver_name)
+        if resolved is None:
             raise ValueError(f"Unsupported harness driver: {driver_name}")
         self.driver_name = driver_name
-        self.provider, self.model = self.MODEL_MAP[driver_name]
+        self.provider, self.model, _ = resolved
         self.router = router
         self.claude = claude_adapter or ClaudeCodeAdapter()
         self.agy = agy_adapter or AntigravityCLIAdapter()

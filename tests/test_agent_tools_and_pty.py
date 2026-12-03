@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-from atlas import events
 from atlas.engine.agent_tools import (
     AGENT_TOOL_NAMES,
     AgentToolState,
@@ -168,19 +167,6 @@ async def test_task_tracker_plan_view_and_tracking_block():
     assert state.tracking_block().endswith("Focus: writing the parser tests")
 
 
-async def test_agent_events_reach_the_run_event_bus():
-    bus = events.RunEventBus(persist=False)
-    events.attach(bus)
-    try:
-        state = AgentToolState(stage="build")
-        await state.update_focus(focus="building the login page")
-        await state.update_steps(steps=["a", "b", "c"])
-    finally:
-        events.detach(bus)
-    kinds = [e["kind"] for e in bus.events_after(0)]
-    assert "focus_updated" in kinds and "steps_updated" in kinds
-
-
 async def test_think_is_a_noop_scratchpad():
     state, seen = _state()
     assert await state.think(thought="Check the parser first") == "Thought noted."
@@ -319,8 +305,6 @@ async def test_local_build_offers_and_runs_agent_tools_when_enabled(tmp_path):
                                                             usage=usage)
         return 200, "text/event-stream", _sse_text_turn("Done.", usage=usage)
 
-    bus = events.RunEventBus(persist=False)
-    events.attach(bus)
     base_url, srv, thread = _start_mock_openai_server(handler)
     try:
         await LocalOpenAIAdapter().run_workspace_task(
@@ -332,7 +316,6 @@ async def test_local_build_offers_and_runs_agent_tools_when_enabled(tmp_path):
             agent_tools=True,
         )
     finally:
-        events.detach(bus)
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2.0)
@@ -342,7 +325,6 @@ async def test_local_build_offers_and_runs_agent_tools_when_enabled(tmp_path):
     assert "run_command" not in names and len(names) <= MAX_LOCAL_TOOLS
     tool_msgs = [m for m in seen[1]["messages"] if m.get("role") == "tool"]
     assert tool_msgs[-1]["content"] == "Steps updated (0/3 done)."
-    assert any(e["kind"] == "steps_updated" for e in bus.events_after(0))
     assert (app_dir / "app.py").read_text(encoding="utf-8") == "print(1)\n"
 
 

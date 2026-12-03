@@ -1,5 +1,7 @@
 # Atlas Harness Engineering Upgrade Build Plan
 
+> **Partly history (2026-12-03).** The inner engine, ACP, sandbox and chat ergonomics described here are still in use (`src/atlas/engine/`, `src/atlas/tui/`); the parts about `atlas run/build`, the workflow UI and pipeline roles describe code that was removed.
+
 > **Status:** Signed off with the six recommended defaults (§6) · Waves 0–4 done & verified on macOS (skills parts paused), Wave 5 deferred · see Implementation status · 2026-12-02
 > **Governing ADR:** [`docs/decisions/0002-harness-engineering-upgrades.md`](decisions/0002-harness-engineering-upgrades.md) (33 items: `A1–A11`, `B1–B9`, `C1–C9`, `D1–D4`)
 > **Related Plans:** [`docs/decisions/0001-phase1-plain-python.md`](decisions/0001-phase1-plain-python.md) · [`docs/SUPERPOWERS_ALIGNMENT_PLAN.md`](SUPERPOWERS_ALIGNMENT_PLAN.md) · [`docs/INTERACTIVE_CLI_PLAN.md`](INTERACTIVE_CLI_PLAN.md) · [`ARCHITECTURE.md`](../ARCHITECTURE.md)

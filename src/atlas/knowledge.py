@@ -30,6 +30,20 @@ _SCROLL_PAGE_SIZE = 250
 _MAX_SCROLL_PER_COLLECTION = 1500
 
 
+AUTO_CONTEXT_MODES: tuple[str, ...] = ("always", "keywords", "off")
+
+
+def parse_auto_context(raw: Any) -> str:
+    """`knowledge.auto_context` as a mode. `true` (and unset) keep the original keyword-only
+    behaviour; `false` is "off"."""
+    if raw is None or raw is True:
+        return "keywords"
+    if raw is False:
+        return "off"
+    mode = str(raw).strip().lower()
+    return mode if mode in AUTO_CONTEXT_MODES else "keywords"
+
+
 @dataclass(frozen=True)
 class KnowledgeConfig:
     """Resolved Qdrant + Obsidian/wiki configuration (env overrides config)."""
@@ -40,7 +54,10 @@ class KnowledgeConfig:
     embedding_model: str = _DEFAULT_EMBED_MODEL
     embedding_dim: int = _DEFAULT_EMBED_DIM
     brain_path: Path = field(default_factory=lambda: _DEFAULT_BRAIN_PATH.expanduser())
-    auto_context: bool = True
+    # When Atlas searches Qdrant and the brain itself before a chat model answers:
+    # "always" (every question), "keywords" (only when the message names Qdrant, Obsidian,
+    # the brain or the wiki), or "off". See `auto_knowledge_block`.
+    auto_context: str = "keywords"
     max_results: int = 5
     timeout_seconds: float = 15.0
 
@@ -74,7 +91,7 @@ class KnowledgeConfig:
             embedding_model=embed_model or _DEFAULT_EMBED_MODEL,
             embedding_dim=embed_dim,
             brain_path=Path(brain_raw).expanduser(),
-            auto_context=bool(raw.get("auto_context", True)),
+            auto_context=parse_auto_context(raw.get("auto_context")),
             max_results=max(1, int(raw.get("max_results") or 5)),
             timeout_seconds=float(raw.get("timeout_seconds") or 15.0),
         )
@@ -906,9 +923,7 @@ async def build_knowledge_context_block(
             )
             note_list = list(res.notices)
             if res.hits:
-                note_list.append(
-                    f"Retrieved {len(res.hits)} Qdrant hit(s) ({res.mode}) for harness context."
-                )
+                note_list.append(f"Qdrant: {len(res.hits)} hit(s) ({res.mode})")
                 return format_qdrant_results(res, max_chars=3000), note_list
             return "", note_list
         except Exception as exc:
@@ -921,9 +936,7 @@ async def build_knowledge_context_block(
             )
             note_list = list(res.notices)
             if res.hits:
-                note_list.append(
-                    f"Retrieved {len(res.hits)} Obsidian/wiki note(s) for harness context."
-                )
+                note_list.append(f"Obsidian: {len(res.hits)} note(s)")
                 return format_brain_results(res, max_chars=3000), note_list
             return "", note_list
         except Exception as exc:
@@ -947,3 +960,75 @@ async def build_knowledge_context_block(
         + "\n</RETRIEVED_KNOWLEDGE>"
     )
     return block, notices
+
+
+# ---------------------------------------------------------------------------
+# Search first: Atlas looks in Qdrant and the brain before the chat model answers
+# ---------------------------------------------------------------------------
+
+# Words that say nothing about *what* to look up. Brain search scores every word, so a raw
+# "what is the JLP payments platform?" would rank notes by "what", "is" and "the".
+_GROUNDING_STOPWORDS = frozenset(
+    """
+    a an the and or but if then so than as of to in on at by for from with without about
+    into onto over under after before between through is are was were be been being am do
+    does did done doing have has had having can could should would will shall may might
+    must i me my mine myself we us our ours you your yours he him his she her it its they
+    them their this that these those there here what which who whom whose when where why
+    how whats what's please pls thanks thank ok okay yes no not hi hello hey tell show
+    explain give find get let make know need want like just also more some any all again
+    qdrant obsidian brain wiki vault rag notes note search searching searched check look
+    kb knowledge base didn don doesn isn wasn aren weren won wouldn couldn shouldn haven
+    hasn ll ve re
+    """.split()
+)
+_MAX_GROUNDING_TERMS = 12
+
+
+def grounding_query(text: str) -> str:
+    """The words of a chat message worth searching for (filler words dropped); "" when the
+    message has none (e.g. "thanks", "ok")."""
+    terms: list[str] = []
+    for tok in _tokenize(text):
+        if len(tok) < 2 or tok in _GROUNDING_STOPWORDS or tok in terms:
+            continue
+        terms.append(tok)
+        if len(terms) >= _MAX_GROUNDING_TERMS:
+            break
+    return " ".join(terms)
+
+
+async def auto_knowledge_block(
+    prompt_text: str,
+    cfg: KnowledgeConfig,
+    *,
+    qdrant_transport: httpx.AsyncBaseTransport | None = None,
+    embed_transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[str, list[str], bool]:
+    """Search the user's knowledge for a chat message, per `cfg.auto_context`.
+
+    - "always": Qdrant and the brain, for every message with something to search for.
+    - "keywords": only the sources the message names (Qdrant, Obsidian/brain/wiki).
+    - "off": nothing.
+
+    Returns `(block, notices, searched)`: the `<RETRIEVED_KNOWLEDGE>` block ("" when nothing
+    matched), notices ("Qdrant: 3 hit(s) (semantic)", failures), and whether a search ran.
+    """
+    mode = cfg.auto_context
+    if mode == "always":
+        sources = {"qdrant", "brain"}
+    elif mode == "keywords":
+        sources = detect_knowledge_sources(prompt_text)
+    else:
+        return "", [], False
+    query = grounding_query(prompt_text)
+    if not sources or not query:
+        return "", [], False
+    block, notices = await build_knowledge_context_block(
+        query,
+        cfg,
+        sources=sources,
+        qdrant_transport=qdrant_transport,
+        embed_transport=embed_transport,
+    )
+    return block, notices, True

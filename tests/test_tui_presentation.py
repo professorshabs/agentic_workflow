@@ -243,8 +243,8 @@ def test_no_color_dumb_term_and_non_tty_fallback(monkeypatch, tmp_path):
 
     raw = buf.getvalue()
     assert "\x1b[" not in raw
-    assert "YOU" in raw
-    assert ">" in raw
+    assert "YOU" not in raw
+    assert "> What is JLP?" in raw
     assert "ACTIVITY" in raw
     assert "brain search" in raw
     assert "ATLAS" in raw
@@ -414,13 +414,11 @@ def test_prompt_message_and_style_builder():
     brand = BrandIdentity()
     msg, style = build_prompt_spec(brand, interactive_color=True)
     text_joined = "".join(fragment for _cls, fragment in msg)
-    assert "YOU" in text_joined
-    assert "❯" in text_joined
+    assert text_joined == "❯ "  # no YOU label: the arrow between two borders
     assert style is not None
 
     plain_msg, plain_style = build_prompt_spec(brand, interactive_color=False)
-    assert isinstance(plain_msg, str)
-    assert "YOU" in plain_msg and ">" in plain_msg
+    assert plain_msg == "> "
     assert plain_style is None
 
 

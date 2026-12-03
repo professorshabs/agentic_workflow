@@ -43,9 +43,10 @@ from atlas.tui.keys import InterruptWatcher
 from atlas.tui.renderer import TUIRenderer
 from atlas.tui.session import SessionStore
 from atlas.tui.supervisors import (
+    AnswerReview,
     ConflictMergeOutput,
-    ConsolidatedGuidance,
-    IndividualSupervisorReport,
+    ReviewedAnswer,
+    ReviewerReport,
     SupervisorAdvice,
     consult_supervisors_parallel,
 )
@@ -579,30 +580,30 @@ async def test_oversized_model_is_never_unloaded_without_yes(monkeypatch, tmp_pa
 async def test_supervise_and_handoff_reach_the_chat_ledger(monkeypatch, tmp_path):
     sess, _ = _session(tmp_path)
 
-    guidance = ConsolidatedGuidance(
-        diagnosis="d",
+    reviewed = ReviewedAnswer(
+        better_answer="Check the expiry before saving the token.",
         consolidator="agy/gemini-4-neon-medium",
-        individual_reports=[
-            IndividualSupervisorReport(
+        reviewers=[
+            ReviewerReport(
                 name="sonnet",
                 model="sonnet",
                 harness="claude_code",
-                advice=ADVICE,
+                review=AnswerReview(better_answer="a"),
                 usage=_usage("sonnet", "claude_code"),
             ),
-            IndividualSupervisorReport(
+            ReviewerReport(
                 name="neon-medium",
                 model="gemini-4-neon-medium",
                 harness="agy",
-                advice=ADVICE,
+                review=AnswerReview(better_answer="b"),
                 usage=_usage("gemini-4-neon-medium", "agy"),
             ),
         ],
         arbiter_usage=_usage("gemini-4-neon-medium", "agy", 50),
     )
 
-    async def fake_consult(**_kw: Any) -> ConsolidatedGuidance:
-        return guidance
+    async def fake_review(**_kw: Any) -> ReviewedAnswer:
+        return reviewed
 
     async def fake_handoff(**_kw: Any) -> handoff_module.HandoffResult:
         return handoff_module.HandoffResult(
@@ -614,9 +615,13 @@ async def test_supervise_and_handoff_reach_the_chat_ledger(monkeypatch, tmp_path
             usage=_usage("sonnet", "claude_code", 400),
         )
 
-    monkeypatch.setattr(app_module, "consult_supervisors_parallel", fake_consult)
+    monkeypatch.setattr(app_module, "review_answer_parallel", fake_review)
     monkeypatch.setattr(handoff_module, "run_scratch_handoff", fake_handoff)
 
+    sess.history = [
+        {"role": "user", "content": "why does login fail?"},
+        {"role": "assistant", "content": "The token is saved early."},
+    ]
     await sess.handle_slash("supervise", ["why?"], "why?")
     await sess.handle_slash("handoff", ["sonnet", "fix", "it"], "sonnet fix it")
 

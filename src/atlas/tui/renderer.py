@@ -376,7 +376,7 @@ class TUIRenderer:
         else:
             for item in info_lines:
                 self.console.print(item, overflow="fold")
-        self.console.print(self._rule())
+        # No closing rule: the input line's top border follows (it used to print twice).
 
     def render_resume_hint(self, session_id: str) -> None:
         cmd = self.brand.cli_command
@@ -410,14 +410,16 @@ class TUIRenderer:
         self.console.print(out, overflow="fold")
 
     def render_user_prompt(self, text: str) -> None:
+        """Echo a sent message the way the input line looks: `❯ text` between borders."""
         plain = self._is_plain()
         marker = "❯ " if self._use_unicode() else "> "
         self.console.print()
-        self.console.print(Text("YOU", style="none" if plain else "dim bold"))
+        self.render_prompt_divider()
         line = Text()
         line.append(marker, style="none" if plain else f"bold {self.brand.accent_prompt}")
         line.append(text)
         self.console.print(line, overflow="fold")
+        self.render_prompt_divider()
 
     def render_shell_result(
         self, command: str, output: str, *, exit_code: int | None = None

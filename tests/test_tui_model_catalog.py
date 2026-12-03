@@ -410,14 +410,18 @@ async def test_tui_supervisors_supervise_model_and_handoff_all_models(monkeypatc
     await sess.handle_slash("supervisors", [], "")
     assert sess.meta.supervisors == ["fable", "gemini-4-neon-xhigh"]
 
-    # /supervise --models ... overrides for that consultation
+    # /supervise --models ... overrides for that review (it reviews the last answer)
     seen_supervisors: list[list[str]] = []
 
-    async def fake_consult(**kwargs):
+    async def fake_review(**kwargs):
         seen_supervisors.append(list(kwargs["supervisors"]))
         return None
 
-    monkeypatch.setattr("atlas.tui.app.consult_supervisors_parallel", fake_consult)
+    sess.history = [
+        {"role": "user", "content": "why is login slow?"},
+        {"role": "assistant", "content": "Probably the DB."},
+    ]
+    monkeypatch.setattr("atlas.tui.app.review_answer_parallel", fake_review)
     await sess.handle_slash(
         "supervise",
         ["--models", "haiku,gemini-4-hydrogen-high", "check", "races"],

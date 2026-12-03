@@ -1,5 +1,7 @@
 # Atlas Terminal Presentation Design
 
+> **Update (2026-12-03).** The `YOU` label above each message is gone. The input line is now `❯ ` between two borders (the divider above it and the first line of the bottom toolbar), with the status line right under it; sent messages keep both borders in the scrollback. Plain terminals show `> ` (with the mode in front, e.g. `(plan) > `). See `build_prompt_spec` and `CompactPromptSession` in `src/atlas/tui/app.py`.
+
 > **Status:** Implemented (5-row side-by-side LUNGISI crest, Lungisi green/gold Markdown theme, `!cmd` direct shell escape with tree output, `?` shortcuts & bottom bar, compact header/status bar, numbered `TurnActivity` rows, pipe-safe wide-table wrapping, `NO_COLOR`/narrow-width fallbacks, styled `YOU` / `❯` prompt, and visible partial answers on cancellation/errors); 2026-12-01.
 > **Scope:** Improve Atlas chat input and output hierarchy while preserving the current content,
 > session details, tool activity, controls, and inline-scrollback workflow.

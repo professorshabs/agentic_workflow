@@ -1,5 +1,7 @@
 # Atlas Interactive CLI Plan
 
+> **Update (2026-12-03, later).** `/supervise` changed: the supervisors now review your last question and the chat model's answer (with the Qdrant / Obsidian excerpts it had) and write a better answer, which becomes the latest reply. `/supervise opus` picks models for one call; several reviews are merged by `chat.review_merger` (default Sonnet), not by `chat.consolidator`, which still merges Gemma's escalation guidance and plan reviews. Atlas also searches Qdrant and Obsidian before every chat answer (`knowledge.auto_context: always`). Current behaviour: [TESTING_AND_DEPLOYING.md](TESTING_AND_DEPLOYING.md#command-reference).
+
 > **Partly history (2026-12-03).** Chat `/build` and `/spec` were removed with the spec-to-app pipeline. Their place is taken by `/plan`: requirements -> `PLAN.md` -> supervisor review -> one revision -> build with a picked model (also offered when you type requirements into an empty folder). Supervisors and hand-off now accept any Claude Code or `agy` model. See [README](../README.md).
 
 > **Status:** Implemented (Phases 1–6: `local_bootstrap.py`, `src/atlas/tui/`, CLI `--resume`/`-c`/`chat`/`stop-local`; Wave 4 ergonomics; [ATLAS_TUI_PRESENTATION_DESIGN.md](ATLAS_TUI_PRESENTATION_DESIGN.md); [TUI_TIER1_DESIGN.md](TUI_TIER1_DESIGN.md); `/generate-skill`) · 2026-12-02. User decisions are recorded under [Decisions](#decisions).

@@ -153,6 +153,7 @@ chat:
   supervisors: [sonnet, neon-medium] # any Claude Code and/or AGY models, asked in parallel (read-only)
   plan_review: true                # /plan: supervisors review PLAN.md, then one revision
   consolidator: always_neon        # Neon Medium merges answers (or on_conflict: only when they differ)
+  review_merger: sonnet            # /supervise: merges the supervisors' reviews into one answer (any Claude Code / agy model)
   guidance_max_tokens: 2000
   handoff: [sonnet, neon-medium]   # any Claude Code and/or AGY models in priority order
   openrouter_fallback: ask         # ask | never
@@ -172,7 +173,9 @@ knowledge:
   embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: ~/Documents/brain/open_brain
-  auto_context: true
+  # always: search Qdrant + Obsidian before every chat answer (all chat models);
+  # keywords: only when the message names Qdrant / Obsidian / brain / wiki; off
+  auto_context: always
   max_results: 5
   timeout_seconds: 15
 

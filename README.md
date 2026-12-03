@@ -31,6 +31,21 @@ cp .env.example .env                  # optional: OPENROUTER_API_KEY, GEMINI_API
 atlas doctor                          # checks claude, agy, LM Studio / Ollama, keys and skills
 ```
 
+`atlas` is on your PATH only while this venv is active. To run it in any folder (once per machine, from the repository root):
+
+```bash
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$PWD/.venv/bin/atlas" "$HOME/.local/bin/atlas"
+
+grep -Fqx 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.zshrc" ||
+  printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$HOME/.zshrc"
+
+export PATH="$HOME/.local/bin:$PATH"
+atlas --version
+```
+
+The link runs the venv's own Python, so no venv needs to be active, and from any folder Atlas still reads this repository's `.env` and `config/harness.yaml` (unless that folder has its own `config/`). Details: [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md#run-atlas-from-any-folder).
+
 What each model needs:
 
 | Model | Needs |
@@ -53,7 +68,7 @@ atlas -p "explain src/app.py" # one prompt, no TUI
 
 ### In an existing codebase
 
-Ask questions or ask for changes. The chat model reads files, searches, edits and runs commands through Atlas's tools. Each edit and command follows the permission mode:
+Ask questions or ask for changes. Before each answer, Atlas searches your Qdrant store and Obsidian notes and sends the best matches with your message (see [Knowledge sources](#knowledge-sources)). The chat model reads files, searches, edits and runs commands through Atlas's tools. Each edit and command follows the permission mode:
 
 - **ask** (default): every edit and command asks first.
 - **auto-edit**: edits apply without asking; commands still ask.
@@ -67,6 +82,10 @@ When the local model gets stuck, Atlas escalates:
 3. OpenRouter is used only if you say yes.
 
 Claude Code and `agy` chat models run their own tools in a copy of the folder. Their changes come back as a diff: in `ask` mode you approve it, in `auto-edit` it applies, and in `read-only` it is discarded.
+
+For a second opinion on any answer, run `/supervise`. Your supervisors (Sonnet and Neon Medium by default) review your question and the answer in parallel, read-only, with the same Qdrant and Obsidian excerpts. Sonnet merges their reviews (`chat.review_merger`). You see a short list of what the answer got wrong or missed, then the better answer, which becomes the latest reply. `/supervise opus` asks only Opus.
+
+The input line is `❯` between two thin borders, with the status line (mode, model, context use) underneath. In plain terminals (`NO_COLOR`, `TERM=dumb`) it is `> `, with the mode in front, e.g. `(plan) > `.
 
 ### In an empty folder
 
@@ -89,7 +108,7 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 | `/plan <what>` | Plan to `PLAN.md`, supervisor review, one revision, then build with a picked model. |
 | `/model [name]` | Switch chat model (picker without a name): `gemma`, any Claude Code or `agy` model, or an OpenRouter id. |
 | `/supervisors [models\|reset]` | Pick the supervisor panel (any mix of Claude Code and `agy` models). |
-| `/supervise [--select\|--models a,b] [question]` | Ask the supervisors now; `--raw` shows each answer. |
+| `/supervise [models] [--merge-by M] [focus]` | The supervisors review your last question and the answer in parallel, list what was wrong or missing, and write a better answer that becomes the latest reply. Bare: your panel (Sonnet \|\| Neon Medium), merged by Sonnet. `/supervise opus` asks only Opus; `--merge-by` picks another merger for one call; `--raw` also shows each review. |
 | `/handoff [--select\|<model>] [task]` | Give the task to a Claude Code or `agy` model in a scratch copy; you approve the diff. |
 | `/permissions ask\|auto-edit\|read-only` | Approval mode. |
 | `/goal [--check 'pytest -q'] <objective>` | Keep working until the checks pass. |
@@ -123,7 +142,7 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 4. Atlas's own `config/harness.yaml`.
 
 - [`config/harness.yaml`](config/harness.yaml), the everyday profile:
-  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator, `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, theme and streaming;
+  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, theme and streaming;
   - `backends.builder` holds the local Gemma choice (LM Studio first, then Ollama; 12B only; at least 49K context);
   - `knowledge:` and `skill_gen:` are also here.
 - [`config/models.yaml`](config/models.yaml) is a pure-OpenRouter profile.
@@ -135,7 +154,7 @@ Every chat model can use two local, read-only sources (`knowledge:` in the confi
 - **Qdrant** at `http://localhost:6333`: collections `knowledge_base` and `ee_playbooks__active`. With `GEMINI_API_KEY` it embeds queries with `gemini-embedding-2`; without it, it falls back to lexical scoring.
 - **The Obsidian brain** at `~/Documents/brain/open_brain`: `machine/wiki/`, `machine/` and `human/`. `.obsidian/`, `.git/`, `~/Documents/brain/personal/` and path traversal are blocked.
 
-Gemma and OpenRouter models call `search_qdrant`, `search_brain` and `read_brain_note` as tools. Claude Code and `agy` models get the results of `/qdrant` and `/brain`, and automatic context when a prompt mentions these sources.
+**Search first.** Before any chat model answers, Atlas searches both sources for your message (filler words dropped) and sends the best matches with it; you see `Searched Qdrant and Obsidian first: …`. `knowledge.auto_context` sets this: `always` (the shipped configs), `keywords` (only when the message mentions Qdrant, Obsidian, the brain or the wiki; `true` means this) or `off`. Gemma and OpenRouter models can also call `search_qdrant`, `search_brain` and `read_brain_note` as tools for more, and `/qdrant` and `/brain` add results to your next message for any model. `/supervise` gives the supervisors the same excerpts.
 
 ## Tokens and cost
 

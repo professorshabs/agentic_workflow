@@ -1,5 +1,7 @@
 # Atlas TUI Tier 1 Upgrade Design
 
+> **Update (2026-12-03).** The bottom toolbar's first line is now a border under the input line, and the toolbar sits directly under the input (`CompactPromptSession` stops prompt_toolkit reserving completion-menu rows and stretching the input to the bottom of the terminal). The mode (`plan`, `ml`) shows only in the toolbar, except in plain terminals, where the prompt carries it: `(plan, ml) > `.
+
 > **Status:** Implemented (2026-12-01) — Milestones M1–M6 complete; review fixes applied (§9).
 > **Builds on:** [ATLAS_TUI_PRESENTATION_DESIGN.md](ATLAS_TUI_PRESENTATION_DESIGN.md) (implemented baseline) and UX patterns from `xai-org/grok-build` (`--minimal` / pager) and `agy`.
 > **Scope:** Scrollback-native TUI upgrades on the existing Rich + `prompt_toolkit` stack (zero new runtime dependencies).

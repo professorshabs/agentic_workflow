@@ -77,6 +77,11 @@ def _validate_chat_config(chat: Any) -> None:
     plan_review = chat.get("plan_review")
     if plan_review is not None and not isinstance(plan_review, bool):
         raise ValueError("chat.plan_review must be true or false")
+    merger = chat.get("review_merger")
+    if merger is not None and (not isinstance(merger, str) or not merger.strip()):
+        raise ValueError(
+            "chat.review_merger must be a Claude Code or agy model name (e.g. sonnet)"
+        )
     consolidator = chat.get("consolidator")
     if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
         raise ValueError(
@@ -181,8 +186,13 @@ def _validate_knowledge_config(knowledge: Any) -> None:
         if ival is not None and (isinstance(ival, bool) or not isinstance(ival, int) or ival < 1):
             raise ValueError(f"knowledge.{int_key} must be an integer >= 1")
     auto_ctx = knowledge.get("auto_context")
-    if auto_ctx is not None and not isinstance(auto_ctx, bool):
-        raise ValueError("knowledge.auto_context must be true or false")
+    if auto_ctx is not None and not isinstance(auto_ctx, bool) and (
+        str(auto_ctx).strip().lower() not in ("always", "keywords", "off")
+    ):
+        raise ValueError(
+            "knowledge.auto_context must be always, keywords or off (true = keywords, "
+            "false = off)"
+        )
     timeout = knowledge.get("timeout_seconds")
     if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
         raise ValueError("knowledge.timeout_seconds must be > 0")

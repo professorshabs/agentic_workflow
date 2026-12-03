@@ -213,6 +213,12 @@ async def grep_search_workspace(
     return "\n".join(hits) if hits else f"(no matches for '{pattern}')"
 
 
+# Tools that read the user's knowledge (Qdrant, the Obsidian brain).
+KNOWLEDGE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"search_qdrant", "search_brain", "read_brain_note"}
+)
+
+
 def chat_tool_schemas(
     *, allow_shell: bool = True, include_consult: bool = True, include_undo: bool = False
 ) -> list[dict[str, Any]]:
@@ -502,6 +508,8 @@ class WorkspaceToolkit:
         self.command_failures: dict[str, int] = {}
         self.last_error: str | None = None
         self.files_touched: list[str] = []
+        # What the Qdrant / Obsidian tools returned this turn (`/supervise` passes it on).
+        self.knowledge_results: list[str] = []
         # Declines (by the user or the permission mode) are not model failures.
         self.declined_count = 0
         # Time spent waiting on the user or on supervisors, excluded from Gemma's time limit.
@@ -671,6 +679,8 @@ class WorkspaceToolkit:
             self.declined_count += 1
         else:
             self.tool_error_streak = 0
+            if name in KNOWLEDGE_TOOL_NAMES:
+                self.knowledge_results.append(out)
         return out
 
     def _notify_tool_end(

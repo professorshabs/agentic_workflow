@@ -22,16 +22,17 @@ from typing import Any
 
 import httpx
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import in_terminal, run_in_terminal
+from prompt_toolkit.application import get_app, in_terminal, run_in_terminal
 from prompt_toolkit.filters import Condition, has_completions
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.styles import Style
 from rich.console import Console
 
 from atlas.engine.agent_tools import AgentToolState
-from atlas.engine.condenser import summary_messages
+from atlas.engine.condenser import SUMMARY_ACK, SUMMARY_OPEN, summary_messages
 from atlas.engine.escape_filter import strip_pty_queries
 from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk
 from atlas.engine.sandbox import (
@@ -45,11 +46,12 @@ from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.knowledge import (
     KnowledgeConfig,
-    build_knowledge_context_block,
+    auto_knowledge_block,
     detect_knowledge_sources,
     format_brain_results,
     format_qdrant_collections,
     format_qdrant_results,
+    grounding_query,
     list_qdrant_collections,
     read_brain_note,
     search_brain,
@@ -93,6 +95,7 @@ from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics
 from .keys import InterruptWatcher
 from .models import (
     discover_available_harness_models,
+    format_model_display,
     is_harness_model,
     resolve_harness_model,
 )
@@ -107,10 +110,13 @@ from .slash import (
 from .streaming import LiveMarkdownStreamer
 from .supervisors import (
     ConsolidatedGuidance,
-    consult_supervisors_parallel,
+    ReviewedAnswer,
     format_guidance_for_gemma,
     format_raw_reports,
+    format_review_problems,
+    format_reviewer_reports,
     format_supervisors_label,
+    review_answer_parallel,
 )
 from .tool_blocks import describe_tool_call, describe_tool_start
 from .tools import WorkspaceToolkit
@@ -270,28 +276,56 @@ def build_prompt_spec(
     multiline: bool = False,
     theme: TUITheme | None = None,
 ) -> tuple[Any, Style | None]:
-    """Return `(message, style)` for the `prompt_toolkit` REPL prompt."""
-    tags: list[str] = []
-    if plan_next:
-        tags.append("plan")
-    if multiline:
-        tags.append("ml")
-    tag_suffix = f" ({', '.join(tags)})" if tags else ""
-    header = f"YOU{tag_suffix}\n"
+    """Return `(message, style)` for the `prompt_toolkit` REPL prompt.
+
+    In colour the input line is just `❯ ` between two borders: the divider printed above
+    it and the first line of the bottom toolbar below it; the toolbar also shows the mode
+    (plan, multiline). Plain terminals have no toolbar, so the mode stays on the line.
+    """
     if interactive_color:
         warn_color = theme.accent_warn if theme is not None else brand.accent_warn
         prompt_color = theme.accent_prompt if theme is not None else brand.accent_prompt
         prompt_style = f"bold {warn_color if plan_next else prompt_color}"
-        msg = FormattedText([("class:you", header), ("class:prompt", "❯ ")])
+        msg = FormattedText([("class:prompt", "❯ ")])
         style = Style.from_dict(
             {
-                "you": "ansibrightblack bold",
                 "prompt": prompt_style,
                 "bottom-toolbar": "noreverse ansibrightblack bg:default",
             }
         )
         return msg, style
-    return f"{header}> ", None
+    tags = [name for name, on in (("plan", plan_next), ("ml", multiline)) if on]
+    tag_prefix = f"({', '.join(tags)}) " if tags else ""
+    return f"{tag_prefix}> ", None
+
+
+class CompactPromptSession(PromptSession[str]):
+    """A `PromptSession` that keeps the bottom toolbar (and its border) right under the input.
+
+    Two prompt_toolkit defaults pushed the toolbar down, leaving blank lines between it and
+    the input: the input window reserves `reserve_space_for_menu` lines whenever
+    completion-while-typing is on, even with no menu open, and it stretches to fill every
+    row down to the bottom of the terminal. Here the input keeps its own height, and grows
+    only while a completion menu is open (the menu is drawn inside it).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        menu_closed = Condition(lambda: self.default_buffer.complete_state is None)
+        for window in self.layout.find_all_windows():
+            content = getattr(window, "content", None)
+            if getattr(content, "buffer", None) is self.default_buffer:
+                window.dont_extend_height = menu_closed
+
+    def _get_default_buffer_control_height(self) -> Dimension:
+        if (
+            self.completer is not None
+            and self.reserve_space_for_menu
+            and self.default_buffer.complete_state is not None
+            and not get_app().is_done
+        ):
+            return Dimension(min=self.reserve_space_for_menu)
+        return Dimension()
 
 
 class _WorkingStatus:
@@ -366,6 +400,27 @@ def _guidance_calls(guidance: ConsolidatedGuidance, prices: dict[str, Any]) -> l
     return calls
 
 
+def _review_calls(reviewed: ReviewedAnswer, prices: dict[str, Any]) -> list[dict[str, Any]]:
+    """Ledger entries for every supervisor / merge call behind a `/supervise` answer."""
+    calls = [
+        invocation_to_call_dict("chat_supervisor", rep.usage, prices)
+        for rep in reviewed.reviewers
+        if rep.usage is not None
+    ]
+    if reviewed.arbiter_usage is not None:
+        calls.append(invocation_to_call_dict("chat_consolidator", reviewed.arbiter_usage, prices))
+    return calls
+
+
+# The user turn `/supervise` records before the better answer. Earlier ones are skipped when
+# looking for the question, so a second `/supervise` still sees the original question.
+REVIEW_PROMPT_PREFIX = "Supervisor review ("
+
+
+def _split_models(raw: str) -> list[str]:
+    return [m.strip() for m in raw.split(",") if m.strip()]
+
+
 def _validate_session_workspace(meta: SessionMetadata, workspace: Path) -> None:
     """Prevent a resumed transcript from being attached to a different project."""
     stored = Path(meta.cwd).expanduser().resolve()
@@ -403,6 +458,16 @@ class AtlasInteractiveSession:
         self.history: list[dict[str, Any]] = []
         self.session_calls: list[dict[str, Any]] = []
         self.last_prompt: str = ""
+        # For `/supervise`, keyed by the answer text so a /rewind or /clear never pairs an
+        # answer with another turn's data: Qdrant / Obsidian excerpts the chat model had, and
+        # who wrote the answer.
+        self._last_turn_knowledge: tuple[str, list[str]] | None = None
+        self._last_answer_by: tuple[str, str] | None = None
+        # A `/supervise` answer for a Claude Code / agy chat model, whose own session
+        # doesn't contain it: sent with the next message.
+        self._pending_review_note: str | None = None
+        # Knowledge-search failures already shown this session (shown once, not per message).
+        self._shown_knowledge_notices: set[str] = set()
         self.cancel_event = asyncio.Event()
         # Esc / Ctrl+C while Atlas works: cancels a turn, or asks before cancelling a build.
         self.interrupt_event = asyncio.Event()
@@ -602,7 +667,7 @@ class AtlasInteractiveSession:
         bg_count = 0
         if hasattr(self, "bg_tasks"):
             bg_count = self.bg_tasks.running_count()
-        return format_bottom_toolbar(
+        line = format_bottom_toolbar(
             permissions=self.meta.permissions,
             plan_next=self._plan_next_turn,
             driver=self.meta.driver,
@@ -617,6 +682,9 @@ class AtlasInteractiveSession:
             transient_hint=hint,
             status_line_override=self._status_line_text,
         )
+        # The border under the input line (the divider printed before the prompt is above).
+        border = ("─" if self.renderer._use_unicode() else "-") * max(width, 10)
+        return f"{border}\n{line}"
 
     # -- interrupts ---------------------------------------------------------------------
 
@@ -1113,6 +1181,7 @@ class AtlasInteractiveSession:
         masked_text = self.secret_registry.mask_text(res.text)
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": masked_text})
+        self._last_answer_by = (masked_text, res.driver)
         self.meta.turn_count += 1
         if not self.meta.title and user_text.strip():
             self.meta.title = user_text.strip().splitlines()[0][:80]
@@ -1354,6 +1423,247 @@ class AtlasInteractiveSession:
             f"```yaml\n{yaml_snippet}\n```"
         )
 
+    # -- Search first (Qdrant / Obsidian) ----------------------------------------------------
+
+    def _previous_question(self) -> str:
+        for msg in reversed(self.history):
+            content = str(msg.get("content") or "")
+            if (
+                msg.get("role") == "user"
+                and not content.startswith(REVIEW_PROMPT_PREFIX)
+                and not content.startswith(SUMMARY_OPEN)
+            ):
+                return content
+        return ""
+
+    async def _auto_knowledge(self, text: str) -> str:
+        """Search Qdrant and the Obsidian brain for `text` (per `knowledge.auto_context`) and
+        say what was found. Returns the `<RETRIEVED_KNOWLEDGE>` block, or "".
+
+        A message that names the sources but nothing to look up ("it's in my obsidian")
+        searches for the previous question instead. A failure (Qdrant down, no key) is shown
+        once per session, not on every message.
+        """
+        cfg = self.knowledge_cfg
+        if cfg.auto_context == "off":
+            return ""
+        lookup = text
+        if not grounding_query(text) and detect_knowledge_sources(text):
+            lookup = self._previous_question() or text
+        self._working.start("Searching Qdrant and Obsidian...")
+        try:
+            block, notices, searched = await auto_knowledge_block(lookup, cfg)
+        finally:
+            self._working.stop()
+        if not searched:
+            return ""
+        found = [n for n in notices if n.startswith(("Qdrant: ", "Obsidian: "))]
+        for notice in notices:
+            if notice in found or notice in self._shown_knowledge_notices:
+                continue
+            self._shown_knowledge_notices.add(notice)
+            self.renderer.render_notice(notice, style="yellow")
+        summary = " · ".join(found) if block and found else "nothing relevant found"
+        self.renderer.render_notice(f"Searched Qdrant and Obsidian first: {summary}", style="cyan")
+        return block
+
+    # -- /supervise ------------------------------------------------------------------------
+
+    def _last_exchange(self) -> tuple[str, str, str, list[dict[str, Any]]]:
+        """`(question, answer, answered_by, earlier turns)` for the latest answer, or empty."""
+        hist = self.history
+        ai = next(
+            (i for i in range(len(hist) - 1, -1, -1) if hist[i].get("role") == "assistant"),
+            None,
+        )
+        if ai is None:
+            return "", "", "", []
+        answer = str(hist[ai].get("content") or "")
+        if not answer.strip() or answer.strip() == SUMMARY_ACK:
+            return "", "", "", []
+        qi = None
+        for i in range(ai - 1, -1, -1):
+            content = str(hist[i].get("content") or "")
+            if (
+                hist[i].get("role") == "user"
+                and not content.startswith(REVIEW_PROMPT_PREFIX)
+                and not content.startswith(SUMMARY_OPEN)
+            ):
+                qi = i
+                break
+        if qi is None:
+            return "", "", "", []
+        question = str(hist[qi].get("content") or "")
+        if self._last_answer_by is not None and self._last_answer_by[0] == answer:
+            answered_by = self._last_answer_by[1]
+        else:
+            answered_by = self.meta.driver
+        return question, answer, answered_by, list(hist[:qi])
+
+    def _knowledge_for(self, answer: str) -> list[str]:
+        """The Qdrant / Obsidian excerpts the chat model had when it wrote `answer`."""
+        if self._last_turn_knowledge is not None and self._last_turn_knowledge[0] == answer:
+            return list(self._last_turn_knowledge[1])
+        return []
+
+    def _take_review_note(self) -> str:
+        note, self._pending_review_note = self._pending_review_note, None
+        return note or ""
+
+    async def _supervise(self, args: list[str]) -> None:
+        """`/supervise [MODELS] [--select] [--models A,B] [--merge-by M] [--raw] [FOCUS]`: the
+        supervisors review your last question and the chat model's answer in parallel and
+        write a better answer (merged by `chat.review_merger`, default Sonnet), which becomes
+        the latest reply. With no answer yet, FOCUS is a question for them."""
+        show_raw = False
+        pick_sups = False
+        override: list[str] | None = None
+        merger = str(self.router.chat_config().get("review_merger") or "sonnet").strip()
+        rest: list[str] = []
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--raw":
+                show_raw = True
+            elif tok == "--select":
+                pick_sups = True
+            elif tok == "--models" and idx + 1 < len(args):
+                override = _split_models(args[idx + 1])
+                idx += 1
+            elif tok.startswith("--models="):
+                override = _split_models(tok.split("=", 1)[1])
+            elif tok == "--merge-by" and idx + 1 < len(args):
+                merger = args[idx + 1].strip()
+                idx += 1
+            elif tok.startswith("--merge-by="):
+                merger = tok.split("=", 1)[1].strip()
+            else:
+                rest.append(tok)
+            idx += 1
+        if resolve_harness_model(merger) is None:
+            self.renderer.render_error(
+                f"Unknown merge model '{merger}'. Use a Claude Code or agy model, e.g. "
+                "--merge-by sonnet."
+            )
+            return
+        # Leading model names pick the supervisors for this call: `/supervise opus`,
+        # `/supervise opus,neon-high check the SQL`.
+        if override is None and not pick_sups:
+            lead: list[str] = []
+            while rest:
+                parts = _split_models(rest[0])
+                if parts and all(resolve_harness_model(p) is not None for p in parts):
+                    lead.extend(parts)
+                    rest.pop(0)
+                else:
+                    break
+            if lead:
+                override = lead
+        if pick_sups:
+            chosen = await self._select_supervisor_models()
+            if chosen is None:
+                return
+            if not chosen:
+                self.renderer.render_error("Select at least one supervisor model.")
+                return
+            self.meta.supervisors = chosen
+            self.store.save_metadata(self.meta)
+
+        focus = " ".join(rest).strip()
+        question, answer, answered_by, earlier = self._last_exchange()
+        if not answer:
+            if not focus:
+                self.renderer.render_error(
+                    "Nothing to review yet: ask a question first, or use /supervise <question>."
+                )
+                return
+            question, focus, earlier = focus, "", list(self.history)
+
+        sups = override if override is not None else self._active_supervisors()
+        knowledge = self._knowledge_for(answer) if answer else []
+        if not knowledge:
+            block = await self._auto_knowledge(f"{question}\n{focus}".strip())
+            if block:
+                knowledge = [block]
+
+        sup_label = format_supervisors_label(sups)
+        what = "review the last answer" if answer else "answer"
+        self.renderer.render_notice(f"Asking {sup_label} to {what} (read-only)...", style="cyan")
+        self._working.start(f"Waiting for {sup_label}...")
+        try:
+            reviewed = await review_answer_parallel(
+                question=question,
+                answer=answer,
+                answered_by=answered_by,
+                focus=focus,
+                earlier=earlier,
+                knowledge=knowledge,
+                workspace=self.workspace,
+                supervisors=sups,
+                merger=merger,
+            )
+        finally:
+            self._working.stop()
+        if reviewed is None:
+            self.renderer.render_error(
+                "No supervisor could review the answer (all failed or are unavailable). "
+                "Check `atlas doctor`, or name another model: /supervise opus."
+            )
+            return
+        for notice in reviewed.notices:
+            self.renderer.render_notice(notice)
+        calls = _review_calls(reviewed, self.router.pricing())
+        self._record_calls(calls)
+
+        who = format_supervisors_label(
+            [r.name for r in reviewed.reviewers if r.review is not None]
+        )
+        if show_raw:
+            self.renderer.render_markdown(format_reviewer_reports(reviewed))
+        if answer:
+            self.renderer.render_markdown(format_review_problems(reviewed, who))
+        better = self.secret_registry.mask_text(reviewed.better_answer)
+        label = f"ATLAS · reviewed by {who}" if answer else f"ATLAS · {who}"
+        if "/" in reviewed.consolidator:  # e.g. "claude_code/sonnet": a merge ran
+            label += f" · merged by {format_model_display(reviewed.consolidator.split('/', 1)[1])}"
+        self.renderer.render_assistant_response(better, label=label)
+
+        # The better answer becomes the latest reply (user/assistant pair, so turns still
+        # alternate for Gemma's chat template), in memory and in the transcript.
+        if answer:
+            user_text = (
+                f"{REVIEW_PROMPT_PREFIX}{who}): check the previous answer and give a better one."
+            )
+            if focus:
+                user_text += f" Focus: {focus}"
+        else:
+            user_text = question
+        self.history.append({"role": "user", "content": user_text})
+        self.history.append({"role": "assistant", "content": better})
+        self.meta.turn_count += 1
+        if not self.meta.title and question.strip():
+            self.meta.title = question.strip().splitlines()[0][:80]
+        sid = self.meta.session_id
+        self.store.append_event(sid, "user", text=user_text)
+        self.store.append_event(
+            sid,
+            "assistant",
+            text=better,
+            driver="supervisor",
+            model=who,
+            total_tokens=sum(int(c.get("total_tokens") or 0) for c in calls),
+        )
+        self.store.save_metadata(self.meta)
+        self._last_answer_by = (better, f"{who} (supervisor)")
+        self._last_turn_knowledge = (better, knowledge)
+        # A Claude Code / agy chat model keeps its own session, which lacks this answer.
+        self._pending_review_note = (
+            f"Note from Atlas: since your last reply, the user asked {who} (a supervisor) "
+            "about the question below, and the answer that follows is now the latest answer "
+            "in this conversation. Build on it.\n\n"
+            f"Question: {question}\n\n<latest_answer>\n{better}\n</latest_answer>"
+        )
+
     async def handle_slash(self, name: str, args: list[str], raw_arg: str) -> str:
         """Handle slash command; returns `'exit'` to end the session, else `'continue'`."""
         name = canonical_command(name)
@@ -1523,65 +1833,7 @@ class AtlasInteractiveSession:
             )
             return "continue"
         if name == "supervise":
-            show_raw = False
-            pick_sups = False
-            override_sups: list[str] | None = None
-            q_parts: list[str] = []
-            idx = 0
-            while idx < len(args):
-                tok = args[idx]
-                if tok == "--raw":
-                    show_raw = True
-                    idx += 1
-                elif tok == "--select":
-                    pick_sups = True
-                    idx += 1
-                elif tok == "--models" and idx + 1 < len(args):
-                    override_sups = [
-                        m.strip() for m in args[idx + 1].split(",") if m.strip()
-                    ]
-                    idx += 2
-                elif tok.startswith("--models="):
-                    override_sups = [
-                        m.strip() for m in tok.split("=", 1)[1].split(",") if m.strip()
-                    ]
-                    idx += 1
-                else:
-                    q_parts.append(tok)
-                    idx += 1
-            if pick_sups:
-                chosen = await self._select_supervisor_models()
-                if chosen is None:
-                    return "continue"
-                if not chosen:
-                    self.renderer.render_error("Select at least one supervisor model.")
-                    return "continue"
-                self.meta.supervisors = chosen
-                self.store.save_metadata(self.meta)
-            question = (
-                " ".join(q_parts).strip()
-                or self.last_prompt
-                or "Review current workspace task."
-            )
-            chat_cfg = self.router.chat_config()
-            sups = override_sups if override_sups is not None else self._active_supervisors()
-            sup_label = format_supervisors_label(sups)
-            self.renderer.render_notice(f"Asking {sup_label} (read-only)...", style="cyan")
-            guidance = await consult_supervisors_parallel(
-                question=question,
-                workspace=self.workspace,
-                context_summary=self.last_prompt,
-                supervisors=sups,
-                consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
-            )
-            if guidance is None:
-                self.renderer.render_error("All configured supervisors failed or are unavailable.")
-                return "continue"
-            for notice in guidance.notices:
-                self.renderer.render_notice(notice)
-            self._record_calls(_guidance_calls(guidance, self.router.pricing()))
-            md = format_raw_reports(guidance) if show_raw else format_guidance_for_gemma(guidance)
-            self.renderer.render_markdown(md)
+            await self._supervise(args)
             return "continue"
         if name == "handoff":
             target: list[str] | None = None
@@ -2119,9 +2371,18 @@ class AtlasInteractiveSession:
 
         chat_cfg = self.router.chat_config()
         pending_knowledge = self._take_pending_knowledge_context()
+        # Everything from Qdrant / Obsidian the chat model gets this turn, for `/supervise`.
+        turn_knowledge: list[str] = [pending_knowledge] if pending_knowledge else []
+        review_note = self._take_review_note()
+        # Search first: Atlas looks in Qdrant and Obsidian before the model answers
+        # (`knowledge.auto_context`), for every chat model. The model can still search more.
+        auto_blk = await self._auto_knowledge(user_text)
+        if auto_blk:
+            turn_knowledge.append(auto_blk)
+        knowledge_parts = [p for p in (pending_knowledge, auto_blk) if p]
         turn_prompt = user_text
-        if pending_knowledge:
-            turn_prompt = pending_knowledge + "\n\nUSER REQUEST:\n" + user_text
+        if knowledge_parts:
+            turn_prompt = "\n\n".join(knowledge_parts) + "\n\nUSER REQUEST:\n" + user_text
         toolkit = self._make_toolkit()
         self._last_toolkit = toolkit
 
@@ -2278,17 +2539,10 @@ class AtlasInteractiveSession:
                     self._working.stop()
             self.pending_knowledge_context.clear()
         elif is_harness_model(drv):
-            ctx_parts: list[str] = [pending_knowledge] if pending_knowledge else []
-            if self.knowledge_cfg.auto_context:
-                sources = detect_knowledge_sources(user_text)
-                if sources:
-                    auto_blk, auto_notices = await build_knowledge_context_block(
-                        user_text, self.knowledge_cfg, sources=sources
-                    )
-                    for notice in auto_notices:
-                        self.renderer.render_notice(notice, style="cyan")
-                    if auto_blk:
-                        ctx_parts.append(auto_blk)
+            # The harness keeps its own session: a `/supervise` answer since its last reply
+            # isn't in it, so it comes with this message.
+            ctx_parts: list[str] = [review_note] if review_note else []
+            ctx_parts.extend(knowledge_parts)
             if ctx_parts:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
             hdrv = HarnessChatDriver(driver_name=drv, router=self.router)
@@ -2357,6 +2611,8 @@ class AtlasInteractiveSession:
         elif final_answer:
             self.renderer.render_assistant_response(final_answer)
         self._record_turn(user_text, res)
+        turn_knowledge.extend(toolkit.knowledge_results)
+        self._last_turn_knowledge = (self.history[-1]["content"], turn_knowledge)
         local_prov = (
             self.bootstrap_result.provider
             if self.bootstrap_result and self.bootstrap_result.ready
@@ -2440,7 +2696,7 @@ class AtlasInteractiveSession:
         # keys then). At an idle prompt, `Esc Esc` clears a draft or opens `/rewind`.
         interactive_color = self._interactive and not self.renderer._is_plain()
         self._prompt_history = InMemoryHistory()
-        prompt_session: PromptSession[str] = PromptSession(
+        prompt_session: PromptSession[str] = CompactPromptSession(
             history=self._prompt_history,
             completer=AtlasCompleter(self.workspace),
             key_bindings=kb,
@@ -2492,6 +2748,10 @@ class AtlasInteractiveSession:
                     break
                 except KeyboardInterrupt:
                     continue
+                if interactive_color and raw.strip() and raw != _PALETTE_SENTINEL:
+                    # The toolbar (with the live border) is gone once Enter is pressed;
+                    # close the sent message with the same border.
+                    self.renderer.render_prompt_divider()
                 if raw == _PALETTE_SENTINEL:
                     action = await self.open_command_palette()
                     if action == "exit":

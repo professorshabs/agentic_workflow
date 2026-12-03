@@ -13,7 +13,8 @@ from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Switch chat driver (gemma, any Claude Code or AGY model, or openrouter)"),
-    ("/supervise", "Consult active supervisors in parallel (--select, --models, --raw)"),
+    ("/supervise", "Supervisors review your last question + answer and write a better one "
+                   "(/supervise opus)"),
     ("/supervisors", "Select active supervisor models (all Claude Code & AGY models)"),
     ("/handoff", "Hand off current task to any Claude Code or AGY model in a scratch copy"),
     ("/qdrant", "Search local Qdrant vector DB (/qdrant --collections or /qdrant <query>)"),
@@ -79,9 +80,11 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
         ("openrouter/", "OpenRouter model id"),
     ),
     "/supervise": (
+        *_SUPERVISOR_MODEL_CHOICES,
         ("--select", "pick supervisor models interactively"),
         ("--models", "comma-separated supervisor models for this call"),
-        ("--raw", "show raw unmerged supervisor reports"),
+        ("--merge-by", "model that merges the reviews (default chat.review_merger)"),
+        ("--raw", "also show each supervisor's own review"),
     ),
     "/supervisors": (
         ("reset", "restore config/harness.yaml default supervisors"),

@@ -82,6 +82,12 @@ Use your tools (`list_files`, `glob_files`, `grep_search`, `read_file`, `write_f
 `edit_file`{shell_hint}) to inspect files before answering or making changes, and
 `search_qdrant`, `search_brain`, `read_brain_note` to search the local Qdrant vector database
 or the shared Obsidian brain/wiki (`open_brain`) when historical knowledge or docs help.
+Ground answers in the user's own knowledge first. A message may start with
+<RETRIEVED_KNOWLEDGE>: Atlas already searched Qdrant and Obsidian for it. Use what is relevant
+and say which note or document it came from. If it doesn't cover a question about the user's
+own projects, clients, people, acronyms or decisions, search again with better terms
+(`search_qdrant`, `search_brain`) before answering from general knowledge, and say when you
+found nothing.
 Keep edits minimal and accurate. For hard architectural problems, multi-file debugging, or
 repeated failures, call `consult_supervisors` to get read-only guidance from Sonnet and Neon Medium
 before guessing.

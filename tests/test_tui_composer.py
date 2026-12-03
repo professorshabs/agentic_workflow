@@ -109,16 +109,16 @@ def test_format_bottom_toolbar_badges_and_narrow_compaction():
 
 
 def test_build_prompt_spec_supports_plan_next_and_multiline():
-    msg, _ = build_prompt_spec(BrandIdentity(), interactive_color=True, plan_next=True)
+    msg, style = build_prompt_spec(BrandIdentity(), interactive_color=True, plan_next=True)
     plain = "".join(t for _, t in msg)
-    assert "YOU (plan)" in plain
-    assert "❯ " in plain
+    assert plain == "❯ "  # the toolbar shows "plan (next)"; the arrow turns the warn colour
+    assert style is not None and BrandIdentity().accent_warn in str(style.style_rules)
 
     msg_plain, style_plain = build_prompt_spec(
         BrandIdentity(), interactive_color=False, plan_next=True, multiline=True
     )
     assert style_plain is None
-    assert "YOU (plan, ml)" in msg_plain
+    assert msg_plain == "(plan, ml) > "  # no toolbar in plain terminals
 
 
 async def test_cycle_mode_includes_plan_and_dispatches_next_prompt_to_plan(monkeypatch, tmp_path):
@@ -239,3 +239,40 @@ async def test_multiline_slash_and_watcher_control_b_and_stop_timestamp(tmp_path
     assert bg_calls == ["bg"]
     w.stop()
     assert w.last_stopped_at > 0.0
+
+
+def test_input_line_has_a_border_below_it_in_the_toolbar(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    # The border follows the renderer's character set: `─`, or `-` where Unicode is off
+    # (some terminals, and some test consoles), so check both explicitly.
+    for unicode_ok, char in ((True, "─"), (False, "-")):
+        monkeypatch.setattr(sess.renderer, "_use_unicode", lambda ok=unicode_ok: ok)
+        border, status = sess._prompt_toolbar_text().split("\n", 1)
+        assert set(border) == {char} and len(border) >= 10
+        assert "gemma" in status and "?" in status
+
+
+def test_menu_space_is_reserved_only_while_completions_are_open(tmp_path):
+    from prompt_toolkit.buffer import CompletionState
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from atlas.tui.app import CompactPromptSession
+    from atlas.tui.completers import AtlasCompleter
+
+    with create_pipe_input() as pipe:
+        session = CompactPromptSession(
+            completer=AtlasCompleter(tmp_path), input=pipe, output=DummyOutput()
+        )
+        from prompt_toolkit.application.current import set_app
+
+        with set_app(session.app):
+            # Typing with no menu open: no blank gap between the input and the toolbar.
+            assert session._get_default_buffer_control_height().min == 0
+            session.default_buffer.complete_state = CompletionState(
+                original_document=Document("/su")
+            )
+            assert session._get_default_buffer_control_height().min == (
+                session.reserve_space_for_menu
+            )

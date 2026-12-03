@@ -37,9 +37,10 @@ flowchart TD
   - `AGENTS.md` / `GEMINI.md` rules found up the folder tree (`rules.py`);
   - lessons you approved (`lessons.py`, `/learn`);
   - optional repo map (`repo_map.py`);
-  - knowledge context (`knowledge.py`);
+  - knowledge context (`knowledge.py`): Qdrant and Obsidian excerpts Atlas fetches before each turn (search first), plus `/qdrant` / `/brain` results;
   - up to two active chat skills (`skills.py`).
 - **Interrupts.** `Esc` or `Ctrl+C` cancel the running turn (`keys.py` reads the keyboard while Atlas works). Approvals and pickers use prompt_toolkit.
+- **Input line.** `❯ ` between two borders: the divider printed before the prompt, and the first line of the bottom toolbar. `CompactPromptSession` (`app.py`) keeps the toolbar right under the input: prompt_toolkit would otherwise stretch the input to the bottom of the terminal and reserve completion-menu rows even with no menu open. A border is printed under each sent message.
 
 ### Chat models (`drivers.py`, `models.py`)
 
@@ -62,8 +63,11 @@ flowchart TD
   - repetition.
 - **Supervisors** (`supervisors.py`): `consult_supervisors_parallel` asks any mix of Claude Code and `agy` models at once, read-only.
   - Claude Code runs with `--tools Read,Grep,Glob`. `agy` runs with `--mode plan --sandbox`, plus a hash check of the folder before and after.
+  - Open item: `agy` warns that `--mode plan` has no effect while `--disable-slash-commands` is set (Atlas sets both), so for `agy` the read-only guard is the prompt, `--sandbox` and the hash check, which reports any change.
   - Answers are labelled A, B, … in random order and merged by Neon Medium (`consolidator: always_neon`), or only on disagreement (`on_conflict`). If Neon fails, Sonnet merges.
   - The consolidated guidance is capped at `guidance_max_tokens`.
+  - This is coding guidance (root cause, steps, files, checks) for Gemma's `consult_supervisors` tool, escalation and the `/plan` review.
+- **`/supervise`** (`review_answer_parallel` in `supervisors.py`): the supervisors (same read-only flags) review the last question and the chat model's answer, with the Qdrant / Obsidian excerpts that turn had, and each returns `problems` plus a `better_answer`. Several reviews are merged blind into one by `chat.review_merger` (default Sonnet; `--merge-by` per call); if it fails, the other of Sonnet / Neon Medium merges, then the most confident review is shown. The better answer is recorded as the latest turn, so follow-ups and `/undo` work on it; a Claude Code / `agy` chat model gets it with the next message, since its own session lacks it.
 - **Hand-off** (`handoff.py`): the task goes to the `chat.handoff` models in order. Each runs in a temporary copy of the folder (ignored folders, credential files and links are left out). The diff is applied only after approval and only if the folder didn't change in the meantime. Links to data outside the folder are skipped, not fatal.
 - **OpenRouter** is used only when both harnesses fail and you say yes (`openrouter_fallback: ask`; `never` turns it off).
 
@@ -115,7 +119,7 @@ Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgra
 
 - **`skills.py`**: allowlisted `SKILL.md` discovery from `skills.sources`, chat skills by role (`skills.by_role.chat`), at most two active per session. Read-only copies are made for harness chat models.
 - **`skill_gen/`**: `atlas generate-skill` and `/generate-skill`. It resolves, extracts (PDF or Markdown), chunks, then runs outline → distill → reduce → synth with typed outputs. It renders and validates the skill, installs it atomically, and can resume with `--from-run`. See the [plan](docs/SKILL_GENERATOR_PLAN.md).
-- **`knowledge.py`**: Qdrant search (Gemini embeddings or lexical fallback) and the read-only Obsidian brain, used as chat tools or as attached context.
+- **`knowledge.py`**: Qdrant search (Gemini embeddings or lexical fallback) and the read-only Obsidian brain, used as chat tools or as attached context. `auto_knowledge_block` is the search-first step: before each chat turn Atlas searches both (`knowledge.auto_context: always | keywords | off`, with `grounding_query` dropping filler words) and puts a `<RETRIEVED_KNOWLEDGE>` block before the message for every chat model.
 
 ## 7. Verification (`src/atlas/verify.py`)
 

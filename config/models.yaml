@@ -40,7 +40,7 @@ knowledge:
   embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: ~/Documents/brain/open_brain
-  auto_context: true
+  auto_context: always            # always | keywords | off
   max_results: 5
   timeout_seconds: 15
 

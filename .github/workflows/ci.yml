@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,pdf]"
       - run: ruff check .
       - run: mypy src/ --ignore-missing-imports
       # Floor = today's line coverage (84%); raise it as tests catch up (plan target: 90%).

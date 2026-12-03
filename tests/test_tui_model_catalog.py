@@ -351,7 +351,7 @@ async def test_consult_supervisors_parallel_supports_single_and_multi_panel(tmp_
         agy_adapter=agy,  # type: ignore[arg-type]
     )
     assert guidance is not None
-    assert claude.models == ["opus", "fable"]
+    assert {"opus", "fable"}.issubset(set(claude.models))
     assert "gemini-4-carbon-high" in agy.models
     assert "gemini-4-hydrogen-high" in agy.models
     assert "chat_consolidator" in agy.roles

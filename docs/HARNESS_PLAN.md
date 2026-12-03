@@ -1,5 +1,7 @@
 # Atlas Agentic Harness & Local-First Builder Plan
 
+> **History (2026-12-03).** This plan describes the spec-to-app pipeline (`atlas run/build/plan`, the local builder pre-seeding, fixer, post-build supervisor), which was removed. Kept as a record; see [README](../README.md) and [ARCHITECTURE](../ARCHITECTURE.md) for Atlas today.
+
 > **Status:** Implemented (Phases 1–5 + Dual Post-Build Supervisor in [`config/harness.yaml`](../config/harness.yaml), 2026-11-24; **Updated 2026-11-25:** live preflight `atlas doctor` & `atlas detect-local` verified on the M5 24 GB Mac across `agy` 1.5.15 cached login, `claude` 2.1.325 subscription, `google-antigravity` 0.1.24, and LM Studio `google/gemma-4-26b-a4b-qat`; added real-time `[HH:MM:SS]` `stderr` stage/`k/N` progress logging + `-q`/`--quiet`, dedicated `e2e` role/limits, `--disable-slash-commands` single-turn constraint, and deduplicated `AGY_ERROR` reporting). Offline test suite passes (`242 passed, 1 skipped`). **Contract-checked without paid calls (2026-11-24):** the Claude adapter against the real `claude` 2.1.331 binary talking to a local mock of the Anthropic API, the SDK adapter against the installed `google-antigravity` 0.1.24 API surface, and the `agy` adapter against the documented headless JSON envelope (section 14).
 > **Related:** [ARCHITECTURE.md](../ARCHITECTURE.md) | [ADR 0001](decisions/0001-phase1-plain-python.md)
 

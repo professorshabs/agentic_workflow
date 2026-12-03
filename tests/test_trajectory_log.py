@@ -13,7 +13,6 @@ from atlas.engine.trajectory import (
     IllegalStateTransitionError,
     TrajectoryLog,
 )
-from atlas.events import RunEventBus, attach, detach, ensure_persistent_bus, publish
 from atlas.tui.session import SessionStore, active_branch
 
 
@@ -103,32 +102,6 @@ def test_resume_transcript_keeps_the_newest_part(tmp_path):
     text = log.render_resume_transcript(max_chars=500)
     assert len(text) <= 500 and text.startswith("[... earlier events omitted ...]")
     assert text.endswith("[summary] earlier work")
-
-
-def test_headless_runs_get_a_persistent_bus_and_ui_runs_reuse_theirs(tmp_path):
-    out = tmp_path / "runs" / "r1"
-    out.mkdir(parents=True)
-    with ensure_persistent_bus() as bus:
-        assert bus is not None
-        publish("run", "run", "running", run_id="r1", out_dir=str(out))
-        publish("stage", "parse", "passed")
-    lines = (out / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    assert [json.loads(x)["kind"] for x in lines] == ["run", "stage"]
-
-    ui_bus = RunEventBus(persist=True)
-    attach(ui_bus)
-    try:
-        with ensure_persistent_bus() as inner:
-            assert inner is None  # the UI's bus already persists: no second writer
-    finally:
-        detach(ui_bus)
-        ui_bus.close()
-
-
-def test_events_can_be_switched_off(monkeypatch):
-    monkeypatch.setenv("ATLAS_EVENTS", "0")
-    with ensure_persistent_bus() as bus:
-        assert bus is None
 
 
 def test_session_transcript_records_form_a_dag(tmp_path):

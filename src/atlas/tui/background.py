@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 from atlas.engine.escape_filter import strip_pty_queries
-from atlas.pipeline.verify import credential_free_env
+from atlas.verify import credential_free_env
 
 MAX_FINISHED_JOBS = 20
 

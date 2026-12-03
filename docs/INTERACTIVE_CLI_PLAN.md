@@ -1,5 +1,7 @@
 # Atlas Interactive CLI Plan
 
+> **Partly history (2026-12-03).** Chat `/build` and `/spec` were removed with the spec-to-app pipeline. Their place is taken by `/plan`: requirements -> `PLAN.md` -> supervisor review -> one revision -> build with a picked model (also offered when you type requirements into an empty folder). Supervisors and hand-off now accept any Claude Code or `agy` model. See [README](../README.md).
+
 > **Status:** Implemented (Phases 1–6: `local_bootstrap.py`, `src/atlas/tui/`, CLI `--resume`/`-c`/`chat`/`stop-local`; Wave 4 ergonomics; [ATLAS_TUI_PRESENTATION_DESIGN.md](ATLAS_TUI_PRESENTATION_DESIGN.md); [TUI_TIER1_DESIGN.md](TUI_TIER1_DESIGN.md); `/generate-skill`) · 2026-12-02. User decisions are recorded under [Decisions](#decisions).
 >
 > **Scope:** Plan only; no CLI implementation is included here.

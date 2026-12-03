@@ -1,0 +1,352 @@
+"""Requirements -> PLAN.md -> supervisor review -> one revision -> build with a picked model.
+
+No model, `claude` or `agy` is called: the chat model, the supervisors, the model list and the
+harness chat driver are all stand-ins.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from rich.console import Console
+
+from atlas.harnesses import HarnessInvocationResult
+from atlas.router import ModelRouter
+from atlas.tui import drivers as drivers_module
+from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui.app import AtlasInteractiveSession
+from atlas.tui.branding import BrandIdentity
+from atlas.tui.drivers import DriverTurnResult
+from atlas.tui.models import AGY_FALLBACK_MODELS, CLAUDE_CODE_MODELS
+from atlas.tui.renderer import TUIRenderer
+from atlas.tui.session import SessionStore
+from atlas.tui.supervisors import ConsolidatedGuidance, IndividualSupervisorReport
+
+CFG = (
+    "roles:\n  parser: [m]\n  builder: [m]\n"
+    "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
+    "chat:\n  supervisors: [opus, gemini-4-carbon-high]\n"
+)
+
+
+def _session(tmp_path: Path, cfg: str = CFG) -> tuple[AtlasInteractiveSession, Console]:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(cfg, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=ws, driver="openrouter/test-model")
+    console = Console(record=True, width=160)
+    sess = AtlasInteractiveSession(
+        workspace=ws,
+        router=ModelRouter(cfg_path),
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), console),
+    )
+    return sess, console
+
+
+def _chat_model(monkeypatch: pytest.MonkeyPatch, plans: list[str]) -> list[str]:
+    """Scripted chat model: planning turns return the next plan, other turns 'Implemented.'"""
+    calls: list[str] = []
+    queue = list(plans)
+
+    async def fake_run_turn(self: Any, **kwargs: Any) -> DriverTurnResult:
+        text = kwargs["user_text"]
+        calls.append(text)
+        answer = (queue.pop(0) if queue else "## Goal\nx") if text.startswith("PLAN MODE") else (
+            "Implemented."
+        )
+        return DriverTurnResult(text=answer, driver="openrouter", model="test", harness="litellm")
+
+    monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "__init__", lambda self, **kw: None)
+    monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "run_turn", fake_run_turn)
+    return calls
+
+
+def _harness_driver(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+
+    async def fake_run_turn(self: Any, **kwargs: Any) -> DriverTurnResult:
+        seen.append({"model": self.model, "provider": self.provider, **kwargs})
+        return DriverTurnResult(
+            text="Built it.", driver=self.driver_name, model=self.model, harness=self.provider
+        )
+
+    monkeypatch.setattr(drivers_module.HarnessChatDriver, "run_turn", fake_run_turn)
+    return seen
+
+
+def _answers(
+    monkeypatch: pytest.MonkeyPatch,
+    sess: AtlasInteractiveSession,
+    replies: list[Any],
+    confirms: list[bool] | None = None,
+) -> list[str]:
+    """Answers to `_ask` in order; a callable reply runs first (to simulate an edit)."""
+    asked: list[str] = []
+    pending = list(replies)
+    confirm_queue = list(confirms or [])
+
+    async def fake_ask(message: str, *, default: str = "") -> str:
+        asked.append(message)
+        if not pending:
+            return default
+        reply = pending.pop(0)
+        if callable(reply):
+            reply = reply()
+        return str(reply)
+
+    async def fake_confirm(message: str) -> bool:
+        asked.append(message)
+        return confirm_queue.pop(0) if confirm_queue else False
+
+    monkeypatch.setattr(sess, "_ask", fake_ask)
+    monkeypatch.setattr(sess, "_confirm_yes_no", fake_confirm)
+    return asked
+
+
+def _offline_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_discover(**_kwargs: Any) -> list[Any]:
+        return [*CLAUDE_CODE_MODELS, *AGY_FALLBACK_MODELS]
+
+    monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", fake_discover)
+
+
+def _usage(model: str, harness: str) -> HarnessInvocationResult:
+    return HarnessInvocationResult(
+        text="{}", used_model=model, harness=harness, prompt_tokens=100,
+        completion_tokens=50, total_tokens=150,
+    )
+
+
+def _review(monkeypatch: pytest.MonkeyPatch, guidance: Any = "default") -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+    if guidance == "default":
+        guidance = ConsolidatedGuidance(
+            diagnosis="The plan has no step that tests login failures",
+            steps=["Add a step: test a wrong password is rejected"],
+            target_files=["tests/test_login.py"],
+            consolidator="agy/gemini-4-neon-medium",
+            individual_reports=[
+                IndividualSupervisorReport(
+                    name="opus", model="opus", harness="claude_code",
+                    usage=_usage("opus", "claude_code"),
+                ),
+            ],
+            arbiter_usage=_usage("gemini-4-neon-medium", "agy"),
+        )
+
+    async def fake_consult(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        if isinstance(guidance, Exception):
+            raise guidance
+        return guidance
+
+    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", fake_consult)
+    return seen
+
+
+PLAN_V1 = "## Goal\nLogin\n## Steps\n1. Add login form"
+PLAN_V2 = "## Goal\nLogin\n## Steps\n1. Add login form\n2. Test a wrong password is rejected"
+
+
+async def test_supervisors_review_plan_md_and_plan_is_revised_once(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    calls = _chat_model(monkeypatch, [PLAN_V1, PLAN_V2])
+    reviews = _review(monkeypatch)
+    _answers(monkeypatch, sess, ["c"])
+
+    await sess.handle_slash("plan", ["add", "login"], "add login")
+
+    # The supervisors were sent to read PLAN.md, with the active supervisor list.
+    assert len(reviews) == 1
+    assert reviews[0]["relevant_files"] == ["PLAN.md"]
+    assert "PLAN.md" in reviews[0]["question"]
+    assert reviews[0]["supervisors"] == ["opus", "gemini-4-carbon-high"]
+    assert "add login" in reviews[0]["context_summary"]
+    # The second planning turn carried the review; PLAN.md holds the revised plan.
+    assert len(calls) == 2
+    assert "Supervisor review" in calls[1]
+    assert "wrong password is rejected" in calls[1]
+    plan_md = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
+    assert plan_md.startswith("# Plan: add login") and "2. Test a wrong password" in plan_md
+    review_md = sess.workspace / ".atlas" / "artifacts" / "review.md"
+    assert "no step that tests login failures" in review_md.read_text(encoding="utf-8")
+    roles = [c["role"] for c in sess.session_calls]
+    assert "chat_supervisor" in roles and "chat_consolidator" in roles
+    out = console.export_text()
+    assert "Revised the plan using the supervisors' review" in out
+    assert "nothing changed" in out
+
+
+async def test_review_runs_only_once_even_after_user_revisions(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    calls = _chat_model(monkeypatch, [PLAN_V1, PLAN_V2, PLAN_V2 + "\n3. OAuth"])
+    reviews = _review(monkeypatch)
+    _answers(monkeypatch, sess, ["r", "use OAuth", "c"])
+    await sess.handle_slash("plan", ["login"], "login")
+    assert len(reviews) == 1
+    assert len(calls) == 3 and "Feedback: use OAuth" in calls[2]
+
+
+async def test_build_uses_the_model_picked_and_switches_to_it(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    calls = _chat_model(monkeypatch, [PLAN_V1])
+    harness_calls = _harness_driver(monkeypatch)
+    _review(monkeypatch, guidance=None)
+    _offline_models(monkeypatch)
+    _answers(monkeypatch, sess, ["b", "opus"])
+
+    await sess.handle_slash("plan", ["login"], "login")
+
+    assert sess.meta.driver == "opus"
+    assert len(calls) == 1  # only the planning turn went to the old chat model
+    assert len(harness_calls) == 1
+    assert harness_calls[0]["provider"] == "claude_code" and harness_calls[0]["model"] == "opus"
+    approval = json.loads(
+        (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").read_text()
+    )
+    assert approval["sha256"] in harness_calls[0]["user_text"]
+    assert "PLAN.md" in harness_calls[0]["user_text"]
+    assert "building with opus" in console.export_text()
+
+
+async def test_no_model_picked_keeps_the_plan_and_builds_nothing(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    calls = _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    _offline_models(monkeypatch)
+    _answers(monkeypatch, sess, ["b", ""])
+    await sess.handle_slash("plan", ["login"], "login")
+    assert len(calls) == 1
+    assert sess.meta.driver == "openrouter/test-model"
+    assert not (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").exists()
+    assert "No model picked; plan kept in PLAN.md" in console.export_text()
+
+
+async def test_approval_binds_to_your_edits_of_plan_md(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    calls = _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    _offline_models(monkeypatch)
+    plan_md = sess.workspace / "PLAN.md"
+    edited = "# Plan: login\n\nMy own edited plan\n"
+
+    def edit_then_build() -> str:
+        plan_md.write_text(edited, encoding="utf-8")
+        return "b"
+
+    _answers(monkeypatch, sess, [edit_then_build, "1"])
+    await sess.handle_slash("plan", ["login"], "login")
+
+    approval = json.loads(
+        (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").read_text()
+    )
+    assert approval["sha256"] == hashlib.sha256(edited.encode("utf-8")).hexdigest()
+    assert approval["sha256"] in calls[-1]
+
+
+async def test_existing_plan_md_is_kept_unless_you_say_overwrite(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    mine = "# My own plan\n\nDo not touch\n"
+    (sess.workspace / "PLAN.md").write_text(mine, encoding="utf-8")
+    _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    asked = _answers(monkeypatch, sess, ["c"], confirms=[False])
+    await sess.handle_slash("plan", ["login"], "login")
+    assert (sess.workspace / "PLAN.md").read_text(encoding="utf-8") == mine
+    assert any("PLAN.md already exists" in q for q in asked)
+    artifact = sess.workspace / ".atlas" / "artifacts" / "plan.md"
+    assert "Add login form" in artifact.read_text(encoding="utf-8")
+    assert "your PLAN.md is untouched" in console.export_text()
+
+
+async def test_saying_yes_overwrites_and_atlas_owned_plan_is_not_asked_about_again(
+    monkeypatch, tmp_path
+):
+    sess, _ = _session(tmp_path)
+    (sess.workspace / "PLAN.md").write_text("# old\n", encoding="utf-8")
+    _chat_model(monkeypatch, [PLAN_V1, PLAN_V2])
+    _review(monkeypatch)  # review -> second save of PLAN.md, now Atlas-owned
+    asked = _answers(monkeypatch, sess, ["c"], confirms=[True])
+    await sess.handle_slash("plan", ["login"], "login")
+    assert sum("already exists" in q for q in asked) == 1
+    assert "2. Test a wrong password" in (sess.workspace / "PLAN.md").read_text()
+
+
+async def test_plan_review_can_be_switched_off_and_failures_do_not_lose_the_plan(
+    monkeypatch, tmp_path
+):
+    sess, _ = _session(tmp_path, CFG + "  plan_review: false\n")
+    _chat_model(monkeypatch, [PLAN_V1])
+    reviews = _review(monkeypatch)
+    _answers(monkeypatch, sess, ["c"])
+    await sess.handle_slash("plan", ["login"], "login")
+    assert reviews == []
+
+    sess2, console2 = _session(tmp_path / "two")
+    calls2 = _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=RuntimeError("agy quota"))
+    _answers(monkeypatch, sess2, ["c"])
+    await sess2.handle_slash("plan", ["login"], "login")
+    assert len(calls2) == 1
+    assert (sess2.workspace / "PLAN.md").is_file()
+    assert "Plan review failed (agy quota)" in console2.export_text()
+
+
+async def test_requirements_in_an_empty_folder_offer_the_plan_flow_once(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    sess._interactive = True
+    calls = _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    asked = _answers(monkeypatch, sess, ["c"], confirms=[True])
+    (sess.workspace / ".git").mkdir()  # dot folders don't make a folder "non-empty"
+
+    await sess.handle_chat_turn("A todo app with login and sharing")
+
+    assert any("This folder is empty" in q for q in asked)
+    assert calls[0].startswith("PLAN MODE") and "todo app with login" in calls[0]
+    assert (sess.workspace / "PLAN.md").is_file()
+    # Asked once per session: the next message is ordinary chat.
+    await sess.handle_chat_turn("thanks")
+    assert sum("This folder is empty" in q for q in asked) == 1
+    assert calls[-1] == "thanks"
+
+
+async def test_empty_folder_offer_declined_answers_as_chat(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    sess._interactive = True
+    calls = _chat_model(monkeypatch, [])
+    _answers(monkeypatch, sess, [], confirms=[False])
+    await sess.handle_chat_turn("what can you do?")
+    assert calls == ["what can you do?"]
+
+
+async def test_no_offer_in_a_folder_with_files_or_without_a_terminal(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    sess._interactive = True
+    (sess.workspace / "main.py").write_text("print(1)\n", encoding="utf-8")
+    calls = _chat_model(monkeypatch, [])
+    asked = _answers(monkeypatch, sess, [], confirms=[True])
+    await sess.handle_chat_turn("explain main.py")
+    assert asked == [] and calls == ["explain main.py"]
+
+    sess2, _ = _session(tmp_path / "two")  # empty, but not a terminal (e.g. `atlas -p`)
+    calls2 = _chat_model(monkeypatch, [])
+    asked2 = _answers(monkeypatch, sess2, [], confirms=[True])
+    await sess2.handle_chat_turn("hello")
+    assert asked2 == [] and calls2 == ["hello"]
+
+
+def test_plan_review_setting_is_validated(tmp_path):
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text(CFG + "  plan_review: maybe\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="plan_review"):
+        ModelRouter(cfg)

@@ -14,8 +14,8 @@ from typing import Any
 
 from pydantic import Field
 
+from atlas.engine.secrets import redact
 from atlas.engine.trajectory import TrajectoryLog
-from atlas.events import redact
 from atlas.local_bootstrap import atlas_home
 from atlas.schemas import StrictModel
 
@@ -31,6 +31,7 @@ class SessionMetadata(StrictModel):
     driver: str = "gemma"
     permissions: str = "ask"
     config_path: str = ""
+    supervisors: list[str] | None = None
     linked_runs: list[str] = Field(default_factory=list)
     harness_sessions: dict[str, str] = Field(default_factory=dict)
     active_skills: list[str] = Field(default_factory=list)

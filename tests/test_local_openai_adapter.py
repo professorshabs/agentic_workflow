@@ -11,13 +11,9 @@ import threading
 from typing import Any
 
 import pytest
-import yaml
 
 from atlas.harnesses import HarnessError, LocalOpenAIAdapter, get_local_harness_adapter
-from atlas.local_models import LocalModelCandidate, LocalResolutionResult
-from atlas.pipeline.build import build_app_workspace
-from atlas.router import ModelRouter
-from atlas.schemas import ParsedSpec, Requirement
+from atlas.local_models import LocalModelCandidate
 
 
 def _candidate(base_url: str, name: str = "google/gemma-4-12b-qat") -> LocalModelCandidate:
@@ -511,102 +507,6 @@ async def test_local_openai_adapter_stall_preserves_partial_usage(tmp_path):
 
     assert info.value.usage["prompt_tokens"] >= 250
     assert info.value.usage["total_tokens"] >= 300
-
-
-async def test_build_app_workspace_dispatches_to_local_openai_and_forwards_max_turns(
-    monkeypatch, tmp_path
-):
-    cand = LocalModelCandidate(
-        provider="lm_studio",
-        name="google/gemma-4-12b-qat",
-        base_url="http://localhost:1234/v1",
-        parameter_size_b=12.0,
-        supports_tools=True,
-    )
-    seen: dict[str, Any] = {}
-
-    async def ready(**kwargs):
-        return LocalResolutionResult(selected=cand, candidates=[cand])
-
-    async def fake_local_openai(self, **kwargs):
-        seen.update(kwargs)
-        d = kwargs["app_dir"]
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "index.html").write_text("<h1>Hi</h1>\n", encoding="utf-8")
-        from atlas.harnesses.base import HarnessInvocationResult
-        from atlas.schemas import WorkspaceBuildResult
-
-        return (
-            WorkspaceBuildResult(
-                summary="Built index.html\n\nSkills used: none",
-                harness="local_openai",
-                model="lm_studio/google/gemma-4-12b-qat",
-                app_dir=str(d),
-                created_files=["index.html"],
-                files_snapshot=["index.html"],
-            ),
-            HarnessInvocationResult(
-                text="done",
-                used_model="lm_studio/google/gemma-4-12b-qat",
-                harness="local_openai",
-                auth_mode="local",
-                cost_source="local_free",
-                usage_reported=True,
-                prompt_tokens=200,
-                completion_tokens=40,
-                total_tokens=240,
-            ),
-        )
-
-    monkeypatch.setattr("atlas.pipeline.build.resolve_local_model", ready)
-    monkeypatch.setattr(
-        "atlas.pipeline.build.LocalOpenAIAdapter.run_workspace_task", fake_local_openai
-    )
-
-    cfg = {
-        "roles": {"builder": ["local-auto"]},
-        "backends": {
-            "builder": {
-                "type": "local_harness",
-                "local_harness": "local_openai",
-                "local_providers": {"lm_studio": "http://localhost:1234/v1"},
-                "reasoning_effort": "none",
-                "max_completion_tokens": 8192,
-                "max_turns": 16,
-                "offload": [],
-            }
-        },
-        "limits": {
-            "max_parallel_calls": 2,
-            "max_tokens": 2000,
-            "timeout_seconds": 30,
-            "attempts_per_model": 1,
-            "repair_attempts": 0,
-        },
-    }
-    cfg_path = tmp_path / "local_openai.yaml"
-    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    router = ModelRouter(cfg_path)
-    spec = ParsedSpec(
-        summary="Page",
-        requirements=[Requirement(id="R1", title="Page", description="Render page")],
-    )
-    from atlas.schemas import E2ETestSuite, GeneratedFile
-
-    e2e = E2ETestSuite(
-        verifiable=True,
-        summary="Page E2E checks",
-        product_interface="index.html at repo root",
-        files=[GeneratedFile(path="tests/test_e2e_product.py", content="def test_ok(): pass\n")],
-    )
-
-    res = await build_app_workspace(router, spec, tmp_path / "app" / "x", e2e_suite=e2e)
-    assert res.harness == "local_openai"
-    assert seen["reasoning_effort"] == "none"
-    assert seen["max_completion_tokens"] == 8192
-    assert seen["max_turns"] == 16
-    assert "tests/test_e2e_product.py" in (seen.get("protected_files") or [])
-    assert "Always pass full absolute paths" not in seen["prompt_text"]
     assert isinstance(get_local_harness_adapter("local_openai"), LocalOpenAIAdapter)
 
 

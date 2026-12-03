@@ -31,8 +31,8 @@ from atlas.net_guard import (
     is_local_client_request,
     raw_request_target,
 )
-from atlas.pipeline.verify import credential_free_env
 from atlas.schemas import AuthMode, CostSource, WorkspaceBuildResult
+from atlas.verify import credential_free_env
 
 from .base import (
     AuthStatus,
@@ -59,6 +59,32 @@ _AUTH_ERROR_MARKERS = (
     "api key",
     "401",
 )
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def parse_agy_models_output(stdout: str) -> list[tuple[str, str]]:
+    """Parse `agy models` stdout into `(model_id, display_label)` pairs.
+
+    Strips ANSI escape sequences and carriage-return spinner frames.
+    """
+    models: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in stdout.splitlines():
+        segment = raw_line.split("\r")[-1]
+        cleaned = _ANSI_RE.sub("", segment).strip()
+        if not cleaned or cleaned.lower().startswith("fetching available models"):
+            continue
+        match = re.match(r"^([a-z0-9][a-z0-9._:-]+)\s{2,}(.+)$", cleaned)
+        if match:
+            mid, label = match.group(1).strip(), match.group(2).strip()
+        elif re.match(r"^(?:gemini|claude|orchestrator)[a-z0-9._:-]*$", cleaned):
+            mid, label = cleaned, cleaned
+        else:
+            continue
+        if mid not in seen:
+            seen.add(mid)
+            models.append((mid, label))
+    return models
 
 
 _AGY_API_KEY_NAMES = {"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY"}
@@ -543,6 +569,23 @@ class AntigravityCLIAdapter(HarnessAdapter):
         except Exception:
             pass
         return None
+
+    async def list_models(
+        self, *, auth: str | None = None, timeout_seconds: float = 10.0
+    ) -> list[tuple[str, str]]:
+        """Discover available Antigravity models via `agy models` (returns `[]` on error)."""
+        binary = self._find_binary()
+        if not binary:
+            return []
+        try:
+            rc, out, _ = await _run_agy(
+                [binary, "models"], env=_antigravity_env(auth), timeout_seconds=timeout_seconds
+            )
+        except Exception:
+            return []
+        if rc != 0 or not out.strip():
+            return []
+        return parse_agy_models_output(out)
 
     async def check_auth(self, auth: str | None = None) -> AuthStatus:
         status = await self._check_auth_status(auth)

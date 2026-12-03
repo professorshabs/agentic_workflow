@@ -13,15 +13,17 @@ from atlas.tui.slash import (
     COMMAND_ALIASES,
     KNOWN_COMMANDS,
     canonical_command,
-    classify_build_intent,
     parse_user_input,
 )
 
-NEW_COMMANDS = ("plan", "context", "rewind", "fork", "grill-me", "goal", "learn", "btw", "diff",
-                "artifact")
-OLD_COMMANDS = ("build", "spec", "model", "supervise", "handoff", "qdrant", "brain",
-                "permissions", "local", "tokens", "compact", "clear", "resume", "history",
-                "verify", "doctor", "help", "exit")
+NEW_COMMANDS = (
+    "plan", "context", "rewind", "fork", "grill-me", "goal", "learn", "btw", "diff", "artifact"
+)
+OLD_COMMANDS = (
+    "model", "supervise", "supervisors", "handoff", "qdrant", "brain", "permissions",
+    "local", "tokens", "compact", "clear", "resume", "history", "verify", "doctor",
+    "help", "exit",
+)
 
 
 @pytest.mark.parametrize("name", NEW_COMMANDS)
@@ -56,12 +58,9 @@ def test_unbalanced_quotes_fall_back_to_whitespace_split():
     assert parsed.args == ["what's", "the", "difference?"]
 
 
-def test_chat_and_build_intent_classification_unchanged():
+def test_chat_parsing():
     assert parse_user_input("plan the refactor please").kind == "chat"
     assert parse_user_input("/").name == "help"
-    assert classify_build_intent("build @specs/todo.md") is not None
-    assert classify_build_intent("build fails on CI after the plan change") is None
-    assert classify_build_intent("/plan build me a todo app") is None
 
 
 def test_every_known_command_has_help_and_a_handler():
@@ -82,6 +81,7 @@ def test_command_completion_includes_new_commands(tmp_path):
     assert {"/rewind", "/resume"} <= set(_complete(comp, "/re"))
     assert _complete(comp, "/gr") == ["/grill-me"]
     assert "/goal" in _complete(comp, "/go")
+    assert "/supervisors" in _complete(comp, "/sup")
 
 
 def test_argument_completion(tmp_path):
@@ -89,6 +89,7 @@ def test_argument_completion(tmp_path):
     assert _complete(comp, "/permissions a") == ["ask", "auto-edit"]
     assert _complete(comp, "/goal --") == ["--check", "--max", "--scope", "--no-changes"]
     assert "neon-medium" in _complete(comp, "/model ne")
+    assert "haiku" in _complete(comp, "/supervisors ha")
     assert all(cmd in {c for c, _ in SLASH_COMMANDS} for cmd in ARGUMENT_CHOICES)
 
 

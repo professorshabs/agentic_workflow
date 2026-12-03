@@ -152,10 +152,8 @@ async def run_doctor(
     harness_models: dict[str, tuple[str, str | None]] = {}
     cloud_providers: set[str] = set()
     local_harnesses: set[str] = set()
-    offload_configured = False
 
     def _collect_backend_deps(cfg: dict[str, Any], *, role_name: str | None = None) -> None:
-        nonlocal offload_configured
         btype = str(cfg.get("type", "openrouter") or "openrouter")
         if btype == "harness":
             prov = str(cfg.get("provider") or "")
@@ -171,12 +169,7 @@ async def run_doctor(
                 if cfg.get("model"):
                     harness_models.setdefault(prov, (str(cfg["model"]), auth_val))
         elif btype == "local_harness":
-            local_harnesses.add(str(cfg.get("local_harness") or "antigravity_sdk"))
-            offload = [t for t in (cfg.get("offload") or []) if isinstance(t, dict)]
-            if offload:
-                offload_configured = True
-            for target in offload:
-                _collect_backend_deps({"type": "harness", **target})
+            local_harnesses.add(str(cfg.get("local_harness") or "local_openai"))
         elif btype in ("openrouter", "litellm"):
             explicit_model = str(cfg.get("model") or "").strip()
             if explicit_model:
@@ -192,24 +185,12 @@ async def run_doctor(
                 cloud_providers.add(_cloud_provider_for_model(fb_model, "openrouter"))
             else:
                 cloud_providers.add("openrouter")
-        for entry in cfg.get("rotate") or []:
-            if isinstance(entry, dict):
-                _collect_backend_deps(entry)
-        if isinstance(cfg.get("escalate"), dict):
-            _collect_backend_deps(cfg["escalate"])
 
     if not backends:
         cloud_providers.add("openrouter")
     else:
         for role_name, role_cfg in backends.items():
             if not isinstance(role_cfg, dict):
-                continue
-            if role_name == "supervisor" and not role_cfg.get("enabled", False):
-                continue
-            if role_name == "supervisor" and isinstance(role_cfg.get("reviewers"), list):
-                for reviewer_cfg in role_cfg["reviewers"]:
-                    if isinstance(reviewer_cfg, dict):
-                        _collect_backend_deps(reviewer_cfg)
                 continue
             _collect_backend_deps(role_cfg, role_name=role_name)
 
@@ -262,7 +243,6 @@ async def run_doctor(
                 "authenticated": True,
                 "auth_mode": "local",
                 "ready": local_ok,
-                "offload_configured": offload_configured,
                 "selected_model": local_res.selected.name if local_res.selected else None,
                 "candidates_count": len(local_res.candidates),
                 "rejected": local_res.rejected,

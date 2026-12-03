@@ -19,7 +19,6 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from atlas import events
 from atlas.engine.edit import atomic_write_text
 from atlas.schemas import StrictModel
 
@@ -135,7 +134,6 @@ class ArtifactStore:
         index = self._load_index()
         index[meta.name] = meta
         self._save_index(index)
-        events.publish("artifact_created", "run", None, meta.summary, **meta.model_dump())
         return meta
 
     def list_artifacts(self) -> list[ArtifactMetadata]:
@@ -163,7 +161,6 @@ class ArtifactStore:
         }
         target = self.directory / f"{Path(meta.name).stem}.approval.json"
         atomic_write_text(target, json.dumps(record, indent=2) + "\n")
-        events.publish("artifact_approved", "run", "passed", meta.name, **record)
         return record
 
     def read_artifact(self, name: str) -> tuple[ArtifactMetadata, str]:

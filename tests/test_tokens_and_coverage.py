@@ -1,4 +1,4 @@
-"""Per-role limits, billed-but-unusable responses, the project ledger, and requirement coverage."""
+"""Per-role limits, billed-but-unusable responses, and the project ledger."""
 
 import json
 import subprocess
@@ -9,9 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from atlas.pipeline.verify import check_requirement_coverage
 from atlas.router import ModelRouter
-from atlas.runner import run_build
 from atlas.telemetry import (
     append_ledger,
     ledger_entry,
@@ -93,9 +91,12 @@ async def test_truncated_output_is_counted_and_fallbacks_are_not_paid_for(router
 
 
 async def test_truncation_error_is_not_retried_as_invalid_json(tmp_path, monkeypatch):
-    from atlas.pipeline.util import complete_json_model
+    from atlas.llm_utils import complete_json_model
     from atlas.router import OutputTruncatedError
-    from atlas.schemas import ParsedSpec
+    from atlas.schemas import StrictModel
+
+    class _Out(StrictModel):
+        summary: str
 
     cfg = tmp_path / "models.yaml"
     cfg.write_text(CFG + "  repair_attempts: 2\n", encoding="utf-8")
@@ -104,7 +105,7 @@ async def test_truncation_error_is_not_retried_as_invalid_json(tmp_path, monkeyp
     monkeypatch.setattr("atlas.router.litellm.acompletion", fake)
     with pytest.raises(OutputTruncatedError):
         await complete_json_model(router, model="m-1", role="parser", system="s", user="u",
-                                  schema=ParsedSpec)
+                                  schema=_Out)
     assert fake.await_count == 1  # no "repair" call that would be cut off the same way
 
 
@@ -168,58 +169,12 @@ def test_role_limit_validation(tmp_path, extra, match):
         ModelRouter(cfg)
 
 
-def test_shipped_config_enables_role_limits_and_coverage():
-    router = ModelRouter(Path(__file__).resolve().parents[1] / "config" / "models.yaml")
-    assert router.max_tokens_for("builder") > router.max_tokens_for("parser")
-    assert router.timeout_for("builder") > router.timeout_for("parser")
-    assert router.require_requirement_tests is True
-
-
-def test_shipped_configs_give_supervisor_reasoning_token_and_timeout_headroom():
+def test_shipped_config_enables_role_limits():
     root = Path(__file__).resolve().parents[1]
     for rel in ("config/harness.yaml", "config/models.yaml"):
         router = ModelRouter(root / rel)
-        assert router.max_tokens_for("supervisor") >= 24000, rel
-        assert router.timeout_for("supervisor") >= 300, rel
-
-    harness = ModelRouter(root / "config" / "harness.yaml")
-    neon = next(r for r in harness.supervisor_reviewers() if r.get("name") == "neon")
-    assert int(neon["timeout_seconds"]) >= 420
-
-
-def test_supervisor_role_inherits_judge_or_researcher_limits_when_omitted(tmp_path):
-    cfg1 = tmp_path / "judge_only.yaml"
-    cfg1.write_text(
-        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
-        "  timeout_seconds: 90\n  max_tokens_by_role:\n    judge: 16000\n"
-        "  timeout_seconds_by_role:\n    judge: 300\n",
-        encoding="utf-8",
-    )
-    r1 = ModelRouter(cfg1)
-    assert r1.max_tokens_for("supervisor") == 16000
-    assert r1.timeout_for("supervisor") == 300.0
-
-    cfg2 = tmp_path / "researcher_only.yaml"
-    cfg2.write_text(
-        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
-        "  timeout_seconds: 90\n  max_tokens_by_role:\n    researcher: 24000\n"
-        "  timeout_seconds_by_role:\n    researcher: 240\n",
-        encoding="utf-8",
-    )
-    r2 = ModelRouter(cfg2)
-    assert r2.max_tokens_for("supervisor") == 24000
-    assert r2.timeout_for("supervisor") == 240.0
-
-    cfg3 = tmp_path / "explicit.yaml"
-    cfg3.write_text(
-        "roles:\n  supervisor: [m]\nlimits:\n  max_parallel_calls: 1\n  max_tokens: 6000\n"
-        "  timeout_seconds: 90\n  max_tokens_by_role:\n    judge: 16000\n    supervisor: 28000\n"
-        "  timeout_seconds_by_role:\n    judge: 300\n    supervisor: 360\n",
-        encoding="utf-8",
-    )
-    r3 = ModelRouter(cfg3)
-    assert r3.max_tokens_for("supervisor") == 28000
-    assert r3.timeout_for("supervisor") == 360.0
+        assert router.max_tokens_for("skill_synth") > router.max_tokens_for("skill_outline"), rel
+        assert router.timeout_for("skill_synth") >= 300, rel
 
 
 # ---------------------------------------------------------------- ledger
@@ -272,118 +227,6 @@ def test_cli_tokens_all_reads_the_ledger(tmp_path):
     )
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout)["total_tokens"] == 1234
-
-
-# ---------------------------------------------------------------- requirement coverage
-
-
-def _write(root: Path, rel: str, text: str) -> None:
-    p = root / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
-
-
-def test_requirement_coverage_check(tmp_path):
-    _write(tmp_path, "tests/test_core.py", "def test_r001_add():\n    pass\n# R10\n")
-    _write(tmp_path, "app/latest.py", "# R002 is mentioned here, but this is not a test file\n")
-    _write(tmp_path, "web/sum.test.js", "test('R003 sums', () => {})\n")
-    _write(tmp_path, "node_modules/x/test_x.py", "# R002 inside a dependency\n")
-
-    ok = check_requirement_coverage(tmp_path, ["R001", "R003", "R10"])
-    assert ok.passed and ok.name == "spec-coverage"
-    assert "R003: web/sum.test.js" in ok.stdout
-
-    bad = check_requirement_coverage(tmp_path, ["R001", "R002", "R1"])
-    assert not bad.passed
-    assert "R002, R1" in bad.stderr  # R1 must not match R10 or R001
-
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    assert "No test files" in check_requirement_coverage(empty, ["R001"]).stderr
-
-
-class ScriptedRouter(ModelRouter):
-    """Returns canned JSON per role and records token usage, without any network."""
-
-    def __init__(self, replies: dict[str, list[str]], coverage: bool = True):
-        self.path = Path("fake")
-        self.cfg = {
-            "roles": {"parser": ["m-p"], "builder": ["m-b"], "fixer": ["m-f"]},
-            "limits": {"max_parallel_calls": 1, "max_tokens": 100, "timeout_seconds": 5,
-                       "repair_attempts": 0, "max_fix_rounds": 2, "verify_timeout_seconds": 60},
-            "verification": {"require_requirement_tests": coverage},
-        }
-        self._semaphores = {}
-        self.call_log = []
-        self.replies = {k: list(v) for k, v in replies.items()}
-        self.prompts: dict[str, list[str]] = {}
-
-    async def complete(self, model, system, user, role=None):
-        self.prompts.setdefault(role, []).append(user)
-        self.call_log.append({"role": role, "used_model": model, "prompt_tokens": 10,
-                              "completion_tokens": 10, "cost_usd": 0.001})
-        return model, self.replies[role].pop(0)
-
-
-async def test_missing_requirement_test_goes_to_fixer_and_run_is_ledgered(tmp_path):
-    spec = tmp_path / "spec.md"
-    spec.write_text("# Adder\nadd(a, b) and sub(a, b) with tests.\n", encoding="utf-8")
-    parsed = {"summary": "Math", "requirements": [
-        {"id": "R001", "title": "add", "description": "add(a, b) returns a + b"},
-        {"id": "R002", "title": "sub", "description": "sub(a, b) returns a - b"},
-        {"id": "R003", "title": "fast", "description": "under 1s", "kind": "non_functional"},
-    ]}
-    code = "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n"
-    built = {"summary": "Math lib", "stack": "python", "files": [
-        {"path": "mathlib.py", "content": code},
-        {"path": "tests/test_mathlib.py",
-         "content": "from mathlib import add\n\n\n"
-                    "def test_r001_add():\n    assert add(2, 3) == 5\n"},
-    ]}
-    patch = {"diagnosis": "R002 had no test.", "files": [
-        {"path": "tests/test_sub.py",
-         "content": "from mathlib import sub\n\n\ndef test_sub():  # R002\n"
-                    "    assert sub(5, 3) == 2\n"},
-    ]}
-    router = ScriptedRouter({"parser": [json.dumps(parsed)], "builder": [json.dumps(built)],
-                             "fixer": [json.dumps(patch)]})
-    ledger = tmp_path / "usage" / "ledger.jsonl"
-
-    out = await run_build(spec, tmp_path / "runs", tmp_path / "app", router=router,
-                          skip_research=True, clean_app_dir=True, ledger_path=ledger)
-
-    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "verified"
-    verification = json.loads((out / "verification.json").read_text(encoding="utf-8"))
-    first = {c["name"]: c for c in verification["rounds"][0]["checks"]}
-    assert first["python-pytest"]["passed"] is True  # the tests themselves were fine ...
-    assert first["spec-coverage"]["passed"] is False  # ... but R002 had none
-    assert "R002" in first["spec-coverage"]["stderr"]
-    assert "R003" not in first["spec-coverage"]["command"]  # non-functional is not required
-    assert "spec-coverage" in router.prompts["fixer"][0]  # the fixer was told why
-
-    entries = read_ledger(ledger)
-    assert len(entries) == 1
-    assert entries[0]["status"] == "verified"
-    assert entries[0]["mode"] == "build"
-    assert entries[0]["total_tokens"] == 60  # parser + builder + fixer, 20 tokens each
-    assert entries[0]["by_stage"]["fixer"]["calls"] == 1
-
-
-async def test_coverage_check_is_off_unless_configured(tmp_path):
-    spec = tmp_path / "spec.md"
-    spec.write_text("# Adder\n", encoding="utf-8")
-    parsed = {"summary": "Add", "requirements": [{"id": "R001", "title": "add",
-                                                  "description": "add"}]}
-    built = {"summary": "Add", "stack": "python", "files": [
-        {"path": "tests/test_ok.py", "content": "def test_ok():\n    assert 1 + 1 == 2\n"}]}
-    router = ScriptedRouter({"parser": [json.dumps(parsed)], "builder": [json.dumps(built)]},
-                            coverage=False)
-    out = await run_build(spec, tmp_path / "runs", tmp_path / "app", router=router,
-                          skip_research=True)
-    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "verified"
-    assert not (tmp_path / "usage").exists()  # no ledger unless a path is given
 
 
 # ---------------------------------------------------------------- provider failures
@@ -475,24 +318,18 @@ def test_credit_error_without_status_code_is_recognised():
     assert _status_code(RuntimeError("something else")) is None
 
 
-async def test_research_does_not_ask_the_same_fallback_model_three_times(
+async def test_router_does_not_ask_the_same_fallback_model_three_times(
     down_router, monkeypatch
 ):
-    from atlas.pipeline.research import research
-    from atlas.schemas import ParsedSpec
-
     down_router._mark_unavailable("openrouter/r1", 402, RuntimeError("no credit"))
     fake = AsyncMock(return_value=_response('{"findings": ["use the standard library"]}'))
     monkeypatch.setattr("atlas.router.litellm.acompletion", fake)
-    spec = ParsedSpec.model_validate({"summary": "s", "requirements": [
-        {"id": "R001", "title": "a", "description": "a"},
-        {"id": "R002", "title": "b", "description": "b"},
-    ]})
 
-    report = await research(down_router, spec)
+    used1, _ = await down_router.complete("openrouter/r1", "sys", "req 1", role="researcher")
+    used2, _ = await down_router.complete("openrouter/r1", "sys", "req 2", role="researcher")
 
-    assert fake.await_count == 2  # one call per requirement, not three
-    assert {n.model for n in report.notes} == {"gemini/g"}
+    assert fake.await_count == 2  # skipped openrouter/* immediately on both calls
+    assert {used1, used2} == {"gemini/g"}
 
 
 async def test_provider_switches_to_fallback_api_key_before_disabling_provider(
@@ -527,81 +364,3 @@ async def test_provider_switches_to_fallback_api_key_before_disabling_provider(
     assert used3 == "gemini/g"
     assert seen_calls[-2:] == [("openrouter/a", "backup-key"), ("gemini/g", None)]
     assert down_router.unavailable_reason("openrouter/anything") is not None
-
-
-# ---------------------------------------------------------------- judge per requirement
-
-
-def _judge_spec_and_report():
-    from atlas.schemas import CandidateTool, ParsedSpec, ResearchNote, ResearchReport
-
-    spec = ParsedSpec.model_validate({"summary": "s", "requirements": [
-        {"id": "R001", "title": "a", "description": "a"},
-        {"id": "R002", "title": "b", "description": "b"},
-        {"id": "R003", "title": "c", "description": "c"},
-    ]})
-    notes = [
-        ResearchNote(requirement_id=rid, model="m", candidates=[
-            CandidateTool(name="x", pros=["fast"]), CandidateTool(name="y")])
-        for rid in ("R001", "R002", "R003")
-    ]
-    return spec, ResearchReport(notes=notes)
-
-
-class JudgeRouter(ModelRouter):
-    def __init__(self, reply_for):
-        self.path = Path("fake")
-        self.cfg = {"roles": {"judge": ["m-j"]},
-                    "limits": {"max_parallel_calls": 3, "max_tokens": 100,
-                               "timeout_seconds": 5, "repair_attempts": 1}}
-        self._semaphores = {}
-        self.call_log = []
-        self.reply_for = reply_for
-        self.users: list[str] = []
-
-    async def complete(self, model, system, user, role=None):
-        import asyncio
-
-        self.users.append(user)
-        req_id = next(r for r in ("R001", "R002", "R003") if f"RESEARCH FOR {r}" in user)
-        await asyncio.sleep(0.05 if req_id == "R003" else 0)  # R003 finishes last
-        reply = self.reply_for(req_id)
-        if isinstance(reply, Exception):
-            raise reply
-        self.call_log.append({"role": role, "used_model": model, "prompt_tokens": 10,
-                              "completion_tokens": 10})
-        return model, reply
-
-
-def _decision(req_id_as_written):
-    return json.dumps({"decisions": [{
-        "requirement_id": req_id_as_written,
-        "options": [{"name": "x"}, {"name": "y"}], "pick": "x", "rationale": "fits"}]})
-
-
-async def test_judge_fixes_a_mistyped_requirement_id_without_a_repair_call():
-    from atlas.pipeline.judge import judge
-
-    spec, report = _judge_spec_and_report()
-    written = {"R001": "r001", "R002": "R2", "R003": "R003"}
-    router = JudgeRouter(lambda rid: _decision(written[rid]))
-    plan = await judge(router, spec, report)
-    assert [d.requirement_id for d in plan.decisions] == ["R001", "R002", "R003"]
-    assert len(router.users) == 3  # no repair calls
-    assert '"pros":["fast"]' in router.users[0]  # compact JSON: indentation is billed
-    assert "\n  " not in router.users[0]
-
-
-async def test_judge_records_every_call_before_reporting_a_failure():
-    from atlas.pipeline.judge import judge
-
-    spec, report = _judge_spec_and_report()
-
-    def reply(rid):
-        return RuntimeError("provider down") if rid == "R001" else _decision(rid)
-
-    router = JudgeRouter(reply)
-    with pytest.raises(RuntimeError, match=r"Judge failed for 1 of 3 requirement\(s\): R001"):
-        await judge(router, spec, report)
-    # R003 was still running when R001 failed; its tokens must still be in the log.
-    assert len(router.call_log) == 2

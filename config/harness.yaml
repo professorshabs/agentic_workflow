@@ -1,42 +1,25 @@
-# Hybrid local-first harness profile for macOS builds:
-#   - Parser & Researcher: Google Antigravity CLI (`agy`, fallback to `ModelRouter`)
-#   - Judge: Claude Code (`claude`, Opus 5.5, strictly read-only)
-#   - E2E contract: Claude Code (`claude`, Sonnet, `--effort high`, strictly read-only, fallback OpenRouter)
-#   - Dual Post-Build Supervisor: Claude Opus (`claude_code`) + Gemini 4 Neon (`agy`, fallback OpenRouter)
-#   - Builder: Gemma 4 12B on this Mac (LM Studio or Ollama) via the Antigravity Python SDK
-#     (`LocalOpenAIAgentConfig.lightweight()`). If the 12B can't finish (not loaded, error,
-#     timeout, no progress for `stall_seconds`, or no files written), the build is offloaded
-#     to Claude Sonnet (`claude_code`, subscription), then Gemini 4 Neon (Medium) (`agy`), then
-#     Claude Sonnet on OpenRouter only if those harnesses fail.
+# Hybrid local-first harness profile for Lungisi (Atlas) interactive CLI/TUI & skill generation:
+#   - Interactive chat driver (`chat.driver`): local Gemma 4 12B on LM Studio / Ollama by default,
+#     or any Claude Code model (`sonnet`, `opus`, `haiku`, `fable`, `claude-*`), any AGY model
+#     (`neon-medium`, `neon-high`, `neon-xhigh`, `carbon-*`, `hydrogen-*`, `orchestrator*`,
+#     `claude-opus-5-5-*`, `claude-sonnet-5-5-*`), or OpenRouter model ID.
+#   - Interactive supervisors (`chat.supervisors`): any combination of Claude Code and AGY models
+#     run in parallel (read-only) and consolidated via `chat.consolidator`.
+#   - Skill generator (`skill_outline`, `skill_distill`, `skill_synth`): harness-first (`agy` /
+#     `claude`) with OpenRouter fallback (`fallback: router`).
 #   - Rule: every harness stage falls back to OpenRouter (`fallback: router`) if it fails.
-#   - Fixer: Claude Sonnet (`claude_code`, subscription) and Gemini 4 Neon (Medium) (`agy`) alternating
-#     by round, each falling back to OpenRouter on error.
 #
 # Usage:
 #   atlas doctor --config config/harness.yaml
 #   atlas detect-local --config config/harness.yaml
-#   atlas run specs/example-app.md --config config/harness.yaml
+#   atlas --config config/harness.yaml
 
 roles:
-  parser: [openrouter/google/gemini-4-neon]
-  researcher: [openrouter/google/gemini-4-neon]
-  judge: [openrouter/anthropic/claude-opus-5.5]
-  e2e: [openrouter/anthropic/claude-sonnet-5.5]
-  supervisor: [openrouter/google/gemini-4-neon]
-  builder: [openrouter/anthropic/claude-sonnet-5.5]
-  fixer: [openrouter/anthropic/claude-sonnet-5.5]
   skill_outline: [openrouter/google/gemini-4-neon]
   skill_distill: [openrouter/google/gemini-4-neon]
   skill_synth: [openrouter/anthropic/claude-opus-5.5]
 
 role_fallbacks:
-  parser: [gemini/gemini-4-neon]
-  researcher: [gemini/gemini-4-neon]
-  judge: [openrouter/anthropic/claude-opus-5]
-  e2e: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
-  supervisor: [gemini/gemini-4-neon]
-  builder: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
-  fixer: [openrouter/google/gemini-4-neon, openrouter/anthropic/claude-sonnet-5.5, gemini/gemini-4-neon]
   skill_outline: [gemini/gemini-4-neon]
   skill_distill: [gemini/gemini-4-neon]
   skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
@@ -44,65 +27,6 @@ role_fallbacks:
 fallbacks: []
 
 backends:
-  parser:
-    type: harness
-    provider: antigravity
-    model: gemini-4-neon-medium
-    timeout_seconds: 180
-    fallback: router
-
-  researcher:
-    type: harness
-    provider: antigravity
-    model: gemini-4-neon-high
-    timeout_seconds: 420
-    max_parallel: 3
-    fallback: router
-
-  judge:
-    type: harness
-    provider: claude_code
-    model: opus
-    read_only: true
-    auth: subscription
-    max_budget_usd: 1.50
-    timeout_seconds: 300
-    fallback: router                  # -> roles.judge on OpenRouter if `claude` fails
-
-  e2e:
-    type: harness
-    provider: claude_code
-    model: sonnet
-    effort: high
-    read_only: true
-    auth: subscription
-    max_budget_usd: 2.00
-    timeout_seconds: 600
-    fallback: router                  # -> roles.e2e on OpenRouter if `claude` fails
-
-  supervisor:
-    enabled: true
-    mode: unanimous                   # unanimous | any_approve
-    reviewers:
-      - name: opus
-        type: harness
-        provider: claude_code
-        model: opus
-        tools: [Read, Grep, Glob]
-        auth: subscription
-        max_budget_usd: 1.50
-        timeout_seconds: 300
-        fallback: router
-        router_model: openrouter/anthropic/claude-opus-5.5
-      - name: neon
-        type: harness
-        provider: antigravity
-        model: gemini-4-neon-high
-        timeout_seconds: 420
-        fallback: router
-        router_model: openrouter/google/gemini-4-neon
-        # Or set `type: openrouter` + `model: openrouter/google/gemini-4-neon` directly.
-
   builder:
     type: local_harness
     local_harness: local_openai       # native Python tool-loop (antigravity_sdk also supported)
@@ -124,65 +48,16 @@ backends:
     memory_budget_fraction: 0.70
     require_tool_smoke_check: true
     smoke_timeout_seconds: 90         # includes loading the model
-    timeout_seconds: 900              # whole local build; then offload
-    stall_seconds: 420                # no file written for 7 min -> offload
-    brief_max_chars: 24000            # BUILD_BRIEF.md (~6K tokens) instead of the ~30K-token PLAN.md
-    allow_shell: false                # file tools only; true gives it run_command (Cwd inside the folder)
+    timeout_seconds: 900
+    stall_seconds: 420
+    allow_shell: false
     sandbox: true                     # OS sandbox for run_command when allow_shell is true
     sandbox_allow_localhost: false    # Seatbelt denies network; true allows 127.0.0.1 only
-    repo_map: false                   # true: repo digest in the prompt + lookup_repo_map tool
-    agent_tools: false                # true: update_steps/update_focus/task_tracker (live plan in the UI)
+    repo_map: false
+    agent_tools: false
     reasoning_effort: none            # stops 12B thinking spirals; null keeps server default
-    max_completion_tokens: 4096       # per-turn output cap (~135s max at 30 tok/s)
-    max_turns: 24                     # tool-call turn limit for local_openai
-    offload:
-      - name: sonnet
-        type: harness
-        provider: claude_code
-        model: sonnet
-        auth: subscription
-        max_budget_usd: 5.00
-        timeout_seconds: 900
-      - name: neon-medium
-        type: harness
-        provider: antigravity
-        model: gemini-4-neon-medium
-        timeout_seconds: 900
-      - name: sonnet-openrouter         # last resort when no harness can build
-        type: openrouter
-        model: openrouter/anthropic/claude-sonnet-5.5
-
-  fixer:
-    type: harness
-    fallback: router                  # OpenRouter only if the active harness errors
-    rotate:                           # round 1, 3, ...: Claude Sonnet (`claude`); round 2, 4, ...: Neon Medium (`agy`)
-      - type: harness
-        provider: claude_code
-        model: sonnet
-        read_only: true
-        auth: subscription
-        max_budget_usd: 2.00
-        timeout_seconds: 300
-        fallback: router
-        router_model: openrouter/anthropic/claude-sonnet-5.5
-      - type: harness
-        provider: antigravity
-        model: gemini-4-neon-medium
-        timeout_seconds: 420
-        fallback: router
-        router_model: openrouter/google/gemini-4-neon
-    # One tier up for a failure that survived a round, and for the last round: Claude Opus
-    # (read-only `claude`, subscription), OpenRouter only if `claude` errors.
-    escalate:
-      type: harness
-      provider: claude_code
-      model: opus
-      read_only: true
-      auth: subscription
-      max_budget_usd: 3.00
-      timeout_seconds: 420
-      fallback: router
-      router_model: openrouter/anthropic/claude-opus-5.5
+    max_completion_tokens: 4096
+    max_turns: 24
 
   skill_outline:
     type: harness
@@ -211,11 +86,6 @@ backends:
     timeout_seconds: 420
     fallback: router
 
-# Product history and fix-loop limits (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.5-3.6).
-pipeline:
-  product_history: true              # git history inside app/<spec>/: a commit per build and fix round
-  stuck_after_rounds: 2              # same failure in 2 rounds in a row -> escalate once, then stop
-
 skills:
   sources:
     - ~/Documents/skills
@@ -238,8 +108,6 @@ skills:
     - fode
     - llm-evals
   by_role:
-    builder: [developing-fullstack-apps, writing-clean-code]
-    fixer: [writing-clean-code]
     chat: [book-study, paper-study, docs-study, obsidian-markdown, json-canvas, obsidian-bases, obsidian-cli, obsidian-headless, defuddle, knap, fode, llm-evals]
 
 # Prices for the "API-equivalent cost" estimate only (USD per 1M tokens; OpenRouter list
@@ -249,52 +117,31 @@ skills:
 pricing:
   sonnet: {input: 2.00, output: 10.00, cache_read: 0.10}
   opus: {input: 4.00, output: 20.00, cache_read: 0.20}
+  haiku: {input: 0.80, output: 4.00, cache_read: 0.08}
   gemini-4-neon: {input: 3.00, output: 15.00, cache_read: 0.15}
 
 limits:
   max_parallel_calls: 6
   max_tokens: 6000
   max_tokens_by_role:
-    researcher: 24000
-    judge: 16000
-    e2e: 32000
-    supervisor: 24000
-    builder: 32000
-    fixer: 48000
     skill_outline: 8000
     skill_distill: 8000
     skill_synth: 16000
   timeout_seconds: 90
   timeout_seconds_by_role:
-    researcher: 240
-    judge: 300
-    e2e: 300
-    supervisor: 300
-    builder: 900                      # fallback timeout for builder and offload targets
-    fixer: 420
     skill_outline: 180
     skill_distill: 300
     skill_synth: 420
   attempts_per_model: 2
   repair_attempts: 1
-  max_fix_rounds: 3
-  max_review_fix_rounds: 2
-  verify_timeout_seconds: 180
   max_total_tokens: null
   max_cost_usd: 2.0
 
 limits_extra:
   max_total_tokens_per_run: null
 
-verification:
-  require_requirement_tests: true
-  require_product_contract: true
-  require_e2e_tests: true
-  e2e_red_check: true                # new E2E tests must compile and must fail before the build
-  test_hygiene: true                 # fail skipped, empty or constant-only product tests
-
 chat:
-  driver: gemma                    # gemma | sonnet | opus | neon-medium | neon-high | <openrouter-id>
+  driver: gemma                    # gemma | sonnet | opus | haiku | fable | neon-* | carbon-* | hydrogen-* | orchestrator* | <model-id>
   permissions: ask                 # ask | auto-edit | read-only
   local_bootstrap:
     enabled: true                  # check & start 1 local server on launch (never both)
@@ -303,12 +150,12 @@ chat:
     lm_studio_ttl_seconds: 1800    # auto-unload after 30m idle
     ollama_context: 64000
     ollama_keep_alive: 15m         # auto-unload after 15m idle
-  supervisors: [sonnet, neon-medium] # asked in parallel, read-only
-  consolidator: always_neon        # Neon Medium merges both answers (or on_conflict: only when they differ)
+  supervisors: [sonnet, neon-medium] # any Claude Code and/or AGY models, asked in parallel (read-only)
+  plan_review: true                # /plan: supervisors review PLAN.md, then one revision
+  consolidator: always_neon        # Neon Medium merges answers (or on_conflict: only when they differ)
   guidance_max_tokens: 2000
-  handoff: [sonnet, neon-medium]
+  handoff: [sonnet, neon-medium]   # any Claude Code and/or AGY models in priority order
   openrouter_fallback: ask         # ask | never
-  spec_writer: sonnet              # fallback: neon-medium; OpenRouter only with opt-in
   agent_tools: true                # live step checklist + focus line (update_steps/update_focus)
   stream_markdown: false           # opt-in progressive Markdown streaming (or /stream on)
   theme: lungisi-dark              # lungisi-dark | lungisi-light | terminal | auto (/theme switches)

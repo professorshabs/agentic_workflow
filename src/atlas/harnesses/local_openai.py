@@ -75,12 +75,11 @@ from atlas.engine.transport import (
     has_repetition_loop,
 )
 from atlas.engine.truncate import wrap_untrusted_tool_result
-from atlas.events import current_run_dir, publish
 from atlas.local_models import LocalModelCandidate
-from atlas.pipeline.verify import credential_free_env
 from atlas.repo_map import LOOKUP_REPO_MAP_SCHEMA, build_or_load_repo_map, lookup_repo_map
 from atlas.rules import discover_hierarchy_rules, render_rules_block
 from atlas.schemas import WorkspaceBuildResult
+from atlas.verify import credential_free_env
 
 from .antigravity import _cancel_quietly, _wait_for_stall
 from .base import (
@@ -886,7 +885,7 @@ class LocalOpenAIAdapter:
             "usage_reported": False,
         }
 
-        run_base = trajectory_path.parent if trajectory_path is not None else current_run_dir()
+        run_base = trajectory_path.parent if trajectory_path is not None else None
         artifact_dir = (run_base / "artifacts") if run_base is not None else None
         file_history = (
             FileHistoryManager(run_base / "file_history") if run_base is not None else None
@@ -951,18 +950,7 @@ class LocalOpenAIAdapter:
         )
 
         def _on_turn(state: Any, resp: Any) -> None:
-            publish(
-                "turn",
-                "build",
-                None,
-                "",
-                turn=int(getattr(state, "turn", 0)) + 1,
-                finish=resp.finish_reason,
-                tool_calls=len(resp.tool_calls),
-                prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
-                completion_tokens=int(resp.usage.get("completion_tokens") or 0),
-                cached_tokens=int(resp.usage.get("cached_tokens") or 0),
-            )
+            del state, resp
 
         loop_results: list[LoopResult] = []
         stuck_detector = StuckDetector()

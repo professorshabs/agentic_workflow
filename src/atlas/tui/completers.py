@@ -12,11 +12,10 @@ from prompt_toolkit.document import Document
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("/build", "Build an app from @specs/file.md or chat description"),
-    ("/spec", "Have Sonnet draft and save specs/<slug>.md without building"),
-    ("/model", "Switch chat driver (gemma, sonnet, opus, neon-medium, neon-high, openrouter)"),
-    ("/supervise", "Consult Sonnet || Neon Medium in parallel (--raw for unmerged)"),
-    ("/handoff", "Hand off current task to Sonnet or Neon Medium in a scratch copy"),
+    ("/model", "Switch chat driver (gemma, any Claude Code or AGY model, or openrouter)"),
+    ("/supervise", "Consult active supervisors in parallel (--select, --models, --raw)"),
+    ("/supervisors", "Select active supervisor models (all Claude Code & AGY models)"),
+    ("/handoff", "Hand off current task to any Claude Code or AGY model in a scratch copy"),
     ("/qdrant", "Search local Qdrant vector DB (/qdrant --collections or /qdrant <query>)"),
     ("/brain", "Search Obsidian shared brain/wiki (/brain [--wiki|--machine|--human] <query>)"),
     ("/permissions", "Set tool approval mode (ask, auto-edit, read-only)"),
@@ -26,15 +25,15 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/clear", "Start a fresh conversation UUID"),
     ("/resume", "Switch to another saved session"),
     ("/history", "Toggle transcript persistence (/history off)"),
-    ("/verify", "Run Atlas verification on app/<slug>"),
+    ("/verify", "Run Atlas verification on workspace or given folder"),
     ("/doctor", "Run Atlas environment & harness diagnostics"),
     ("/generate-skill", "Generate an Agent Skill from a PDF, docs folder, or library name"),
-    ("/plan", "Read-only exploration -> reviewable plan.md -> proceed / revise / cancel"),
+    ("/plan", "Requirements -> PLAN.md -> supervisor review -> build with a picked model"),
     ("/context", "Show what fills the model's context window (system, history, tools...)"),
     ("/rewind", "Step the conversation back n turns (/rewind 2); files are not reverted"),
     ("/undo", "Alias of /rewind 1"),
     ("/fork", "Copy this conversation into a new session and switch to it"),
-    ("/grill-me", "One-question-at-a-time design interview -> design.md -> optional spec"),
+    ("/grill-me", "One-question-at-a-time design interview -> design.md"),
     ("/goal", "Work on an objective until checks pass (/goal --check 'pytest -q' <goal>)"),
     ("/learn", "Save a lesson about a file after you confirm (/learn @path note)"),
     ("/btw", "Side question about the current context; not added to the conversation"),
@@ -52,16 +51,45 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/exit", "Save and exit interactive session"),
 )
 
+_SUPERVISOR_MODEL_CHOICES: tuple[tuple[str, str], ...] = (
+    ("sonnet", "Claude Sonnet"),
+    ("opus", "Claude Opus"),
+    ("haiku", "Claude Haiku"),
+    ("fable", "Claude Fable"),
+    ("neon-medium", "Gemini 4 Neon (Medium)"),
+    ("neon-high", "Gemini 4 Neon (High)"),
+    ("neon-xhigh", "Gemini 4 Neon (XHigh)"),
+    ("carbon-medium", "Gemini 4 Carbon (Medium)"),
+    ("carbon-high", "Gemini 4 Carbon (High)"),
+    ("hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+    ("hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High) via agy"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High) via agy"),
+)
+
 # Fixed argument choices offered after `/<command> `.
 ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
     "/permissions": (("ask", "approve each edit/command"), ("auto-edit", "edits auto, shell asks"),
                      ("read-only", "no edits or shell")),
-    "/model": (("gemma", "local Gemma 4"), ("sonnet", "Claude Sonnet"), ("opus", "Claude Opus"),
-               ("neon-medium", "Gemini via agy"), ("neon-high", "Gemini via agy (high)"),
-               ("openrouter/", "OpenRouter model id")),
+    "/model": (
+        ("gemma", "local Gemma 4"),
+        *_SUPERVISOR_MODEL_CHOICES,
+        ("openrouter/", "OpenRouter model id"),
+    ),
+    "/supervise": (
+        ("--select", "pick supervisor models interactively"),
+        ("--models", "comma-separated supervisor models for this call"),
+        ("--raw", "show raw unmerged supervisor reports"),
+    ),
+    "/supervisors": (
+        ("reset", "restore config/harness.yaml default supervisors"),
+        *_SUPERVISOR_MODEL_CHOICES,
+    ),
     "/local": (("status", "show the local brain"), ("restart", "restart it"), ("stop", "stop it")),
     "/history": (("on", "save transcripts"), ("off", "ephemeral session")),
-    "/handoff": (("sonnet", ""), ("opus", ""), ("neon-medium", ""), ("neon-high", "")),
+    "/handoff": (("--select", "pick handoff target interactively"), *_SUPERVISOR_MODEL_CHOICES),
     "/goal": (("--check", "command Atlas runs to verify each step"),
               ("--max", "maximum iterations (default 4)"),
               ("--scope", "allowed file/glob scope for edits"),
@@ -96,14 +124,13 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
 
 
 class AtlasCompleter(Completer):
-    """Completes `/commands` at line start and `@specs/...` or `@path` mentions anywhere."""
+    """Completes `/commands` at line start and `@path` mentions anywhere."""
 
     def __init__(self, workspace: Path) -> None:
         self.workspace = workspace.resolve()
 
     def _workspace_files(self, limit: int = 400) -> list[str]:
-        specs: list[str] = []
-        others: list[str] = []
+        files: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.workspace):
             dirnames[:] = sorted(d for d in dirnames if d not in _WORKSPACE_IGNORED_DIRS)
             for fname in sorted(filenames):
@@ -112,13 +139,10 @@ class AtlasCompleter(Completer):
                     rel = full.relative_to(self.workspace).as_posix()
                 except ValueError:
                     continue
-                if rel.startswith("specs/"):
-                    specs.append(rel)
-                else:
-                    others.append(rel)
-                if len(specs) + len(others) >= limit:
-                    return [*specs, *others]
-        return [*specs, *others]
+                files.append(rel)
+                if len(files) >= limit:
+                    return files
+        return files
 
     def _artifact_completions(self, partial: str) -> Iterable[Completion]:
         folder = self.workspace / ".atlas" / "artifacts"
@@ -157,7 +181,6 @@ class AtlasCompleter(Completer):
             query = text[at_idx + 1 :].lower()
             for rel in self._workspace_files():
                 if not query or query in rel.lower():
-                    meta = "spec" if rel.startswith("specs/") else "file"
                     yield Completion(
-                        rel, start_position=-len(text[at_idx + 1 :]), display_meta=meta
+                        rel, start_position=-len(text[at_idx + 1 :]), display_meta="file"
                     )

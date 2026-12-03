@@ -58,8 +58,6 @@ from atlas.knowledge import (
 )
 from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_local_brain
 from atlas.local_models import LocalModelCandidate
-from atlas.pipeline.build import default_app_dir
-from atlas.pipeline.verify import credential_free_env, verify_app
 from atlas.router import ModelRouter, TokenBudgetExceededError, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
 from atlas.skill_gen import (
@@ -73,6 +71,7 @@ from atlas.skill_gen import (
     source_display_path,
 )
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
+from atlas.verify import credential_free_env, verify_app
 
 from .background import (
     BackgroundJob,
@@ -82,7 +81,6 @@ from .background import (
     signal_process_group,
 )
 from .branding import BrandIdentity, TUITheme, load_branding
-from .build_view import run_build_from_chat
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
     DriverTurnResult,
@@ -93,21 +91,18 @@ from .drivers import (
 )
 from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics
 from .keys import InterruptWatcher
-from .pickers import PickerOption, select_option
+from .models import (
+    discover_available_harness_models,
+    is_harness_model,
+    resolve_harness_model,
+)
+from .pickers import PickerOption, select_multiple_options, select_option
 from .renderer import TUIRenderer
 from .session import SessionMetadata, SessionStore, record_usage_on_session
 from .slash import (
     canonical_command,
-    classify_build_intent,
     classify_skill_intent,
     parse_user_input,
-)
-from .spec_writer import (
-    draft_spec_with_harness,
-    next_available_spec_path,
-    resolve_existing_spec,
-    validate_spec_markdown,
-    write_spec_file,
 )
 from .streaming import LiveMarkdownStreamer
 from .supervisors import (
@@ -383,7 +378,7 @@ def _validate_session_workspace(meta: SessionMetadata, workspace: Path) -> None:
 
 
 class AtlasInteractiveSession:
-    """Orchestrates interactive REPL, local brain lifecycle, supervision, and `/build`."""
+    """Orchestrates interactive REPL, local brain lifecycle, supervision, and tools."""
 
     def __init__(
         self,
@@ -440,6 +435,8 @@ class AtlasInteractiveSession:
         self.ergonomics = SessionErgonomics(self)
         # Tier 1 composer/mode/draft/theme/streaming state
         self._plan_next_turn = False
+        # Requirements typed into an empty folder: offer the plan -> review -> build flow once.
+        self._empty_folder_offered = False
         self._stashed_draft: str | None = None
         self._stashed_auto_restore = False
         self._multiline_mode = False
@@ -626,9 +623,6 @@ class AtlasInteractiveSession:
     def _on_interrupt(self, kind: str = "ctrl-c") -> None:
         """Esc or Ctrl+C while Atlas is working (from the key watcher or SIGINT)."""
         del kind
-        if self._busy == "build":
-            self.interrupt_event.set()
-            return
         self.cancel_event.set()
         task = self._active_task
         if task is not None and not task.done():
@@ -730,12 +724,6 @@ class AtlasInteractiveSession:
     async def _confirm_yes_no(self, message: str) -> bool:
         answer = await self._ask(f"{message} [y/N]: ", default="n")
         return answer.lower() in ("y", "yes")
-
-    async def _ask_clarify(self, question: str) -> str:
-        return (await self._ask_raw(question)).strip()
-
-    async def _confirm_cancel_build(self) -> bool:
-        return await self._confirm_yes_no("\nCancel the running build?")
 
     # -- usage ----------------------------------------------------------------------------
 
@@ -904,6 +892,67 @@ class AtlasInteractiveSession:
             # prompt_toolkit swaps the SIGINT handler while an Application runs.
             if self._busy is not None:
                 self._install_sigint()
+
+    async def _pick_multiple_options(
+        self,
+        title: str,
+        options: Sequence[PickerOption],
+        *,
+        initial_values: Sequence[str] = (),
+    ) -> list[PickerOption] | None:
+        try:
+            with self._quiet_screen():
+                return await select_multiple_options(
+                    title,
+                    options,
+                    console=self.renderer.console,
+                    initial_values=initial_values,
+                    ask_fn=self._ask,
+                    interactive=self._use_interactive_picker(),
+                )
+        finally:
+            if self._busy is not None:
+                self._install_sigint()
+
+    def _active_supervisors(self) -> list[str]:
+        if self.meta.supervisors is not None:
+            return list(self.meta.supervisors)
+        chat_cfg = self.router.chat_config()
+        return list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
+
+    async def _harness_model_options(self) -> list[PickerOption]:
+        specs = await discover_available_harness_models()
+        return [
+            PickerOption(
+                value=s.id,
+                label=f"{s.label} ({s.id})",
+                description=s.description,
+                search_text=f"{s.provider} {s.model} {s.id}",
+            )
+            for s in specs
+        ]
+
+    async def _select_supervisor_models(self) -> list[str] | None:
+        opts = await self._harness_model_options()
+        current_resolved = {
+            spec[1].lower()
+            for raw in self._active_supervisors()
+            if (spec := resolve_harness_model(raw)) is not None
+        }
+        initial_values = [
+            o.value
+            for o in opts
+            if (spec := resolve_harness_model(o.value)) is not None
+            and spec[1].lower() in current_resolved
+        ]
+        picked = await self._pick_multiple_options(
+            "Select Supervisor Models (Claude Code & AGY)",
+            opts,
+            initial_values=initial_values,
+        )
+        if picked is None:
+            return None
+        return [p.value for p in picked]
 
     async def open_command_palette(self) -> str:
         """Open `Ctrl+P` command palette and execute the chosen command or quick action."""
@@ -1122,124 +1171,6 @@ class AtlasInteractiveSession:
         )
         append_ledger(self.workspace / DEFAULT_LEDGER, entry)
         self.session_calls.clear()
-
-    async def _handle_build_request(self, raw_arg: str, *, save_only: bool = False) -> None:
-        tokens = shlex.split(raw_arg) if raw_arg.strip() else []
-        skip_research = "--skip-research" in tokens
-        clean = "--clean" in tokens
-        raw_spec = "--raw-spec" in tokens
-        filtered = [t for t in tokens if t not in ("--skip-research", "--clean", "--raw-spec")]
-        target_str = " ".join(filtered).strip()
-
-        spec_path: Path | None = None
-        if target_str and not save_only:
-            with contextlib.suppress(ValueError):
-                spec_path = resolve_existing_spec(self.workspace, target_str)
-            if spec_path is None and (
-                target_str.startswith("@specs/") or target_str.startswith("specs/")
-            ):
-                self.renderer.render_error(f"Spec file not found inside specs/: {target_str}")
-                return
-
-        if spec_path is None:
-            desc = target_str or "\n".join(
-                f"{m['role']}: {m['content']}" for m in self.history[-8:]
-            )
-            if not desc.strip():
-                self.renderer.render_error("Provide a spec file (`@specs/foo.md`) or description.")
-                return
-            if raw_spec and target_str:
-                from .spec_writer import normalize_spec_slug
-
-                slug = normalize_spec_slug("-".join(target_str.split()[:5]))
-                spec_path = next_available_spec_path(self.workspace, slug)
-                write_spec_file(spec_path, f"# {slug}\n\n{target_str}\n")
-            else:
-                self.renderer.render_notice("Drafting spec with Sonnet...", style="cyan")
-                chat_cfg = self.router.chat_config()
-                conv_ctx = "\n".join(f"{m['role']}: {m['content']}" for m in self.history[-8:])
-                generated, usage, notice = await draft_spec_with_harness(
-                    description=desc,
-                    workspace=self.workspace,
-                    conversation_context=conv_ctx,
-                    spec_writer=str(chat_cfg.get("spec_writer") or "sonnet"),
-                )
-                if notice:
-                    self.renderer.render_notice(notice)
-                missing = validate_spec_markdown(generated.markdown)
-                if missing:
-                    self.renderer.render_notice(
-                        "Drafted spec missing recommended template section(s): "
-                        + ", ".join(missing)
-                    )
-                cand_path = (self.workspace / "specs" / f"{generated.slug}.md").resolve()
-                if cand_path.exists():
-                    ans = await self._ask(
-                        f"{cand_path.name} exists. "
-                        "[n]ew versioned filename / [o]verwrite / [c]ancel: ",
-                        default="n",
-                    )
-                    if ans.lower().startswith("c"):
-                        return
-                    if ans.lower().startswith("o"):
-                        spec_path = write_spec_file(cand_path, generated.markdown, overwrite=True)
-                    else:
-                        alt = next_available_spec_path(self.workspace, generated.slug)
-                        spec_path = write_spec_file(alt, generated.markdown)
-                else:
-                    spec_path = write_spec_file(cand_path, generated.markdown)
-                self._record_calls(
-                    [invocation_to_call_dict("chat_spec_writer", usage, self.router.pricing())]
-                )
-
-        assert spec_path is not None
-        app_dir = default_app_dir(spec_path, self.workspace / "app")
-        markdown = spec_path.read_text(encoding="utf-8", errors="replace")
-        self.renderer.render_spec_preview(spec_path, app_dir, self.router.path, markdown)
-        if save_only:
-            self.renderer.render_notice(f"Saved spec to {spec_path}", style="green")
-            return
-
-        confirm = await self._ask("Start the Atlas build? [Y/n]: ", default="y")
-        if confirm.lower() not in ("y", "yes"):
-            self.renderer.render_notice("Build not started; spec kept on disk.")
-            return
-
-        local_name = (
-            self.bootstrap_result.candidate.name
-            if self.bootstrap_result and self.bootstrap_result.candidate
-            else None
-        )
-        self.renderer.render_notice(
-            "Building... press Esc or Ctrl+C to cancel.", style="cyan"
-        )
-        self.interrupt_event.clear()
-        with self._busy_as("build"):
-            run_dir, out_app, status = await run_build_from_chat(
-                spec_path=spec_path,
-                config_path=self.router.path,
-                workspace=self.workspace,
-                renderer=self.renderer,
-                ask_fn=self._ask_clarify,
-                confirm_cancel_fn=self._confirm_cancel_build,
-                interrupt_event=self.interrupt_event,
-                skip_research=skip_research,
-                clean=clean,
-                local_model=local_name,
-            )
-        if run_dir is not None:
-            self.meta.linked_runs.append(str(run_dir))
-            self.store.save_metadata(self.meta)
-            self.renderer.render_notice(
-                f"Build ended ({status}): product={out_app} · run={run_dir}",
-                style="green" if status == "verified" else "yellow",
-            )
-        else:
-            self.renderer.render_notice(f"Build ended with status: {status}")
-        if status == "cancelled":
-            self.renderer.render_notice(
-                "Build cancelled. The spec is kept; run /build again to retry.", style="yellow"
-            )
 
     async def _handle_generate_skill(self, raw_arg: str) -> None:
         tokens = shlex.split(raw_arg) if raw_arg.strip() else []
@@ -1491,12 +1422,10 @@ class AtlasInteractiveSession:
             return "continue"
         if name == "model":
             if not args:
+                harness_opts = await self._harness_model_options()
                 model_opts = [
                     PickerOption("gemma", "gemma", "Local Gemma 4 (LM Studio / Ollama)"),
-                    PickerOption("sonnet", "sonnet", "Claude Sonnet (claude CLI)"),
-                    PickerOption("opus", "opus", "Claude Opus (claude CLI)"),
-                    PickerOption("neon-medium", "neon-medium", "Gemini 4 Neon Medium (agy)"),
-                    PickerOption("neon-high", "neon-high", "Gemini 4 Neon High (agy)"),
+                    *harness_opts,
                 ]
                 picked = await self._pick_option(
                     f"Switch Model (current: {self.meta.driver})", model_opts
@@ -1550,16 +1479,92 @@ class AtlasInteractiveSession:
                 else:
                     self.renderer.render_notice("No local brain currently attached.")
             return "continue"
+        if name == "supervisors":
+            if args and args[0].lower() == "reset":
+                self.meta.supervisors = None
+                self.store.save_metadata(self.meta)
+                self.renderer.render_notice(
+                    f"Supervisors reset to config default: "
+                    f"{format_supervisors_label(self._active_supervisors())}.",
+                    style="green",
+                )
+                return "continue"
+            if not args or args[0] == "--select":
+                chosen = await self._select_supervisor_models()
+                if chosen is None:
+                    return "continue"
+                if not chosen:
+                    self.renderer.render_error("Select at least one supervisor model.")
+                    return "continue"
+                self.meta.supervisors = chosen
+                self.store.save_metadata(self.meta)
+                self.renderer.render_notice(
+                    f"Active supervisors set to: {format_supervisors_label(chosen)}.",
+                    style="green",
+                )
+                return "continue"
+            raw_items = [
+                tok.strip()
+                for part in args
+                for tok in part.split(",")
+                if tok.strip()
+            ]
+            bad = [tok for tok in raw_items if resolve_harness_model(tok) is None]
+            if bad:
+                self.renderer.render_error(
+                    "Unknown supervisor model(s): " + ", ".join(bad)
+                )
+                return "continue"
+            self.meta.supervisors = raw_items
+            self.store.save_metadata(self.meta)
+            self.renderer.render_notice(
+                f"Active supervisors set to: {format_supervisors_label(raw_items)}.",
+                style="green",
+            )
+            return "continue"
         if name == "supervise":
-            show_raw = "--raw" in args
-            q_parts = [a for a in args if a != "--raw"]
+            show_raw = False
+            pick_sups = False
+            override_sups: list[str] | None = None
+            q_parts: list[str] = []
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok == "--raw":
+                    show_raw = True
+                    idx += 1
+                elif tok == "--select":
+                    pick_sups = True
+                    idx += 1
+                elif tok == "--models" and idx + 1 < len(args):
+                    override_sups = [
+                        m.strip() for m in args[idx + 1].split(",") if m.strip()
+                    ]
+                    idx += 2
+                elif tok.startswith("--models="):
+                    override_sups = [
+                        m.strip() for m in tok.split("=", 1)[1].split(",") if m.strip()
+                    ]
+                    idx += 1
+                else:
+                    q_parts.append(tok)
+                    idx += 1
+            if pick_sups:
+                chosen = await self._select_supervisor_models()
+                if chosen is None:
+                    return "continue"
+                if not chosen:
+                    self.renderer.render_error("Select at least one supervisor model.")
+                    return "continue"
+                self.meta.supervisors = chosen
+                self.store.save_metadata(self.meta)
             question = (
                 " ".join(q_parts).strip()
                 or self.last_prompt
                 or "Review current workspace task."
             )
             chat_cfg = self.router.chat_config()
-            sups = list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
+            sups = override_sups if override_sups is not None else self._active_supervisors()
             sup_label = format_supervisors_label(sups)
             self.renderer.render_notice(f"Asking {sup_label} (read-only)...", style="cyan")
             guidance = await consult_supervisors_parallel(
@@ -1579,10 +1584,19 @@ class AtlasInteractiveSession:
             self.renderer.render_markdown(md)
             return "continue"
         if name == "handoff":
-            valid_targets = ("sonnet", "opus", "neon-medium", "neon", "neon-high")
-            target = [args[0]] if args and args[0].lower() in valid_targets else None
-            task = raw_arg if not target else " ".join(args[1:]).strip()
-            task = task or self.last_prompt
+            target: list[str] | None = None
+            task_parts = list(args)
+            if args and args[0] == "--select":
+                opts = await self._harness_model_options()
+                picked = await self._pick_option("Select Hand-off Target", opts)
+                if picked is None:
+                    return "continue"
+                target = [picked.value]
+                task_parts = args[1:]
+            elif args and resolve_harness_model(args[0]) is not None:
+                target = [args[0]]
+                task_parts = args[1:]
+            task = " ".join(task_parts).strip() or self.last_prompt
             if not task:
                 self.renderer.render_error("Provide a task description or run after a chat prompt.")
                 return "continue"
@@ -1640,7 +1654,7 @@ class AtlasInteractiveSession:
                 if not sessions:
                     self.renderer.render_notice("No saved sessions found for this folder.")
                     return "continue"
-                opts: list[PickerOption] = []
+                resume_opts: list[PickerOption] = []
                 for s in sessions[:20]:
                     snippet = ""
                     with contextlib.suppress(Exception):
@@ -1650,7 +1664,7 @@ class AtlasInteractiveSession:
                             for e in t_entries[-8:]
                             if e.get("kind") in ("user", "assistant")
                         )
-                    opts.append(
+                    resume_opts.append(
                         PickerOption(
                             value=s.session_id,
                             label=f"{s.session_id[:8]} · {s.driver}",
@@ -1658,7 +1672,7 @@ class AtlasInteractiveSession:
                             search_text=snippet,
                         )
                     )
-                picked = await self._pick_option("Resume Session", opts)
+                picked = await self._pick_option("Resume Session", resume_opts)
                 if picked is None:
                     return "continue"
                 meta, entries = self.store.load_session(picked.value)
@@ -1668,7 +1682,7 @@ class AtlasInteractiveSession:
             self.renderer.render_session_recap(meta, entries)
             return "continue"
         if name == "verify":
-            target_dir = Path(args[0]) if args else self.workspace / "app"
+            target_dir = Path(args[0]) if args else self.workspace
             stack, checks = await verify_app(target_dir)
             passed_cnt = sum(c.passed for c in checks)
             self.renderer.render_notice(
@@ -1838,12 +1852,6 @@ class AtlasInteractiveSession:
             self.renderer.render_markdown(md)
             self.pending_knowledge_context.append(md)
             return "continue"
-        if name == "spec":
-            await self._handle_build_request(raw_arg, save_only=True)
-            return "continue"
-        if name == "build":
-            await self._handle_build_request(raw_arg, save_only=False)
-            return "continue"
         if name == "multiline":
             arg = args[0].lower() if args else ""
             if arg == "on":
@@ -1903,7 +1911,7 @@ class AtlasInteractiveSession:
                         "It only applies in an interactive terminal without --plain; "
                         "replies here stay buffered."
                     )
-                elif self.meta.driver in HarnessChatDriver.MODEL_MAP:
+                elif is_harness_model(self.meta.driver):
                     self.renderer.render_notice(
                         f"{self.meta.driver} replies arrive whole from its harness, so they "
                         "aren't streamed; Gemma and OpenRouter models are."
@@ -2087,22 +2095,27 @@ class AtlasInteractiveSession:
         safe_cmd = self.secret_registry.mask_text(cmd)
         self.renderer.render_shell_result(safe_cmd, cleaned, exit_code=proc.returncode)
 
+    def _workspace_is_empty(self) -> bool:
+        """No visible files or folders (dot entries such as `.git` or `.atlas` don't count)."""
+        try:
+            return not any(not e.name.startswith(".") for e in self.workspace.iterdir())
+        except OSError:
+            return False
+
     async def handle_chat_turn(self, user_text: str) -> None:
         self.last_prompt = user_text
-        intent = classify_build_intent(user_text)
-        if intent is not None and intent.confirm:
-            if not await self._confirm_yes_no(
-                "This looks like a request for a new app. Have Sonnet write a spec and run "
-                "the Atlas build?"
-            ):
-                intent = None  # answer it as an ordinary chat message instead
-        if intent is not None:
-            await self._handle_build_request(intent.target, save_only=False)
-            return
         skill_intent = classify_skill_intent(user_text)
         if skill_intent is not None:
             await self._handle_generate_skill(skill_intent.target)
             return
+        if self._interactive and not self._empty_folder_offered and self._workspace_is_empty():
+            self._empty_folder_offered = True  # ask once per session
+            if await self._confirm_yes_no(
+                "This folder is empty. Turn your requirements into a plan (PLAN.md), have "
+                "the supervisors review it, then build?"
+            ):
+                await self.ergonomics.plan([], user_text)
+                return
 
         chat_cfg = self.router.chat_config()
         pending_knowledge = self._take_pending_knowledge_context()
@@ -2113,7 +2126,7 @@ class AtlasInteractiveSession:
         self._last_toolkit = toolkit
 
         drv = self.meta.driver
-        sups = list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
+        sups = self._active_supervisors()
         sup_label = format_supervisors_label(sups)
         handoff_default = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
         streamed_chunks: list[str] = []
@@ -2122,7 +2135,7 @@ class AtlasInteractiveSession:
             self._stream_markdown
             and self._interactive
             and not self.renderer._is_plain()
-            and drv not in HarnessChatDriver.MODEL_MAP
+            and not is_harness_model(drv)
         )
         streamer = (
             LiveMarkdownStreamer(
@@ -2264,7 +2277,7 @@ class AtlasInteractiveSession:
                 if not cancelled:
                     self._working.stop()
             self.pending_knowledge_context.clear()
-        elif drv in HarnessChatDriver.MODEL_MAP:
+        elif is_harness_model(drv):
             ctx_parts: list[str] = [pending_knowledge] if pending_knowledge else []
             if self.knowledge_cfg.auto_context:
                 sources = detect_knowledge_sources(user_text)
@@ -2280,6 +2293,7 @@ class AtlasInteractiveSession:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
             hdrv = HarnessChatDriver(driver_name=drv, router=self.router)
             self._working.start(f"Running {drv}...")
+            safe_drv = drv.replace("/", "_").replace(":", "_")
             try:
                 res = await hdrv.run_turn(
                     user_text=turn_prompt,
@@ -2289,7 +2303,7 @@ class AtlasInteractiveSession:
                     session_workspace=(
                         self.store.session_dir(self.meta.session_id)
                         / "harness-workspaces"
-                        / drv
+                        / safe_drv
                     ),
                     diff_approval_cb=self._diff_approval_cb,
                     active_skills=list(self.meta.active_skills),
@@ -2603,7 +2617,11 @@ def run_tui(
             renderer=renderer,
             store=store,
         )
-        sups = list(router.chat_config().get("supervisors") or ["sonnet", "neon-medium"])
+        sups = (
+            list(meta.supervisors)
+            if meta.supervisors is not None
+            else list(router.chat_config().get("supervisors") or ["sonnet", "neon-medium"])
+        )
         renderer.render_banner(
             driver_label=_driver_display(meta.driver, boot.candidate if boot else None),
             config_path=str(router.path),

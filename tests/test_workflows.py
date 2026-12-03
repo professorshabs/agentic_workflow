@@ -4,8 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from atlas.changes import changed_specs
-from atlas.pipeline.util import prompt
+from atlas.llm_utils import prompt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
@@ -13,24 +12,16 @@ WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 
 def test_prompts_and_template_files_exist_and_load():
     for name in (
-        "parse",
-        "research",
-        "judge",
-        "e2e_tests",
-        "build",
-        "build_workspace",
-        "fix",
-        "supervisor",
+        "skill_outline",
+        "skill_distill",
+        "skill_reduce",
+        "skill_synth",
     ):
         text = prompt(name)
         assert len(text.strip()) > 40
 
-    assert "protected_files" in prompt("fix")
-    assert (REPO_ROOT / "specs" / "TEMPLATE.md").is_file()
-    assert (REPO_ROOT / "specs" / "example-app.md").is_file()
     assert (REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").is_file()
     assert (REPO_ROOT / "ROADMAP.md").is_file()
-    assert (REPO_ROOT / "app" / ".gitkeep").is_file()
 
 
 def test_github_workflows_yaml_and_shell_syntax():
@@ -77,45 +68,5 @@ def test_ci_workflow_runs_framework_quality_checks_only():
     assert "mypy src/" in runs
     assert "pytest --cov=atlas" in runs
     assert "pip-audit" in runs
-
-
-def test_changed_specs_git_detection_and_template_exclusion(tmp_path):
-    repo = tmp_path / "repo"
-    (repo / "specs").mkdir(parents=True)
-    (repo / "specs" / "TEMPLATE.md").write_text("# Template\n", encoding="utf-8")
-    (repo / "specs" / "example-app.md").write_text("# Example\n", encoding="utf-8")
-
-    def git(*args: str) -> str:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return proc.stdout.strip()
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Tester")
-    git("config", "user.email", "tester@example.com")
-    git("add", ".")
-    git("commit", "-m", "initial")
-    first = git("rev-parse", "HEAD")
-
-    # The first commit of a repo must not trigger a spec diff build.
-    assert changed_specs(repo, "0" * 40, first) == []
-
-    (repo / "specs" / "001-demo.md").write_text("# Demo\nBuild demo.\n", encoding="utf-8")
-    git("add", "specs/001-demo.md")
-    git("commit", "-m", "add spec 001")
-    (repo / "notes.txt").write_text("notes\n", encoding="utf-8")
-    git("add", "notes.txt")
-    git("commit", "-m", "notes")
-    head = git("rev-parse", "HEAD")
-
-    assert changed_specs(repo, first, head) == ["specs/001-demo.md"]
-
-    (repo / "specs" / "TEMPLATE.md").write_text("# Updated Template\n", encoding="utf-8")
-    git("add", "specs/TEMPLATE.md")
-    git("commit", "-m", "edit template")
-    assert changed_specs(repo, head, git("rev-parse", "HEAD")) == []
+    # The skill-generator tests import pypdf (`atlas[pdf]`).
+    assert 'pip install -e ".[dev,pdf]"' in runs

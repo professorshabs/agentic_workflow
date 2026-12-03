@@ -266,3 +266,217 @@ async def select_option(
         full_screen=False,
     )
     return await app.run_async()
+
+
+class MultiPickerState:
+    """State machine for arrow navigation, fuzzy filtering, and multi-selection."""
+
+    def __init__(
+        self,
+        options: Sequence[PickerOption],
+        *,
+        initial_values: Sequence[str] = (),
+    ) -> None:
+        self.all_options: tuple[PickerOption, ...] = tuple(options)
+        self.query: str = ""
+        self.index: int = 0
+        self.selected: set[str] = {
+            o.value for o in self.all_options if o.value in set(initial_values)
+        }
+
+    def filtered(self) -> list[PickerOption]:
+        if not self.query.strip():
+            return list(self.all_options)
+        tokens = [t for t in self.query.lower().split() if t]
+        out: list[PickerOption] = []
+        for opt in self.all_options:
+            hay = f"{opt.label} {opt.description} {opt.search_text} {opt.value}".lower()
+            if all(tok in hay for tok in tokens):
+                out.append(opt)
+        return out
+
+    def move(self, delta: int) -> None:
+        items = self.filtered()
+        if not items:
+            self.index = 0
+            return
+        self.index = (self.index + delta) % len(items)
+
+    def append_char(self, ch: str) -> None:
+        if not ch or not ch.isprintable():
+            return
+        self.query += ch
+        self.index = 0
+
+    def backspace(self) -> None:
+        if self.query:
+            self.query = self.query[:-1]
+            self.index = 0
+
+    def toggle_current(self) -> None:
+        items = self.filtered()
+        if not items:
+            return
+        idx = max(0, min(self.index, len(items) - 1))
+        val = items[idx].value
+        if val in self.selected:
+            self.selected.remove(val)
+        else:
+            self.selected.add(val)
+
+    def toggle_all_filtered(self) -> None:
+        items = self.filtered()
+        if not items:
+            return
+        values = {o.value for o in items}
+        if values.issubset(self.selected):
+            self.selected -= values
+        else:
+            self.selected |= values
+
+    def chosen_options(self) -> list[PickerOption]:
+        return [o for o in self.all_options if o.value in self.selected]
+
+
+def _render_multi_picker_fragments(
+    title: str,
+    state: MultiPickerState,
+    *,
+    max_visible: int = 14,
+) -> StyleAndTextTuples:
+    items = state.filtered()
+    count = len(state.selected)
+    out: StyleAndTextTuples = [("bold", f"{title} ({count} selected)\n")]
+    filter_line = (
+        state.query
+        if state.query
+        else "(type to filter, ↑/↓ move, Space toggle, Enter confirm, Esc cancel)"
+    )
+    out.append(("ansibrightblack", f"  Filter: {filter_line}\n"))
+    if not items:
+        out.append(("ansibrightblack", "  (no matches)\n"))
+        return out
+
+    idx = max(0, min(state.index, len(items) - 1))
+    start = max(0, min(idx - max_visible // 2, len(items) - max_visible))
+    end = min(len(items), start + max_visible)
+    for row_i in range(start, end):
+        opt = items[row_i]
+        focused = row_i == idx
+        checked = opt.value in state.selected
+        pointer = "▸ " if focused else "  "
+        box = "[✓]" if checked else "[ ]"
+        row_style = "bold ansigreen" if focused else ("ansigreen" if checked else "")
+        out.append((row_style, f"  {pointer}{box} {opt.label}"))
+        if opt.description:
+            desc_style = "bold" if focused else "ansibrightblack"
+            out.append((desc_style, f"  —  {opt.description}"))
+        out.append(("", "\n"))
+    if len(items) > end:
+        out.append(("ansibrightblack", f"  ... ({len(items) - end} more)\n"))
+    return out
+
+
+async def select_multiple_options(
+    title: str,
+    options: Sequence[PickerOption],
+    *,
+    console: Console,
+    initial_values: Sequence[str] = (),
+    ask_fn: AskFn | None = None,
+    interactive: bool | None = None,
+) -> list[PickerOption] | None:
+    """Multi-select picker (Space to toggle, Enter to confirm, Esc to cancel)."""
+    if not options:
+        return None
+    is_interactive = (
+        sys.stdin.isatty() and bool(console.is_terminal) and not bool(console.no_color)
+        if interactive is None
+        else interactive
+    )
+    if not is_interactive:
+        console.print(Text(title, style="bold" if not console.no_color else "none"))
+        initial_set = set(initial_values)
+        for idx, opt in enumerate(options, 1):
+            mark = "x" if opt.value in initial_set else " "
+            desc = f" — {opt.description}" if opt.description else ""
+            console.print(Text(f"  {idx}. [{mark}] {opt.label}{desc}"))
+        prompt_msg = "Select numbers/names separated by commas (or Enter to cancel): "
+        if ask_fn is not None:
+            raw = (await ask_fn(prompt_msg)).strip()
+        else:
+            try:
+                raw = (await asyncio.to_thread(input, prompt_msg)).strip()
+            except EOFError:
+                return None
+        if not raw:
+            return None
+        picked: list[PickerOption] = []
+        seen_vals: set[str] = set()
+        by_low = {o.value.lower(): o for o in options}
+        by_label = {o.label.lower(): o for o in options}
+        for tok in [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]:
+            chosen: PickerOption | None = None
+            if tok.isdigit():
+                pos = int(tok)
+                if 1 <= pos <= len(options):
+                    chosen = options[pos - 1]
+            else:
+                chosen = by_low.get(tok.lower()) or by_label.get(tok.lower())
+            if chosen is not None and chosen.value not in seen_vals:
+                seen_vals.add(chosen.value)
+                picked.append(chosen)
+        return picked or None
+
+    state = MultiPickerState(options, initial_values=initial_values)
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("s-tab")
+    def _up(event: Any) -> None:
+        state.move(-1)
+        event.app.invalidate()
+
+    @kb.add("down")
+    @kb.add("tab")
+    def _down(event: Any) -> None:
+        state.move(1)
+        event.app.invalidate()
+
+    @kb.add(" ")
+    def _toggle(event: Any) -> None:
+        state.toggle_current()
+        event.app.invalidate()
+
+    @kb.add("enter")
+    def _confirm(event: Any) -> None:
+        event.app.exit(result=state.chosen_options())
+
+    @kb.add("escape")
+    @kb.add("c-c")
+    def _cancel(event: Any) -> None:
+        event.app.exit(result=None)
+
+    @kb.add("backspace")
+    def _bksp(event: Any) -> None:
+        state.backspace()
+        event.app.invalidate()
+
+    @kb.add("<any>")
+    def _on_key(event: Any) -> None:
+        if not event.data or len(event.data) != 1 or not event.data.isprintable():
+            return
+        state.append_char(event.data)
+        event.app.invalidate()
+
+    control = FormattedTextControl(
+        lambda: _render_multi_picker_fragments(title, state),
+        focusable=True,
+        show_cursor=False,
+    )
+    app: Application[list[PickerOption] | None] = Application(
+        layout=Layout(HSplit([Window(content=control, dont_extend_height=True)])),
+        key_bindings=kb,
+        full_screen=False,
+    )
+    return await app.run_async()

@@ -482,7 +482,7 @@ class TUIRenderer:
             ("Esc Esc", "Clear+stash draft (non-empty) or /rewind picker (empty)"),
             ("Ctrl+G · /edit-prompt", "Edit draft prompt in $VISUAL / $EDITOR / vi"),
             ("/ml · Alt+Enter", "Toggle multiline mode or insert a newline"),
-            ("/plan [topic]", "Read-only exploration & reviewable plan.md"),
+            ("/plan [topic]", "PLAN.md -> supervisor review -> build with a picked model"),
             ("/goal [--scope] ...", "Work iteratively until checks & ScopeCritic pass"),
             ("/rewind [n|id]", "Step conversation back (files untouched)"),
             ("/model · /theme", "Switch chat driver or terminal color theme"),
@@ -700,77 +700,6 @@ class TUIRenderer:
 
     def show_last_expanded(self) -> None:
         self.show_expanded(None)
-
-    def render_spec_preview(
-        self, spec_path: Path, app_dir: Path, config_path: Path, markdown: str
-    ) -> None:
-        preview = "\n".join(markdown.splitlines()[:35])
-        if len(markdown.splitlines()) > 35:
-            preview += "\n... (truncated)"
-        plain = self._is_plain()
-        self.console.print(
-            Panel(
-                Markdown(preview, code_theme="none" if plain else "ansi_dark"),
-                title=f"Spec: {spec_path} -> {app_dir}/ ({config_path})",
-                border_style="none" if plain else self.brand.accent_primary,
-            )
-        )
-
-    def render_build_event(self, event: dict[str, Any]) -> None:
-        kind = event.get("kind")
-        stage = str(event.get("stage") or "run")
-        status = str(event.get("status") or "")
-        data = event.get("data") or {}
-        plain = self._is_plain()
-        if kind == "stage" and status in (
-            "running",
-            "passed",
-            "failed",
-            "skipped",
-            "partial",
-            "unverifiable",
-        ):
-            badge_plain = {
-                "running": "...",
-                "passed": "PASS",
-                "failed": "FAIL",
-                "skipped": "SKIP",
-                "partial": "WARN",
-                "unverifiable": "WARN",
-            }.get(status, "*")
-            badge_rich = {
-                "running": "[cyan]…[/]",
-                "passed": "[green]✓[/]",
-                "failed": "[red]✗[/]",
-                "skipped": "[dim]⏭[/]",
-                "partial": "[yellow]![/]",
-                "unverifiable": "[yellow]⚠[/]",
-            }.get(status, "•")
-            extra = ""
-            if stage == "build" and data.get("offloaded_to"):
-                extra = f" (offloaded -> {data['offloaded_to']})"
-            elif stage == "verify" and data.get("round"):
-                extra = f" (round {data['round']})"
-            if plain:
-                self.console.print(Text(f"  {badge_plain} [{stage}] {status}{extra}"))
-            else:
-                self.console.print(f"  {badge_rich} [{stage}] {status}{extra}")
-        elif kind == "attempt" and status == "offloaded":
-            arrow = "->" if plain else "↪"
-            self.console.print(
-                Text(
-                    f"  {arrow} [build] offloaded from {data.get('attempt')} -> {data.get('next')}",
-                    style="none" if plain else "yellow",
-                )
-            )
-        elif kind == "check":
-            line = Text("    ")
-            line.append(
-                "PASS" if status == "passed" else "FAIL",
-                style="none" if plain else ("green" if status == "passed" else "red"),
-            )
-            line.append(f" {data.get('name')} (exit={data.get('exit_code')})")
-            self.console.print(line)
 
     def render_session_recap(self, meta: SessionMetadata, entries: list[dict[str, Any]]) -> None:
         style = "none" if self._is_plain() else "dim"

@@ -1,5 +1,5 @@
 """In-process tests for `atlas` CLI commands (subprocess tests elsewhere are not traced by
-coverage). Pipeline entry points are replaced with fakes; no model is called."""
+coverage)."""
 
 from __future__ import annotations
 
@@ -56,64 +56,9 @@ def _write_run(run_dir: Path, status: str = "verified") -> Path:
     return run_dir
 
 
-def test_version_and_app_dir(run_cli):
+def test_version_output(run_cli):
     code, out, _ = run_cli("--version")
     assert code == 0 and out.startswith("atlas ")
-    code, out, _ = run_cli("app-dir", "specs/My Cool App.md", "--app-root", "products")
-    assert code == 0 and out.strip().startswith("products/")
-
-
-def test_plan_passes_options_and_prints_tokens(run_cli, monkeypatch, tmp_path):
-    answers = tmp_path / "answers.json"
-    answers.write_text(json.dumps({"1": "Postgres"}), encoding="utf-8")
-    seen: dict[str, Any] = {}
-
-    async def fake_run_plan(spec, out, config, **kwargs):
-        seen.update(kwargs, spec=spec)
-        return _write_run(tmp_path / "runs" / "r1")
-
-    monkeypatch.setattr(cli, "run_plan", fake_run_plan)
-    code, out, _ = run_cli(
-        "plan", "specs/x.md", "--no-clarify", "--answers", str(answers), "--e2e-tests",
-        "--no-ledger",
-    )
-
-    assert code == 0
-    assert "Plan written to" in out and "Tokens: 120 total" in out
-    assert seen["interactive_clarify"] is False
-    assert seen["clarification_answers"] == {"1": "Postgres"}
-    assert seen["generate_e2e"] is True
-    assert seen["ledger_path"] is None
-
-
-@pytest.mark.parametrize(("status", "expected_code"), [("verified", 0), ("failed", 1)])
-def test_build_exit_code_follows_verification(run_cli, monkeypatch, tmp_path, status,
-                                              expected_code):
-    seen: dict[str, Any] = {}
-
-    async def fake_run_build(spec, out, app_dir, **kwargs):
-        seen.update(kwargs, app_dir=app_dir)
-        return _write_run(tmp_path / "runs" / "r2", status=status)
-
-    monkeypatch.setattr(cli, "run_build", fake_run_build)
-    code, out, _ = run_cli(
-        "run", "specs/example-app.md", "--clarify", "--local-model", "gemma4:12b",
-        "--max-fix-rounds", "2", "--skip-research", "--clean", "--from-run", "runs/prev",
-    )
-
-    assert code == expected_code
-    assert f"Build status: {status}" in out
-    assert seen["app_dir"] == Path("app/example-app")
-    assert seen["local_model"] == "gemma4:12b"
-    assert seen["max_fix_rounds"] == 2
-    assert seen["skip_research"] is True and seen["clean_app_dir"] is True
-    assert seen["interactive_clarify"] is True
-    assert seen["from_run"] == Path("runs/prev")
-
-
-def test_build_reports_missing_answers_file_as_usage_error(run_cli, tmp_path):
-    code, _, err = run_cli("build", "specs/x.md", "--answers", str(tmp_path / "nope.json"))
-    assert code == 2 and "Answers file not found" in err
 
 
 def test_verify_text_json_and_failure(run_cli, monkeypatch):
@@ -178,16 +123,12 @@ def test_tokens_errors_are_usage_errors(run_cli, tmp_path):
     assert code == 2 and "Neither tokens.json nor manifest.json" in err
 
 
-def test_changed_specs_and_validate_config(run_cli, monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "changed_specs", lambda repo, before, after: ["specs/a.md"])
-    code, out, _ = run_cli("changed-specs", "--before", "abc123")
-    assert code == 0 and out.strip() == "specs/a.md"
-
+def test_validate_config(run_cli, tmp_path):
     code, out, _ = run_cli("validate-config", "--config", str(HARNESS_CFG))
     assert code == 0 and "Config valid" in out
 
     bad = tmp_path / "bad.yaml"
-    bad.write_text("roles: {}\nlimits: {}\nbackends:\n  judge:\n    type: nope\n",
+    bad.write_text("roles: {}\nlimits: {}\nbackends:\n  skill_outline:\n    type: nope\n",
                    encoding="utf-8")
     code, _, err = run_cli("validate-config", "--config", str(bad))
     assert code == 2 and err.startswith("Error:")
@@ -309,170 +250,20 @@ def test_runtime_errors_exit_one(run_cli, monkeypatch):
     async def boom(*args, **kwargs):
         raise RuntimeError("token budget exceeded")
 
-    monkeypatch.setattr(cli, "run_plan", boom)
-    code, _, err = run_cli("plan", "specs/x.md", "--no-clarify")
+    monkeypatch.setattr(cli, "run_doctor", boom)
+    code, _, err = run_cli("doctor", "--config", str(HARNESS_CFG))
     assert code == 1 and "token budget exceeded" in err
 
 
-def test_build_starts_the_live_ui_only_when_asked_or_interactive(run_cli, monkeypatch, tmp_path):
-    import contextlib
-
-    import atlas.ui
-
-    started: list[dict[str, Any]] = []
-
-    @contextlib.contextmanager
-    def fake_ui(**kwargs):
-        started.append(kwargs)
-        yield None
-
-    async def fake_run_build(spec, out, app_dir, **kwargs):
-        return _write_run(tmp_path / "runs" / "r3")
-
-    monkeypatch.setattr(atlas.ui, "LiveWorkflowUI", fake_ui)
-    monkeypatch.setattr(cli, "run_build", fake_run_build)
-
-    code, _, _ = run_cli("build", "specs/example-app.md")  # not a terminal under pytest
-    assert code == 0 and started == []
-
-    code, _, _ = run_cli(
-        "build", "specs/example-app.md", "--ui", "--no-open", "--ui-port", "8765", "--ui-keep-open"
-    )
-    assert code == 0 and started == [
-        {"port": 8765, "open_browser": False, "keep_open": True}
-    ]
-
-    monkeypatch.setenv("CI", "")
-    tty = type("Tty", (), {"isatty": lambda self: True})()
-    monkeypatch.setattr("atlas.ui.server.sys.stderr", tty)
-    code, _, _ = run_cli("build", "specs/example-app.md", "--no-ui")
-    assert code == 0 and len(started) == 1
-
-
-def test_plan_ui_is_opt_in_only(run_cli, monkeypatch, tmp_path):
-    import contextlib
-
-    import atlas.ui
-
-    started: list[dict[str, Any]] = []
-
-    @contextlib.contextmanager
-    def fake_ui(**kwargs):
-        started.append(kwargs)
-        yield None
-
-    async def fake_run_plan(spec, out, config, **kwargs):
-        return _write_run(tmp_path / "runs" / "p1")
-
-    monkeypatch.setattr(atlas.ui, "LiveWorkflowUI", fake_ui)
-    monkeypatch.setattr(cli, "run_plan", fake_run_plan)
-    monkeypatch.setenv("CI", "")
-    tty = type("Tty", (), {"isatty": lambda self: True})()
-    monkeypatch.setattr("atlas.ui.server.sys.stderr", tty)
-
-    code, _, _ = run_cli("plan", "specs/example-app.md", "--no-clarify")
-    assert code == 0 and started == []
-
-    code, _, _ = run_cli("plan", "specs/example-app.md", "--no-clarify", "--ui", "--no-open")
-    assert code == 0 and started == [{"port": 0, "open_browser": False, "keep_open": False}]
-
-
-def test_quiet_build_with_ui_keeps_info_logs_for_the_browser(run_cli, monkeypatch, tmp_path):
-    import contextlib
-    import logging
-
-    import atlas.ui
-
-    levels: list[int] = []
-
-    @contextlib.contextmanager
-    def fake_ui(**kwargs):
-        levels.append(logging.getLogger("atlas").getEffectiveLevel())
-        yield None
-
-    async def fake_run_build(spec, out, app_dir, **kwargs):
-        return _write_run(tmp_path / "runs" / "r4")
-
-    monkeypatch.setattr(atlas.ui, "LiveWorkflowUI", fake_ui)
-    monkeypatch.setattr(cli, "run_build", fake_run_build)
-    code, _, _ = run_cli("build", "specs/example-app.md", "--ui", "-q")
-    assert code == 0 and levels == [logging.INFO]
-
-
-def test_ui_command_replays_newest_or_given_run(run_cli, monkeypatch, tmp_path):
-    import atlas.ui
-
-    seen: list[tuple[Path, int, bool]] = []
-    monkeypatch.setattr(
-        atlas.ui,
-        "serve_replay",
-        lambda run_dir, port=0, open_browser=True: seen.append((run_dir, port, open_browser)),
-    )
-    _write_run(tmp_path / "runs" / "20261101T000000Z-a")
-    _write_run(tmp_path / "runs" / "20261102T000000Z-b")
-
-    code, _, _ = run_cli("ui", "--runs-root", str(tmp_path / "runs"), "--no-open")
-    assert code == 0 and seen[-1] == (tmp_path / "runs" / "20261102T000000Z-b", 0, False)
-
-    code, _, _ = run_cli("ui", str(tmp_path / "runs" / "20261101T000000Z-a"), "--port", "9000")
-    assert code == 0 and seen[-1] == (tmp_path / "runs" / "20261101T000000Z-a", 9000, True)
-
-    code, _, err = run_cli("ui", str(tmp_path / "missing"))
-    assert code == 2 and "Run folder not found" in err
-
-
-def test_build_summary_prints_before_the_ui_is_kept_open(run_cli, monkeypatch, tmp_path, capsys):
-    import contextlib
-
-    import atlas.ui
-
-    printed_before_exit: list[bool] = []
-
-    @contextlib.contextmanager
-    def fake_ui(**kwargs):
-        yield None
-        printed_before_exit.append("Build status: verified" in capsys.readouterr().out)
-
-    async def fake_run_build(spec, out, app_dir, **kwargs):
-        return _write_run(tmp_path / "runs" / "r5")
-
-    monkeypatch.setattr(atlas.ui, "LiveWorkflowUI", fake_ui)
-    monkeypatch.setattr(cli, "run_build", fake_run_build)
-    code, _, _ = run_cli("build", "specs/example-app.md", "--ui", "--no-open", "--ui-keep-open")
-    assert code == 0 and printed_before_exit == [True]
-
-
-def test_verify_cli_product_contract_and_from_run(run_cli, monkeypatch, tmp_path):
-    from atlas.schemas import E2ETestSuite, GeneratedFile, ParsedSpec, Requirement
-
+def test_verify_cli_product_contract(run_cli, monkeypatch, tmp_path):
     app_dir = tmp_path / "product"
     (app_dir / "tests").mkdir(parents=True)
     (app_dir / "README.md").write_text("# Demo\n\nInstall & test: `pytest`.\n", encoding="utf-8")
     (app_dir / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
-    e2e_text = "def test_r001_product():\n    # R001\n    assert True\n"
+    e2e_text = "def test_product():\n    val = 'demo'\n    assert val.upper() == 'DEMO'\n"
     (app_dir / "tests" / "test_e2e_product.py").write_text(e2e_text, encoding="utf-8")
 
-    run_dir = tmp_path / "runs" / "r_prev"
-    run_dir.mkdir(parents=True)
-    spec = ParsedSpec(
-        summary="Demo product",
-        requirements=[Requirement(id="R001", title="Work", description="Works")],
-    )
-    e2e = E2ETestSuite(
-        summary="Product tests",
-        product_interface="cli",
-        stack="python",
-        verifiable=True,
-        scenarios=["run"],
-        files=[GeneratedFile(path="tests/test_e2e_product.py", content=e2e_text)],
-    )
-    (run_dir / "spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-    (run_dir / "e2e_tests.json").write_text(e2e.model_dump_json(indent=2), encoding="utf-8")
-
-    lint_excluded: list = []
-
     async def passing(app_path, timeout_seconds, **kwargs):
-        lint_excluded.append(kwargs.get("lint_exclude"))
         return "python", [CheckResult(name="pytest", command="pytest", passed=True, exit_code=0)]
 
     monkeypatch.setattr(cli, "verify_app", passing)
@@ -486,22 +277,9 @@ def test_verify_cli_product_contract_and_from_run(run_cli, monkeypatch, tmp_path
         "--app-dir",
         str(app_dir),
         "--product-contract",
-        "--from-run",
-        str(run_dir),
+        "--test-hygiene",
         "--json",
     )
     assert code == 0
     names = [c["name"] for c in json.loads(out)["checks"]]
-    assert names == ["pytest", "spec-coverage", "e2e-product-tests", "product-contract"]
-    # The authoritative E2E file is left out of the product lint (nobody may edit it).
-    assert lint_excluded[-1] == ["tests/test_e2e_product.py"]
-
-    # Mutating the E2E file must fail e2e-product-tests via --from-run SHA-256 verification.
-    (app_dir / "tests" / "test_e2e_product.py").write_text(
-        "def test_r001_tampered():\n    # R001\n    assert True\n", encoding="utf-8"
-    )
-    code, out, _ = run_cli(
-        "verify", "--app-dir", str(app_dir), "--from-run", str(run_dir), "--json"
-    )
-    assert code == 1
-    assert json.loads(out)["passed"] is False
+    assert names == ["pytest", "product-contract", "test-hygiene"]

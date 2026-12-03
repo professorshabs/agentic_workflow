@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from atlas.pipeline.verify import detect_stack
 from atlas.schemas import (
     AuthMode,
     CostSource,
@@ -18,6 +17,7 @@ from atlas.schemas import (
     WorkspaceBuildResult,
     _validate_relative_app_path,
 )
+from atlas.verify import detect_stack
 
 _WORKSPACE_IGNORED_DIRS = {
     ".agents",
@@ -50,6 +50,56 @@ _SAFE_BASE_ENV_KEYS = {
     "CURL_CA_BUNDLE",
 }
 _SAFE_BASE_ENV_PREFIXES = ("LC_", "XDG_")
+
+_SNAPSHOT_SECRET_DIRS = {
+    ".aws",
+    ".ssh",
+    "certs",
+    "certificates",
+    "credentials",
+    "private",
+    "secrets",
+}
+_SNAPSHOT_SECRET_NAMES = {
+    ".env",
+    ".envrc",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "aws_credentials",
+    "credentials",
+    "credentials.json",
+    "id_ed25519",
+    "id_rsa",
+    "secrets.json",
+}
+_SNAPSHOT_SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+_SNAPSHOT_SECRET_SUFFIXES = (
+    ".cer",
+    ".crt",
+    ".der",
+    ".jks",
+    ".key",
+    ".keystore",
+    ".p12",
+    ".pfx",
+    ".pem",
+    ".tfstate",
+    ".token",
+)
+
+
+def _is_sensitive_snapshot_path(rel: Path) -> bool:
+    """Avoid copying common credential/config files into model prompts."""
+    parts = {part.casefold() for part in rel.parts}
+    name = rel.name.casefold()
+    if parts & _SNAPSHOT_SECRET_DIRS:
+        return True
+    if name in _SNAPSHOT_SAFE_ENV_EXAMPLES:
+        return False
+    if name in _SNAPSHOT_SECRET_NAMES or name.startswith(".env."):
+        return True
+    return name.endswith(_SNAPSHOT_SECRET_SUFFIXES)
 
 
 class HarnessError(RuntimeError):

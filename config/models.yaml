@@ -1,17 +1,7 @@
 # Provider/model IDs must match your LiteLLM provider setup and account access.
 # Primary models route through OpenRouter (OPENROUTER_API_KEY) with direct
-# Google Gemini API (GEMINI_API_KEY) fallbacks. Local Ollama models use `ollama_chat/`.
+# Google Gemini API (GEMINI_API_KEY) fallbacks.
 roles:
-  parser: [openrouter/google/gemini-4-neon]
-  researcher:
-    - openrouter/google/gemini-4-neon
-  judge: [openrouter/anthropic/claude-opus-5.5]
-  e2e: [openrouter/anthropic/claude-sonnet-5.5]
-  # Default builder uses OpenRouter (OPENROUTER_API_KEY).
-  # Alternatives for lower-cost or local builds:
-  #   - Local Gemma 4 via Ollama (local CLI only; set OLLAMA_API_BASE): [ollama_chat/gemma4:26b]
-  builder: [openrouter/google/gemini-4-neon]
-  fixer: [openrouter/anthropic/claude-sonnet-5.5]
   skill_outline: [openrouter/google/gemini-4-neon]
   skill_distill: [openrouter/google/gemini-4-neon]
   skill_synth: [openrouter/anthropic/claude-opus-5.5]
@@ -19,12 +9,6 @@ roles:
 # Fallbacks are applied after the requested model. Add credentials for every
 # provider you intend to use.
 role_fallbacks:
-  parser: [gemini/gemini-4-neon, gemini/gemini-3.8-flash]
-  researcher: [gemini/gemini-4-neon]
-  judge: [openrouter/anthropic/claude-opus-5, gemini/gemini-4-neon]
-  e2e: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
-  builder: [gemini/gemini-4-neon, gemini/gemma-4-31b-it]
-  fixer: [openrouter/google/gemini-4-neon, gemini/gemini-4-neon]
   skill_outline: [gemini/gemini-4-neon]
   skill_distill: [gemini/gemini-4-neon]
   skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
@@ -35,60 +19,20 @@ fallbacks: []
 limits:
   max_parallel_calls: 6
   max_tokens: 6000
-  # Output limits per role (fall back to max_tokens). The builder returns the whole app,
-  # tests and README in one reply, and the fixer returns full files, so they need more.
   max_tokens_by_role:
-    researcher: 12000
-    judge: 16000
-    e2e: 16000
-    supervisor: 24000
-    builder: 32000
-    fixer: 32000
     skill_outline: 8000
     skill_distill: 8000
     skill_synth: 16000
   timeout_seconds: 90
-  # Long replies take minutes to generate; give those roles more time (fall back to above).
   timeout_seconds_by_role:
-    researcher: 180
-    judge: 300
-    e2e: 300
-    supervisor: 300
-    builder: 600
-    fixer: 300
     skill_outline: 180
     skill_distill: 300
     skill_synth: 420
   attempts_per_model: 2
   repair_attempts: 1
-  max_fix_rounds: 3
-  max_review_fix_rounds: 2
-  verify_timeout_seconds: 180
   # Optional hard caps to prevent runaway spend (null = unlimited):
   max_total_tokens: null
   max_cost_usd: 2.0  # Per-run USD safety cap; set to null for unlimited
-
-# The fixer's stronger model for a failure that survived a round, and for the last round.
-backends:
-  fixer:
-    type: openrouter
-    escalate:
-      type: openrouter
-      model: openrouter/anthropic/claude-opus-5.5
-
-# Product history and fix-loop limits (docs/SUPERPOWERS_ALIGNMENT_PLAN.md §3.5-3.6).
-pipeline:
-  product_history: true   # git history inside app/<spec>/: a commit per build and fix round
-  stuck_after_rounds: 2   # same failure in 2 rounds in a row -> escalate once, then stop
-
-verification:
-  # Fail verification (and send it to the fixer) when a functional requirement from the
-  # parsed spec has no test file mentioning its ID, e.g. "R002".
-  require_requirement_tests: true
-  # New E2E tests (when generated) must compile and must fail before the product exists.
-  e2e_red_check: true
-  # Fail verification on unconditionally skipped, empty or constant-only product tests.
-  test_hygiene: true
 
 knowledge:
   qdrant_url: http://localhost:6333

@@ -18,9 +18,14 @@ from atlas.harnesses import (
     ClaudeCodeAdapter,
     HarnessInvocationResult,
 )
-from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS, snapshot_file_hashes
-from atlas.pipeline.build import _is_sensitive_snapshot_path
+from atlas.harnesses.base import (
+    _WORKSPACE_IGNORED_DIRS,
+    _is_sensitive_snapshot_path,
+    snapshot_file_hashes,
+)
 from atlas.schemas import StrictModel
+
+from .models import resolve_harness_model
 
 DiffApprovalFn = Callable[[str, str], Awaitable[bool]]
 
@@ -211,12 +216,15 @@ async def run_scratch_handoff(
         last_exc: Exception | None = None
 
         for target in order:
-            key = target.strip().lower()
+            spec = resolve_harness_model(target)
+            if spec is None:
+                continue
+            provider, model_id, _ = spec
             try:
-                if key in ("sonnet", "opus"):
+                if provider == "claude_code":
                     build_res, inv = await claude.run_workspace_task(
                         role="builder",
-                        model=key,
+                        model=model_id,
                         prompt_text=prompt_text,
                         app_dir=target_scratch,
                         timeout_seconds=timeout_seconds,
@@ -224,20 +232,15 @@ async def run_scratch_handoff(
                         auth="subscription",
                         max_budget_usd=3.00,
                     )
-                elif key in ("neon-medium", "neon", "neon-high"):
-                    agy_model = (
-                        "gemini-4-neon-high" if key == "neon-high" else "gemini-4-neon-medium"
-                    )
+                else:
                     build_res, inv = await agy.run_workspace_task(
                         role="builder",
-                        model=agy_model,
+                        model=model_id,
                         prompt_text=prompt_text,
                         app_dir=target_scratch,
                         timeout_seconds=timeout_seconds,
                         sandbox=True,
                     )
-                else:
-                    continue
                 invocation = inv
                 summary = build_res.summary
                 used_harness = inv.harness

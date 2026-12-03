@@ -19,8 +19,10 @@ from atlas.harnesses import (
     HarnessInvocationResult,
 )
 from atlas.harnesses.base import snapshot_file_hashes
-from atlas.pipeline.util import extract_json_object
+from atlas.llm_utils import extract_json_object
 from atlas.schemas import StrictModel
+
+from .models import format_model_display, resolve_harness_model
 
 _WORD_RE = re.compile(r"[a-z0-9_]{4,}")
 
@@ -84,8 +86,8 @@ relevant workspace file paths, exact verification commands, and key risks.
 """
 
 _CONSOLIDATOR_SYSTEM = """\
-You are consolidating two independent read-only engineering diagnoses (Advisor A and Advisor B)
-into ONE plan for a small local coding model. Evaluate both objectively, merge what they agree on
+You are consolidating independent read-only engineering diagnoses (Advisor A, Advisor B, ...)
+into ONE plan for a small local coding model. Evaluate them objectively, merge what they agree on
 without repeating it, list any disagreements and which side you chose and why, keep the steps
 concrete and ordered, and respond ONLY with JSON matching the requested schema.
 """
@@ -119,21 +121,12 @@ def _advices_conflict(a: SupervisorAdvice, b: SupervisorAdvice) -> bool:
     return False
 
 
-_SUPERVISOR_TARGETS: dict[str, tuple[str, str, str]] = {
-    "sonnet": ("claude_code", "sonnet", "sonnet"),
-    "opus": ("claude_code", "opus", "opus"),
-    "neon-medium": ("agy", "gemini-4-neon-medium", "neon-medium"),
-    "neon": ("agy", "gemini-4-neon-medium", "neon-medium"),
-    "neon-high": ("agy", "gemini-4-neon-high", "neon-high"),
-}
-
-_SUPERVISOR_DISPLAY: dict[str, str] = {
-    "sonnet": "Sonnet",
-    "opus": "Opus",
-    "neon-medium": "Neon Medium",
-    "neon": "Neon Medium",
-    "neon-high": "Neon High",
-}
+def _any_advices_conflict(advices: list[SupervisorAdvice]) -> bool:
+    for i in range(len(advices)):
+        for j in range(i + 1, len(advices)):
+            if _advices_conflict(advices[i], advices[j]):
+                return True
+    return False
 
 
 def format_supervisors_label(supervisors: list[str] | None = None) -> str:
@@ -144,8 +137,7 @@ def format_supervisors_label(supervisors: list[str] | None = None) -> str:
     labels: list[str] = []
     seen: set[str] = set()
     for raw in items:
-        key = raw.strip().lower()
-        lbl = _SUPERVISOR_DISPLAY.get(key, raw.strip())
+        lbl = format_model_display(raw)
         if lbl and lbl not in seen:
             seen.add(lbl)
             labels.append(lbl)
@@ -175,20 +167,21 @@ def merge_consensus_advice(
             workspace_mutated_by_neon=mutated,
             notices=notices,
         )
-    a, b = valid[0].advice, valid[1].advice
-    assert a is not None and b is not None
-    diagnosis = (
-        a.root_cause
-        if a.root_cause.strip().lower() == b.root_cause.strip().lower()
-        else f"[{valid[0].name}] {a.root_cause} | [{valid[1].name}] {b.root_cause}"
-    )
+    advices = [(r.name, r.advice) for r in valid if r.advice is not None]
+    unique_causes = {adv.root_cause.strip().lower() for _, adv in advices}
+    if len(unique_causes) == 1:
+        diagnosis = advices[0][1].root_cause
+    else:
+        diagnosis = " | ".join(f"[{name}] {adv.root_cause}" for name, adv in advices)
     return ConsolidatedGuidance(
         diagnosis=diagnosis,
-        steps=_dedup_preserve([*a.recommended_steps, *b.recommended_steps]),
-        target_files=_dedup_preserve([*a.target_files, *b.target_files]),
-        commands_to_verify=_dedup_preserve([*a.commands_to_verify, *b.commands_to_verify]),
-        risks=_dedup_preserve([*a.risks, *b.risks]),
-        chosen_approach="Deterministic consensus merge (both supervisors aligned)",
+        steps=_dedup_preserve([s for _, adv in advices for s in adv.recommended_steps]),
+        target_files=_dedup_preserve([f for _, adv in advices for f in adv.target_files]),
+        commands_to_verify=_dedup_preserve(
+            [c for _, adv in advices for c in adv.commands_to_verify]
+        ),
+        risks=_dedup_preserve([rk for _, adv in advices for rk in adv.risks]),
+        chosen_approach="Deterministic consensus merge (supervisors aligned)",
         consolidator="deterministic_consensus",
         individual_reports=reports,
         workspace_mutated_by_neon=mutated,
@@ -221,13 +214,13 @@ async def consult_supervisors_parallel(
     seen_names: set[str] = set()
     notices: list[str] = []
     for raw_sup in requested:
-        spec = _SUPERVISOR_TARGETS.get(raw_sup.strip().lower())
+        spec = resolve_harness_model(raw_sup)
         if spec is None:
             notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
             continue
-        if spec[2] in seen_names:
+        if spec[2].lower() in seen_names:
             continue
-        seen_names.add(spec[2])
+        seen_names.add(spec[2].lower())
         selected.append(spec)
     if not selected:
         return None
@@ -339,21 +332,20 @@ async def consult_supervisors_parallel(
     if len(valid) == 1:
         return merge_consensus_advice(reports, mutated=mutated, notices=notices)
 
-    assert valid[0].advice is not None and valid[1].advice is not None
+    advices = [r.advice for r in valid if r.advice is not None]
     always_arbiter = consolidator_mode in ("always_neon", "always_hydrogen")
-    need_arbiter = always_arbiter or _advices_conflict(valid[0].advice, valid[1].advice)
+    need_arbiter = always_arbiter or _any_advices_conflict(advices)
     if not need_arbiter:
         return merge_consensus_advice(reports, mutated=mutated, notices=notices)
 
-    # Neon Medium consolidates (always, or on conflict): blind A/B order, empty temp dir.
+    # Neon Medium consolidates (always, or on conflict): blind order, empty temp dir.
     rand = rng or random.Random()
     pair = list(valid)
     rand.shuffle(pair)
-    arbiter_payload = {
-        "question": question,
-        "advisor_a": pair[0].advice.model_dump(mode="json") if pair[0].advice else {},
-        "advisor_b": pair[1].advice.model_dump(mode="json") if pair[1].advice else {},
-    }
+    arbiter_payload: dict[str, Any] = {"question": question}
+    for idx, rep in enumerate(pair):
+        key = f"advisor_{chr(97 + idx)}" if idx < 26 else f"advisor_{idx + 1}"
+        arbiter_payload[key] = rep.advice.model_dump(mode="json") if rep.advice else {}
     arbiter_schema = ConflictMergeOutput.model_json_schema()
     arbiter_res: HarnessInvocationResult | None = None
     arbiter_label = "agy/gemini-4-neon-medium"

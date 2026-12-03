@@ -1,8 +1,9 @@
 """Shared loopback HTTP guard for Atlas's local servers (ADR 0002 D1).
 
-Both `atlas ui` and the agy `/chat/completions` shaping proxy listen on 127.0.0.1. A page
-open in the user's browser can still reach them through DNS rebinding or a forged request,
-so every request must prove it is a same-host loopback request before it is served:
+The agy `/chat/completions` shaping proxy (and any future local server) listens on
+127.0.0.1. A page open in the user's browser can still reach it through DNS rebinding or a
+forged request, so every request must prove it is a same-host loopback request before it
+is served:
 
 - exactly one `Host` header, naming 127.0.0.1 or localhost on our port;
 - no `Origin` header, or exactly one naming that same host;

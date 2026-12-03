@@ -13,7 +13,7 @@ from typing import Any
 
 from atlas.engine.edit import atomic_write_text
 from atlas.engine.truncate import defang_markup, wrap_untrusted_tool_result
-from atlas.pipeline.util import complete_json_model, prompt
+from atlas.llm_utils import complete_json_model, prompt
 from atlas.router import ModelRouter, OutputTruncatedError, TokenBudgetExceededError
 from atlas.telemetry import summarize_usage
 
@@ -409,8 +409,7 @@ async def run_skill_gen_pipeline(
     if from_run is not None:
         run_dir = from_run
     else:
-        # UTC timestamp first, like build runs (`atlas tokens` / `atlas ui` pick the newest
-        # run by folder name).
+        # UTC timestamp first, so `atlas tokens` picks the newest run by folder name.
         ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         slug = preview.suggested_slug or "skill"
         run_dir = runs_root / f"{ts}-skill-{slug}"

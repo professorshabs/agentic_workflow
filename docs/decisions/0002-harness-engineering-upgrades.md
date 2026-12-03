@@ -1,5 +1,7 @@
 # ADR 0002: Harness Engineering Upgrades for Atlas (Nuggets & Architecture Backlog)
 
+> **Note (2026-12-03).** Decisions here that concern the spec-to-app pipeline (`atlas run/build`, workflow UI, pipeline roles) no longer apply; that pipeline was removed. The engine, harness and chat decisions still stand.
+
 - **Status:** accepted — Waves 0–4 implemented & verified on macOS (skills parts of C4 paused; Wave 5 deferred)
 - **Date:** 2026-12-02
 - **Related:** [`0001-phase1-plain-python.md`](0001-phase1-plain-python.md) · [`HARNESS_UPGRADE_BUILD_PLAN.md`](../HARNESS_UPGRADE_BUILD_PLAN.md) · [`SUPERPOWERS_ALIGNMENT_PLAN.md`](../SUPERPOWERS_ALIGNMENT_PLAN.md) · [`INTERACTIVE_CLI_PLAN.md`](../INTERACTIVE_CLI_PLAN.md)

@@ -1,14 +1,12 @@
 """Regression tests for the interactive-CLI review fixes (2026-11-28).
 
-1. Ctrl+C / Esc cancels a chat `/build` (and kills its child processes).
 2. Esc / Ctrl+C cancels a running chat turn.
 3. Esc pressed earlier never cancels the next turn.
-4. Ordinary chat starting with "build" is not routed into the spec-to-app build.
 5. Declined edits are not counted as Gemma failures.
 6. Symlinks to data outside the workspace don't break supervisors / hand-off.
 7. Empty answers, repetition loops and the per-request time limit escalate.
 8. Local start-up never unloads a model it didn't load without asking.
-9. Supervisor, hand-off and spec-writer calls reach the chat ledger.
+9. Supervisor and hand-off calls reach the chat ledger.
 Plus: Neon Medium consolidates supervisor advice by default (`always_neon`).
 """
 
@@ -37,7 +35,6 @@ from atlas.local_models import LocalModelCandidate
 from atlas.router import ModelRouter
 from atlas.schemas import WorkspaceBuildResult
 from atlas.tui import app as app_module
-from atlas.tui import build_view
 from atlas.tui import handoff as handoff_module
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
@@ -45,8 +42,6 @@ from atlas.tui.drivers import EscalationConfig, LocalGemmaDriver
 from atlas.tui.keys import InterruptWatcher
 from atlas.tui.renderer import TUIRenderer
 from atlas.tui.session import SessionStore
-from atlas.tui.slash import classify_build_intent
-from atlas.tui.spec_writer import GeneratedSpec
 from atlas.tui.supervisors import (
     ConflictMergeOutput,
     ConsolidatedGuidance,
@@ -56,35 +51,12 @@ from atlas.tui.supervisors import (
 )
 from atlas.tui.tools import WorkspaceToolkit
 
-REPO = Path(__file__).resolve().parents[1]
+REPOS = Path(__file__).resolve().parents[1]
+REPO = REPOS
 MIN_CFG = (
     "roles:\n  parser: [m]\n  builder: [m]\n"
     "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
 )
-VALID_SPEC = """# Demo
-
-A tiny demo.
-
-## Users and use cases
-
-- A user.
-
-## Functional requirements
-
-1. **Hello** — prints hello.
-
-## Constraints
-
-- Python.
-
-## Acceptance criteria
-
-- [ ] Prints hello.
-
-## Out of scope
-
-- Everything else.
-"""
 
 
 def _router(tmp_path: Path) -> ModelRouter:
@@ -176,124 +148,6 @@ def _session(tmp_path: Path, *, driver: str = "sonnet") -> tuple[AtlasInteractiv
         renderer=TUIRenderer(BrandIdentity(), console),
     )
     return sess, console
-
-
-# ---------------------------------------------------------------------------------------------
-# 1. Cancelling a chat /build
-# ---------------------------------------------------------------------------------------------
-
-
-async def test_interrupt_during_chat_build_asks_then_cancels_pipeline(monkeypatch, tmp_path):
-    spec = tmp_path / "specs" / "demo.md"
-    spec.parent.mkdir()
-    spec.write_text(VALID_SPEC, encoding="utf-8")
-    saw_cancel = threading.Event()
-
-    async def slow_build(spec_path, runs_out, app_dir, **kwargs):
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            saw_cancel.set()
-            raise
-        return runs_out / "never"
-
-    monkeypatch.setattr(build_view, "run_build", slow_build)
-    interrupts = asyncio.Event()
-    asked: list[str] = []
-
-    async def confirm() -> bool:
-        asked.append("cancel?")
-        return True
-
-    async def never_asked(_q: str) -> str:
-        raise AssertionError("no clarifying questions expected")
-
-    async def press_esc_soon() -> None:
-        await asyncio.sleep(0.4)
-        interrupts.set()
-
-    started = time.monotonic()
-    pressing = asyncio.create_task(press_esc_soon())
-    _, _, status = await build_view.run_build_from_chat(
-        spec_path=spec,
-        config_path=tmp_path / "cfg.yaml",
-        workspace=tmp_path,
-        renderer=TUIRenderer(BrandIdentity(), Console(record=True)),
-        ask_fn=never_asked,
-        confirm_cancel_fn=confirm,
-        interrupt_event=interrupts,
-    )
-    await pressing
-    assert status == "cancelled"
-    assert asked == ["cancel?"]
-    assert saw_cancel.wait(5), "the pipeline task was never cancelled"
-    assert time.monotonic() - started < 10
-
-
-async def test_declining_build_cancel_lets_the_build_finish(monkeypatch, tmp_path):
-    spec = tmp_path / "specs" / "demo.md"
-    spec.parent.mkdir()
-    spec.write_text(VALID_SPEC, encoding="utf-8")
-
-    async def short_build(spec_path, runs_out, app_dir, **kwargs):
-        await asyncio.sleep(1.0)
-        run_dir = runs_out / "run-ok"
-        run_dir.mkdir(parents=True)
-        (run_dir / "manifest.json").write_text(json.dumps({"status": "verified"}))
-        return run_dir
-
-    monkeypatch.setattr(build_view, "run_build", short_build)
-    interrupts = asyncio.Event()
-
-    async def decline() -> bool:
-        return False
-
-    async def no_questions(_q: str) -> str:
-        return ""
-
-    async def press_esc_soon() -> None:
-        await asyncio.sleep(0.3)
-        interrupts.set()
-
-    pressing = asyncio.create_task(press_esc_soon())
-    run_dir, _, status = await build_view.run_build_from_chat(
-        spec_path=spec,
-        config_path=tmp_path / "cfg.yaml",
-        workspace=tmp_path,
-        renderer=TUIRenderer(BrandIdentity(), Console(record=True)),
-        ask_fn=no_questions,
-        confirm_cancel_fn=decline,
-        interrupt_event=interrupts,
-    )
-    await pressing
-    assert status == "verified"
-    assert run_dir is not None and run_dir.name == "run-ok"
-
-
-async def test_run_build_records_cancelled_status(monkeypatch, tmp_path):
-    from atlas import runner
-
-    spec = tmp_path / "spec.md"
-    spec.write_text(VALID_SPEC, encoding="utf-8")
-    cfg = tmp_path / "cfg.yaml"
-    cfg.write_text(MIN_CFG, encoding="utf-8")
-
-    async def cancelled_parse(*args: Any, **kwargs: Any):
-        raise asyncio.CancelledError()
-
-    monkeypatch.setattr(runner, "parse_spec", cancelled_parse)
-    with pytest.raises(asyncio.CancelledError):
-        await runner.run_build(
-            spec,
-            tmp_path / "runs",
-            tmp_path / "app" / "demo",
-            config_path=cfg,
-            skip_research=True,
-            ledger_path=tmp_path / "ledger.jsonl",
-        )
-    manifests = list((tmp_path / "runs").glob("*/manifest.json"))
-    assert len(manifests) == 1
-    assert json.loads(manifests[0].read_text())["status"] == "cancelled"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
@@ -391,14 +245,6 @@ async def test_esc_cancels_running_turn_and_session_continues(tmp_path):
     assert await sess._run_interruptible(asyncio.sleep(0, result="next")) == "next"
 
 
-async def test_esc_during_build_asks_instead_of_killing_the_turn(tmp_path):
-    sess, _ = _session(tmp_path)
-    sess._busy = "build"
-    sess._on_interrupt("ctrl-c")
-    assert sess.interrupt_event.is_set()
-    assert not sess.cancel_event.is_set()
-
-
 async def test_esc_pressed_earlier_does_not_cancel_the_next_turn(tmp_path):
     sess, _ = _session(tmp_path)
     sess.cancel_event.set()  # e.g. Esc pressed while typing, or left over from a past turn
@@ -408,63 +254,6 @@ async def test_esc_pressed_earlier_does_not_cancel_the_next_turn(tmp_path):
         return "cancelled" if sess.cancel_event.is_set() else "ran"
 
     assert await sess._run_interruptible(turn_checks_cancel()) == "ran"
-
-
-# ---------------------------------------------------------------------------------------------
-# 4. Natural-language build intent
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "build fails on CI, can you check why",
-        "build the docker image and run the tests",
-        "build a small script that renames my csv files",
-        "build passes locally but not on my laptop",
-        "rebuild the index",
-    ],
-)
-def test_everyday_build_messages_stay_chat(message):
-    assert classify_build_intent(message) is None
-
-
-def test_clear_build_requests_are_recognised():
-    ref = classify_build_intent("build @specs/example-app.md")
-    assert ref is not None and ref.target == "@specs/example-app.md" and ref.confirm is False
-    this = classify_build_intent("build this")
-    assert this is not None and this.target == "" and this.confirm is True
-    app = classify_build_intent("please build me a todo app with login and sharing")
-    assert app is not None and app.confirm is True
-
-
-async def test_declining_build_question_answers_as_chat(monkeypatch, tmp_path):
-    sess, _ = _session(tmp_path)
-    called: list[str] = []
-
-    async def fake_build_request(raw_arg: str, *, save_only: bool = False) -> None:
-        called.append(raw_arg)
-
-    async def say_no(_message: str) -> bool:
-        return False
-
-    monkeypatch.setattr(sess, "_handle_build_request", fake_build_request)
-    monkeypatch.setattr(sess, "_confirm_yes_no", say_no)
-
-    # Route the turn to the OpenRouter driver stub so no real model is called.
-    from atlas.tui import drivers as drivers_module
-
-    async def fake_or_turn(self, **kwargs):
-        return drivers_module.DriverTurnResult(
-            text="chat answer", driver="x", model="x", harness="x"
-        )
-
-    monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "run_turn", fake_or_turn)
-    monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "__init__", lambda self, **kw: None)
-    sess.meta.driver = "openrouter/test-model"
-    await sess.handle_chat_turn("build me a todo app with login")
-    assert called == []
-    assert sess.history[-1]["content"] == "chat answer"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -787,7 +576,7 @@ async def test_oversized_model_is_never_unloaded_without_yes(monkeypatch, tmp_pa
 # ---------------------------------------------------------------------------------------------
 
 
-async def test_supervise_handoff_and_spec_writer_reach_the_chat_ledger(monkeypatch, tmp_path):
+async def test_supervise_and_handoff_reach_the_chat_ledger(monkeypatch, tmp_path):
     sess, _ = _session(tmp_path)
 
     guidance = ConsolidatedGuidance(
@@ -825,26 +614,16 @@ async def test_supervise_handoff_and_spec_writer_reach_the_chat_ledger(monkeypat
             usage=_usage("sonnet", "claude_code", 400),
         )
 
-    async def fake_spec(**_kw: Any):
-        return (
-            GeneratedSpec(slug="demo", title="Demo", markdown=VALID_SPEC),
-            _usage("sonnet", "claude_code", 200),
-            None,
-        )
-
     monkeypatch.setattr(app_module, "consult_supervisors_parallel", fake_consult)
     monkeypatch.setattr(handoff_module, "run_scratch_handoff", fake_handoff)
-    monkeypatch.setattr(app_module, "draft_spec_with_harness", fake_spec)
 
     await sess.handle_slash("supervise", ["why?"], "why?")
     await sess.handle_slash("handoff", ["sonnet", "fix", "it"], "sonnet fix it")
-    await sess.handle_slash("spec", ["a", "demo", "tool"], "a demo tool")
 
     roles = [c["role"] for c in sess.session_calls]
     assert roles.count("chat_supervisor") == 2
     assert "chat_consolidator" in roles
     assert "chat_handoff" in roles
-    assert "chat_spec_writer" in roles
     expected_total = sum(int(c["total_tokens"]) for c in sess.session_calls)
     assert sess.meta.total_tokens == expected_total
 
@@ -871,11 +650,15 @@ async def test_neon_medium_consolidates_even_when_supervisors_agree(tmp_path):
 
 
 def test_shipped_config_uses_neon_medium_everywhere_and_always_neon():
+    import yaml
+
     from atlas.tui.drivers import HarnessChatDriver
 
     for name in ("harness.yaml", "models.yaml"):
-        raw = (REPO / "config" / name).read_text(encoding="utf-8")
-        assert "hydrogen" not in raw.lower(), f"Residual 'hydrogen' in config/{name}"
+        cfg_router = ModelRouter(REPO / "config" / name)
+        assert "hydrogen" not in yaml.safe_dump(cfg_router.cfg).lower(), (
+            f"Residual 'hydrogen' in config/{name}"
+        )
 
     router = ModelRouter(REPO / "config" / "harness.yaml")
     chat_cfg = router.chat_config()

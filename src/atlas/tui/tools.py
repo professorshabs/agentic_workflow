@@ -22,7 +22,7 @@ from atlas.engine.escape_filter import strip_pty_queries
 from atlas.engine.middleware import is_verify_command
 from atlas.engine.tools import coerce_and_normalize_args
 from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
-from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
+from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS, _is_sensitive_snapshot_path
 from atlas.harnesses.local_openai import (
     _list_files_tool,
     _read_file_tool,
@@ -39,9 +39,8 @@ from atlas.knowledge import (
     search_qdrant,
     wrap_untrusted_knowledge,
 )
-from atlas.pipeline.build import _is_sensitive_snapshot_path
-from atlas.pipeline.verify import credential_free_env
 from atlas.skills import readable_skill_dirs
+from atlas.verify import credential_free_env
 
 ApprovalCallback = Callable[[str, str, str], Awaitable[str]]
 # Returns: "yes" | "no" | "auto" (switch session to auto-edit)

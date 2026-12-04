@@ -34,7 +34,8 @@ from rich.console import Console
 from atlas.engine.agent_tools import AgentToolState
 from atlas.engine.condenser import SUMMARY_ACK, SUMMARY_OPEN, summary_messages
 from atlas.engine.escape_filter import strip_pty_queries
-from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk
+from atlas.engine.middleware import claims_changes
+from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk, session_rule_offer
 from atlas.engine.sandbox import (
     SeatbeltConfig,
     cleanup_sandbox_temp,
@@ -119,7 +120,7 @@ from .supervisors import (
     review_answer_parallel,
 )
 from .tool_blocks import describe_tool_call, describe_tool_start
-from .tools import WorkspaceToolkit
+from .tools import WorkspaceToolkit, command_from_preview
 
 
 def _extractive_history_summary(older: list[dict[str, Any]], *, max_chars: int = 1500) -> str:
@@ -1057,8 +1058,30 @@ class AtlasInteractiveSession:
             return await self.dispatch_user_input(val)
         return "continue"
 
+    def _remember_session_commands(self, keys: list[str]) -> None:
+        for key in keys:
+            if key not in self.meta.allowed_commands:
+                self.meta.allowed_commands.append(key)
+        self.store.save_metadata(self.meta)
+
+    def _command_approvals_text(self) -> str:
+        parts: list[str] = []
+        if self.meta.auto_run_commands:
+            parts.append("all commands (high-risk ones still ask)")
+        if self.meta.allowed_commands:
+            parts.append(", ".join(f"`{k}`" for k in self.meta.allowed_commands))
+        return "Commands allowed this session: " + ("; ".join(parts) if parts else "none")
+
     async def _approval_cb(self, action: str, title: str, preview: str) -> str:
         is_edit = action in ("write_file", "edit_file")
+        is_command = action == "run_command"
+        # "Allow <program> this session" only for simple, low-risk commands
+        # (docs/SESSION_COMMAND_APPROVALS.md).
+        session_keys = (
+            session_rule_offer(command_from_preview(preview), workspace_root=self.workspace)
+            if is_command
+            else None
+        )
         if is_edit:
             self.renderer.render_diff(preview, title=title)
         else:
@@ -1081,9 +1104,38 @@ class AtlasInteractiveSession:
                     if is_edit
                     else []
                 ),
+                *(
+                    [
+                        PickerOption(
+                            "session",
+                            "Allow " + ", ".join(f"`{k}`" for k in session_keys) + " this session",
+                            "don't ask again for these",
+                        )
+                    ]
+                    if session_keys
+                    else []
+                ),
+                *(
+                    [
+                        PickerOption(
+                            "all",
+                            "Allow all commands (session)",
+                            "high-risk commands still ask",
+                        )
+                    ]
+                    if is_command
+                    else []
+                ),
                 PickerOption("expand", "Expand full detail", "reprint full preview"),
             ]
-            keys = {"y": "yes", "n": "no", "e": "expand", **({"a": "auto"} if is_edit else {})}
+            keys = {
+                "y": "yes",
+                "n": "no",
+                "e": "expand",
+                **({"a": "auto"} if is_edit else {}),
+                **({"s": "session"} if session_keys else {}),
+                **({"a": "all"} if is_command else {}),
+            }
             while True:
                 picked = await self._pick_option(
                     title,
@@ -1104,19 +1156,38 @@ class AtlasInteractiveSession:
                     self.meta.permissions = "auto-edit"
                     self.store.save_metadata(self.meta)
                     return "auto"
+                if choice == "session" and session_keys:
+                    self._remember_session_commands(session_keys)
+                    return "session"
+                if choice == "all" and is_command:
+                    self.meta.auto_run_commands = True
+                    self.store.save_metadata(self.meta)
+                    return "all"
                 return "yes" if choice == "yes" else "no"
 
-        prompt = (
-            "Apply this edit? [y]es / [n]o / [a]uto-edit (session): "
-            if is_edit
-            else "Allow? [y]es / [n]o: "
-        )
+        if is_edit:
+            prompt = "Apply this edit? [y]es / [n]o / [a]uto-edit (session): "
+        elif is_command:
+            options = ["Allow? [y]es", "[n]o"]
+            if session_keys:
+                options.append("[s]ession: " + ", ".join(session_keys))
+            options.append("[a]ll commands (session)")
+            prompt = " / ".join(options) + ": "
+        else:
+            prompt = "Allow? [y]es / [n]o: "
         ans = await self._ask(prompt, default="n")
         low = ans.lower()
         if low in ("a", "auto", "always") and is_edit:
             self.meta.permissions = "auto-edit"
             self.store.save_metadata(self.meta)
             return "auto"
+        if low in ("s", "session") and session_keys:
+            self._remember_session_commands(session_keys)
+            return "session"
+        if low in ("a", "all") and is_command:
+            self.meta.auto_run_commands = True
+            self.store.save_metadata(self.meta)
+            return "all"
         return "yes" if low in ("y", "yes") else "no"
 
     async def _diff_approval_cb(self, title: str, diff_text: str) -> bool:
@@ -1175,6 +1246,8 @@ class AtlasInteractiveSession:
             skills_cfg=self.router.skills_config(),
             agent_state=self.agent_state,
             history_dir=history_dir,
+            session_command_rules=self.meta.allowed_commands,
+            auto_run_commands=self.meta.auto_run_commands,
         )
 
     def _record_turn(self, user_text: str, res: DriverTurnResult) -> None:
@@ -1547,18 +1620,18 @@ class AtlasInteractiveSession:
             )
             return
         # Leading model names pick the supervisors for this call: `/supervise opus`,
-        # `/supervise opus,neon-high check the SQL`.
-        if override is None and not pick_sups:
-            lead: list[str] = []
-            while rest:
-                parts = _split_models(rest[0])
-                if parts and all(resolve_harness_model(p) is not None for p in parts):
-                    lead.extend(parts)
-                    rest.pop(0)
-                else:
-                    break
-            if lead:
-                override = lead
+        # `/supervise opus,neon-high check the SQL`. They are never focus text, even when
+        # `--select` or `--models` decides the models instead.
+        lead: list[str] = []
+        while rest:
+            parts = _split_models(rest[0])
+            if parts and all(resolve_harness_model(p) is not None for p in parts):
+                lead.extend(parts)
+                rest.pop(0)
+            else:
+                break
+        if lead and override is None and not pick_sups:
+            override = lead
         if pick_sups:
             chosen = await self._select_supervisor_models()
             if chosen is None:
@@ -1721,13 +1794,19 @@ class AtlasInteractiveSession:
         if name == "permissions":
             if args and args[0] in ("ask", "auto-edit", "read-only"):
                 self.meta.permissions = args[0]
+                cleared = bool(self.meta.allowed_commands or self.meta.auto_run_commands)
+                self.meta.allowed_commands = []
+                self.meta.auto_run_commands = False
                 self.store.save_metadata(self.meta)
                 self.renderer.render_notice(
-                    f"Permissions set to '{self.meta.permissions}'.", style="cyan"
+                    f"Permissions set to '{self.meta.permissions}'."
+                    + (" Session command approvals cleared." if cleared else ""),
+                    style="cyan",
                 )
             else:
                 self.renderer.render_notice(
-                    f"Current permissions: {self.meta.permissions} (ask | auto-edit | read-only)"
+                    f"Current permissions: {self.meta.permissions} (ask | auto-edit | read-only)\n"
+                    + self._command_approvals_text()
                 )
             return "continue"
         if name == "model":
@@ -2611,6 +2690,18 @@ class AtlasInteractiveSession:
         elif final_answer:
             self.renderer.render_assistant_response(final_answer)
         self._record_turn(user_text, res)
+        if (
+            not is_harness_model(drv)
+            and claims_changes(final_answer)
+            and not toolkit.files_touched
+            and not toolkit.commands_run
+        ):
+            # Atlas already sent the model back once (ActOnStopMiddleware); say it plainly.
+            self.renderer.render_notice(
+                f"Note: {drv} says it changed files, but no file was changed and no command "
+                "ran this turn. Check before relying on it.",
+                style="yellow",
+            )
         turn_knowledge.extend(toolkit.knowledge_results)
         self._last_turn_knowledge = (self.history[-1]["content"], turn_knowledge)
         local_prov = (

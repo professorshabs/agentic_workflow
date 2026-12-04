@@ -304,8 +304,126 @@ class VerifyOnStopMiddleware(TurnMiddleware):
         return CONTINUE
 
 
+# -- Act, don't hand the work back -------------------------------------------------------
+
+# The model asks the user to run something, or to send back output it could get itself.
+_ASKS_USER_TO_ACT_RE = re.compile(
+    r"\b(?:please\s+)?(?:provide|paste|share|send|give)(?:\s+me)?\s+(?:the|its|your|that)?\s*"
+    r"(?:output|contents?|result|results)\b"
+    r"|\bpaste\s+(?:it|the|them|here)\b"
+    r"|\b(?:please\s+)?run\s+(?:the\s+following|this|these)(?:\s+commands?)?\b"
+    r"|\bonce\s+(?:i\s+have\s+(?:that|it|this|the\s+output)|you\s+(?:provide|share|paste|send))",
+    flags=re.IGNORECASE,
+)
+# The model says it can't reach something, without having tried.
+_NO_ACCESS_RE = re.compile(
+    r"\b(?:do\s+not|don't|cannot|can't|am\s+unable\s+to|unable\s+to)\s+(?:have\s+)?"
+    r"(?:the\s+)?(?:necessary\s+)?(?:permissions?|access)\b"
+    r"|\b(?:cannot|can't|am\s+unable\s+to|unable\s+to)\s+(?:access|open|read|reach)\b"
+    r"|\baccess\b[^.\n]{0,80}\b(?:was|is)\s+blocked\b",
+    flags=re.IGNORECASE,
+)
+# The model says it changed, created or fetched something.
+_CLAIMS_CHANGE_RE = re.compile(
+    r"\bI(?:'ve|\s+have)?\s+(?:now\s+|successfully\s+|also\s+|just\s+)*"
+    r"(?:created|wrote|written|saved|downloaded|installed|updated|added|copied|moved|deleted|"
+    r"removed|cloned|recreated|generated|edited|fixed|renamed)\b"
+    r"|\b(?:has|have)\s+been\s+(?:successfully\s+)?(?:created|saved|written|downloaded|"
+    r"installed|updated|added|copied|moved|deleted|removed|cloned)\b"
+    r"|\bsuccessfully\s+(?:created|recreated|saved|wrote|written|downloaded|installed|"
+    r"updated|added|copied|cloned)\b"
+    r"|^\s*(?:\d+\.|[-*])\s+(?:\*\*)?(?:created|wrote|saved|downloaded|installed|copied|"
+    r"cloned)\b",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+# Tool calls that change something (a command may: Atlas can't tell, so it counts).
+_CHANGING_TOOLS = frozenset({"write_file", "edit_file", "run_command", "undo_edit"})
+
+
+def asks_user_to_act(text: str) -> bool:
+    """The reply asks the user to run a command or send back output / file contents."""
+    return bool(_ASKS_USER_TO_ACT_RE.search(text or ""))
+
+
+def claims_no_access(text: str) -> bool:
+    """The reply says the model has no access or permission to reach something."""
+    return bool(_NO_ACCESS_RE.search(text or ""))
+
+
+def claims_changes(text: str) -> bool:
+    """The reply says files were created, changed, downloaded or installed."""
+    return bool(_CLAIMS_CHANGE_RE.search(text or ""))
+
+
+class ActOnStopMiddleware(TurnMiddleware):
+    """The model may not finish by handing its work back to the user, or by claiming changes
+    no tool made. Once per turn it is sent back to do the work with its tools.
+
+    - No tool call at all, and the reply asks the user to run something / paste output, or
+      says it has no access: `no_tools_used`.
+    - The reply claims files were created, changed or downloaded, but no tool call changed
+      anything: `unbacked_claim`.
+    """
+
+    def __init__(self, *, workspace: str, shell: bool, max_vetoes: int = 1) -> None:
+        self.workspace = workspace
+        self.shell = shell
+        self.max_vetoes = max(0, int(max_vetoes))
+        self.vetoes = 0
+
+    def _how(self) -> str:
+        files = (
+            f"Your workspace is {self.workspace}. Use list_files / read_file / write_file / "
+            "edit_file for files in it"
+        )
+        if self.shell:
+            return (
+                f"{files}, and run_command (the user approves each command) for anything else, "
+                "such as `git clone`, a download, or files outside the workspace."
+            )
+        return (
+            f"{files}. Shell commands are off in this session, so for anything outside the "
+            "workspace say exactly what you would run and why."
+        )
+
+    async def on_stop(self, state: LoopState, turn: Any) -> TurnDecision:
+        if self.vetoes >= self.max_vetoes:
+            return CONTINUE
+        text = str(getattr(turn, "content", "") or "")
+        tools_used = [e for e in state.events if e.kind == "tool"]
+        changed = bool(state.files_touched) or any(
+            e.name in _CHANGING_TOOLS and not e.is_error for e in tools_used
+        )
+        if not tools_used and (asks_user_to_act(text) or claims_no_access(text)):
+            self.vetoes += 1
+            return TurnDecision(
+                action="veto_stop",
+                reason="no_tools_used",
+                message=(
+                    "Atlas: you stopped without using any tool, and asked the user to do "
+                    "something (or said you have no access) that your tools can do. Do it "
+                    f"yourself now. {self._how()} Only ask the user for a decision no tool can "
+                    "give, and if a tool is refused, say which one and what it returned."
+                ),
+            )
+        if claims_changes(text) and not changed:
+            self.vetoes += 1
+            return TurnDecision(
+                action="veto_stop",
+                reason="unbacked_claim",
+                message=(
+                    "Atlas: you said you created, changed or downloaded something, but no "
+                    "tool call changed anything this turn. If the user asked for a change, "
+                    f"make it now with your tools. {self._how()} Otherwise, answer again "
+                    "without claiming any change."
+                ),
+            )
+        return CONTINUE
+
+
 __all__ = [
     "CONTINUE",
+    "ActOnStopMiddleware",
     "LoopEvent",
     "LoopState",
     "StuckDetector",
@@ -314,6 +432,9 @@ __all__ = [
     "TurnLimitMiddleware",
     "TurnMiddleware",
     "VerifyOnStopMiddleware",
+    "asks_user_to_act",
+    "claims_changes",
+    "claims_no_access",
     "content_hash",
     "is_verify_command",
     "validated_arguments_hash",

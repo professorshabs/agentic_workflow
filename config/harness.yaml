@@ -95,6 +95,11 @@ skills:
     - developing-fullstack-apps
     - writing-clean-code
     - writing-ee-blogin-posts
+    - understanding-codebases
+    - implementing-features
+    - debugging-code
+    - designing-frontend
+    - setting-up-agentic-projects
     - book-study
     - paper-study
     - docs-study
@@ -108,7 +113,8 @@ skills:
     - fode
     - llm-evals
   by_role:
-    chat: [book-study, paper-study, docs-study, obsidian-markdown, json-canvas, obsidian-bases, obsidian-cli, obsidian-headless, defuddle, knap, fode, llm-evals]
+    chat: [book-study, paper-study, docs-study, obsidian-markdown, json-canvas, obsidian-bases, obsidian-cli, obsidian-headless, defuddle, knap, fode, llm-evals,
+           understanding-codebases, implementing-features, debugging-code, designing-frontend, setting-up-agentic-projects]
 
 # Prices for the "API-equivalent cost" estimate only (USD per 1M tokens; OpenRouter list
 # prices on 2026-11-26). Calls on your Claude subscription or Google login aren't billed per

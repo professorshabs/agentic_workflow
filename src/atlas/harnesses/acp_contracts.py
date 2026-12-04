@@ -88,11 +88,20 @@ def parse_line(line: bytes | str) -> dict[str, Any] | None:
     return msg if isinstance(msg, dict) else None
 
 
-def initialize_params(*, allow_writes: bool) -> dict[str, Any]:
+# Presets that must edit files natively. Offering `fs.writeTextFile` to `agy acp` swaps its
+# diff edits for whole-file `client_edit_file` writes (seen in t3code's Antigravity adapter;
+# HARNESS_FULL_POWER_PLAN item 19). Their writes are still confined by the sandbox and
+# detected by the before/after file hashes. With `sandbox=False` nothing path-checks them:
+# only the git escape check after a workspace task notices writes outside the folder.
+ACP_PRESETS_WITHOUT_CLIENT_WRITES: frozenset[str] = frozenset({"agy"})
+
+
+def initialize_params(*, allow_writes: bool, preset: str = "") -> dict[str, Any]:
+    client_writes = allow_writes and preset not in ACP_PRESETS_WITHOUT_CLIENT_WRITES
     return {
         "protocolVersion": PROTOCOL_VERSION,
         "clientCapabilities": {
-            "fs": {"readTextFile": True, "writeTextFile": allow_writes},
+            "fs": {"readTextFile": True, "writeTextFile": client_writes},
             "terminal": False,
         },
     }

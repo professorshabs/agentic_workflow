@@ -76,6 +76,10 @@ Ask questions or ask for changes. Before each answer, Atlas searches your Qdrant
 
 Switch with `/permissions` or `Shift+Tab` (which also offers "plan (next)").
 
+A command prompt also offers two session options. **Allow `ls` this session** `[s]` lets later commands made only of programs you allowed run without asking (simple, low-risk commands: no redirects, `$(...)` or shells; `git status` and `python -m pytest` count per subcommand or module). **Allow all commands (session)** `[a]` stops command prompts for the session. High-risk commands (`sudo`, force push, recursive deletes outside the folder) still ask either way. `atlas -c` keeps these approvals; `/permissions` shows them and `/permissions <mode>` clears them. See [docs/SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md).
+
+The file tools reach only the folder you started Atlas in. For anything else, such as cloning a repository, a download or another folder, the model uses `run_command`, so you approve the exact command. Simplest: start `atlas` in the folder you want changed. The model is told to do the work itself. If it stops to ask you to run a command or paste output without trying its tools, or claims a change no tool made, Atlas sends it back once, and warns you if it still claims an unmade change.
+
 When the local model gets stuck, Atlas escalates:
 1. The supervisors give guidance. They run in parallel and read-only; Neon Medium merges their answers.
 2. If Gemma is still stuck, the task is handed to the hand-off models (Sonnet, then Neon Medium by default). They work in a scratch copy, and their diff is applied only after you approve it.

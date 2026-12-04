@@ -4,7 +4,8 @@ Works with `agy acp`, Zed's `claude-agent-acp` and `codex-acp`, and `opencode ac
 agent runs as a child process in its own process group; Atlas is the ACP *client*:
 
 - it answers `fs/read_text_file` only inside the working folder;
-- it answers `fs/write_text_file` only for workspace tasks, and only inside `app_dir`;
+- it answers `fs/write_text_file` only for workspace tasks, and only inside `app_dir`
+  (never offered to `agy`, which then edits natively inside the sandbox);
 - it answers `session/request_permission` with "reject" for read-only roles;
 - it advertises no terminal capability.
 
@@ -1028,7 +1029,9 @@ class ACPClient:
 
     async def initialize(self, *, timeout: float = 30.0) -> ACPCapabilities:
         result = await self.request(
-            "initialize", initialize_params(allow_writes=self.allow_writes), timeout=timeout
+            "initialize",
+            initialize_params(allow_writes=self.allow_writes, preset=self.preset_name),
+            timeout=timeout,
         )
         self.capabilities = negotiate(result)
         return self.capabilities

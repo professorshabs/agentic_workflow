@@ -14,6 +14,7 @@ from atlas.harnesses import get_harness_adapter
 from atlas.harnesses.acp import ACPAdapter
 from atlas.harnesses.acp_contracts import (
     ACP_PRESETS,
+    initialize_params,
     negotiate,
     parse_line,
     permission_response,
@@ -252,6 +253,28 @@ def test_contracts_helpers():
     assert permission_response(opts, allow=False)["outcome"]["optionId"] == "r"
     assert permission_response([], allow=True) == {"outcome": {"outcome": "cancelled"}}
     assert ACP_PRESETS["agy"] == ["agy", "acp"]
+
+
+def _client_fs(params: dict) -> dict:
+    return params["clientCapabilities"]["fs"]
+
+
+def test_initialize_never_offers_agy_client_writes():
+    # HARNESS_FULL_POWER_PLAN item 19: advertising writeTextFile makes `agy acp` swap its
+    # diff edits for whole-file `client_edit_file` writes, so agy edits the disk itself and
+    # Atlas detects changes by file hashes.
+    assert _client_fs(initialize_params(allow_writes=True, preset="agy")) == {
+        "readTextFile": True,
+        "writeTextFile": False,
+    }
+    assert _client_fs(initialize_params(allow_writes=False, preset="agy"))["writeTextFile"] is False
+    # Other presets (and custom commands) keep the existing behaviour.
+    for preset in ("claude", "opencode", "codex", ""):
+        assert _client_fs(initialize_params(allow_writes=True, preset=preset))["writeTextFile"]
+        assert not _client_fs(initialize_params(allow_writes=False, preset=preset))["writeTextFile"]
+    assert _client_fs(initialize_params(allow_writes=True))["writeTextFile"] is True
+    agy_caps = initialize_params(allow_writes=True, preset="agy")["clientCapabilities"]
+    assert agy_caps["terminal"] is False
 
 
 def test_registry_and_config(tmp_path):

@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Collection
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -625,6 +626,146 @@ class _ReadOnlyPolicy(PresetPolicy):
         return "allow" if tool_name in READ_ONLY_TOOLS else "deny"
 
 
+# --- Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md) -------------
+
+# Programs that never get a per-program session rule: they run other code or other programs.
+_NO_SESSION_RULE = frozenset(
+    {*_SHELL_INTERPRETERS, "eval", "source", ".", "exec", "xargs", "sudo", "doas", "su"}
+)
+_PRIVILEGE_PREFIXES = frozenset({"sudo", "doas", "su"})
+# Tools whose first word picks what they do: the rule covers that subcommand only.
+_SUBCOMMAND_TOOLS = frozenset(
+    {"git", "npm", "pnpm", "yarn", "bun", "npx", "uv", "uvx", "pip", "pip3", "poetry",
+     "cargo", "go", "gh", "docker", "kubectl", "brew", "make"}
+)
+# Interpreters: the rule covers one script or `-m module`, never inline code.
+_SCRIPT_INTERPRETERS = frozenset(_INTERPRETERS - _NO_SESSION_RULE)
+_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls"})
+
+
+def _has_unquoted(command: str, chars: str) -> bool:
+    """True when any of `chars` appears outside single or double quotes."""
+    in_single = in_double = escape = False
+    for ch in command:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and not in_single:
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double and ch in chars:
+            return True
+    return False
+
+
+def _session_key(tokens: list[str]) -> str | None:
+    head = tokens[0]
+    prog = Path(head).name
+    base = head if "/" in head else prog
+    if prog in _NO_SESSION_RULE:
+        return None
+    if prog == "find" and any(
+        t in _FIND_ACTIONS or t.startswith("-fprint") for t in tokens[1:]
+    ):
+        return None
+    if prog in _SCRIPT_INTERPRETERS:
+        if len(tokens) < 2:
+            return None
+        if tokens[1] == "-m" and len(tokens) > 2 and not tokens[2].startswith("-"):
+            return f"{base} -m {tokens[2]}"
+        if tokens[1].startswith("-"):
+            return None
+        return f"{base} {tokens[1]}"
+    if prog in _SUBCOMMAND_TOOLS:
+        if len(tokens) < 2 or tokens[1].startswith("-"):
+            return None
+        return f"{base} {tokens[1]}"
+    return base
+
+
+def session_command_keys(command: str) -> list[str] | None:
+    """Rule keys for "allow for this session" (`ls`, `git status`, `python -m pytest`).
+
+    `None` when the command is too complex to approve by program: redirects or here-docs,
+    `$(...)`/backticks/`<(...)`, unparseable quoting, a shell or `eval`/`xargs`/`sudo`, `find`
+    with an action that runs or deletes, or inline interpreter code.
+    """
+    if not command.strip():
+        return None
+    if _SUBST_RE.search(command) or "`" in command or _has_unquoted(command, "<>"):
+        return None
+    keys: list[str] = []
+    for part in _split_shell_segments(command):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            raw = shlex.split(part, posix=True)
+        except ValueError:
+            return None
+        tokens = _unwrap(raw)
+        if not tokens:
+            return None
+        prefix = raw[: len(raw) - len(tokens)]
+        if any(Path(t).name in _PRIVILEGE_PREFIXES for t in prefix):
+            return None
+        key = _session_key(tokens)
+        if key is None:
+            return None
+        if key not in keys:
+            keys.append(key)
+    return keys or None
+
+
+def session_rule_offer(
+    command: str, *, workspace_root: Path, home: Path | None = None
+) -> list[str] | None:
+    """Keys to offer as "Allow ... this session": only for simple, low-risk commands."""
+    keys = session_command_keys(command)
+    if keys is None:
+        return None
+    verdict = PolicyRailSecurityAnalyzer(home=home).analyze(
+        "run_command", {"command": command}, workspace_root=workspace_root
+    )
+    if verdict.hard_deny or verdict.risk is not SecurityRisk.LOW:
+        return None
+    return keys
+
+
+def session_allows_command(
+    command: str,
+    *,
+    allowed: Collection[str],
+    allow_all: bool,
+    workspace_root: Path,
+    home: Path | None = None,
+) -> bool:
+    """Whether a session approval lets `command` run without asking.
+
+    High-risk, unknown and hard-denied commands always ask. "All commands" covers the rest;
+    per-program rules cover low-risk commands whose every program was allowed.
+    """
+    if not allow_all and not allowed:
+        return False
+    verdict = PolicyRailSecurityAnalyzer(home=home).analyze(
+        "run_command", {"command": command}, workspace_root=workspace_root
+    )
+    if verdict.hard_deny or verdict.risk in (SecurityRisk.HIGH, SecurityRisk.UNKNOWN):
+        return False
+    if allow_all:
+        return True
+    if verdict.risk is not SecurityRisk.LOW:
+        return False
+    keys = session_command_keys(command)
+    return keys is not None and all(key in allowed for key in keys)
+
+
 __all__ = [
     "READ_ONLY_TOOLS",
     "AlwaysConfirm",
@@ -638,4 +779,7 @@ __all__ = [
     "SecurityAnalyzer",
     "SecurityRisk",
     "policy_for_permission_mode",
+    "session_allows_command",
+    "session_command_keys",
+    "session_rule_offer",
 ]

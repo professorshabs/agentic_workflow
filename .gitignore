@@ -21,3 +21,4 @@ build/
 # Local clarification answers (personal data) and agent worktrees stay out of git.
 answers.json
 .worktrees/
+.t3code_ref/

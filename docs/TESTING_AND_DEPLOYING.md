@@ -94,6 +94,7 @@ Things to try:
 - Ask a question about the code.
 - Ask about something in your notes, e.g. "What is JLP?". Before the answer you should see `Searched Qdrant and Obsidian first: …`, and the answer should use your notes.
 - Ask for a small change and approve or decline the diff.
+- Ask for something that needs a command, e.g. "clone https://github.com/… and copy its skill folder here". Expect a `run_command` approval, not a request to run it yourself.
 - After an answer, `/supervise`: Sonnet and Neon Medium review your question and the answer in parallel, then Sonnet merges their reviews. Expect `Asking Sonnet || Neon Medium to review the last answer`, a short list of problems, and the better answer labelled `reviewed by … · merged by Sonnet`. If Neon is out of quota, Sonnet's review is shown on its own.
 - `/supervise opus` asks only Opus (no merge step).
 - `/handoff sonnet <task>`.
@@ -445,6 +446,8 @@ The input line is `❯ ` between two thin borders, with the status line undernea
 
 | Symptom | Likely cause and fix |
 | :--- | :--- |
+| The model asks you to run a command or paste output, or says it has no access | Atlas sends it back once to use its tools (you see it call `list_files`, `read_file` or `run_command`). If it still asks, its file tools may be outside their reach: they work only in the folder you started `atlas` in. Start `atlas` in the target folder, or let it use `run_command` (you approve each command). |
+| `Note: … says it changed files, but no file was changed and no command ran` | The model claimed a change no tool made, even after being sent back. Nothing was changed: ask again, or check with `/diff`. |
 | `Qdrant auto-search skipped: …` | Qdrant isn't running at `knowledge.qdrant_url` (default `http://localhost:6333`). Obsidian is still searched. Start Qdrant, or set `knowledge.auto_context: keywords` to search only when you ask. |
 | "No supervisor could review the plan" | `claude` / `agy` not signed in, or `agy` out of quota. Check `atlas doctor`; the plan is still saved and you can build. |
 | "No supervisor could review the answer" (`/supervise`) | Same causes. Name a model that works: `/supervise opus`. |

@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,12 @@ from atlas.engine.capabilities import ModelCapabilities
 from atlas.engine.edit import EditError, FileHistoryManager, atomic_write_text, resolve_unique_edit
 from atlas.engine.escape_filter import strip_pty_queries
 from atlas.engine.middleware import is_verify_command
+from atlas.engine.policy import (
+    PolicyRailSecurityAnalyzer,
+    SecurityRisk,
+    session_allows_command,
+    session_rule_offer,
+)
 from atlas.engine.tools import coerce_and_normalize_args
 from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS, _is_sensitive_snapshot_path
@@ -43,6 +49,14 @@ from atlas.skills import readable_skill_dirs
 from atlas.verify import credential_free_env
 
 ApprovalCallback = Callable[[str, str, str], Awaitable[str]]
+RUN_COMMAND_PREVIEW_PREFIX = "$ "
+
+
+def command_from_preview(preview: str) -> str:
+    """The shell command in a `run_command` approval preview (`$ <command>`)."""
+    if preview.startswith(RUN_COMMAND_PREVIEW_PREFIX):
+        return preview[len(RUN_COMMAND_PREVIEW_PREFIX) :]
+    return preview
 # Returns: "yes" | "no" | "auto" (switch session to auto-edit)
 
 _MAX_SEARCH_CHARS = 8_000
@@ -473,6 +487,8 @@ class WorkspaceToolkit:
         agent_state: AgentToolState | None = None,
         history_dir: Path | None = None,
         include_undo: bool = False,
+        session_command_rules: Iterable[str] | None = None,
+        auto_run_commands: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.skills_cfg: dict[str, Any] = dict(skills_cfg) if skills_cfg else {}
@@ -502,6 +518,9 @@ class WorkspaceToolkit:
         self.permission_mode = permission_mode
         self.allow_shell = allow_shell
         self.approval_cb = approval_cb
+        # Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md).
+        self.session_command_rules: set[str] = set(session_command_rules or ())
+        self.auto_run_commands = auto_run_commands
         self.consult_cb = consult_cb
         self.knowledge_cfg = knowledge_cfg or KnowledgeConfig.from_dict(None)
         self.tool_error_streak = 0
@@ -510,6 +529,8 @@ class WorkspaceToolkit:
         self.files_touched: list[str] = []
         # What the Qdrant / Obsidian tools returned this turn (`/supervise` passes it on).
         self.knowledge_results: list[str] = []
+        # Shell commands that ran this turn (a command may change files Atlas can't see).
+        self.commands_run: list[str] = []
         # Declines (by the user or the permission mode) are not model failures.
         self.declined_count = 0
         # Time spent waiting on the user or on supervisors, excluded from Gemma's time limit.
@@ -630,6 +651,46 @@ class WorkspaceToolkit:
                 self.permission_mode = "auto-edit"
             return True
         return decision in ("y", "yes")
+
+    async def _confirm_command(self, cmd: str) -> bool:
+        """Approve a shell command: session approvals first, then the user.
+
+        The user may answer `session` (allow this command's programs for the session) or
+        `all` (allow every command that isn't high-risk). See
+        docs/SESSION_COMMAND_APPROVALS.md.
+        """
+        if self.permission_mode == "read-only":
+            return False
+        if session_allows_command(
+            cmd,
+            allowed=self.session_command_rules,
+            allow_all=self.auto_run_commands,
+            workspace_root=self.workspace,
+        ):
+            return True
+        if self.approval_cb is None:
+            return False
+        title = f"Run command in {self.workspace}"
+        verdict = PolicyRailSecurityAnalyzer().analyze(
+            "run_command", {"command": cmd}, workspace_root=self.workspace
+        )
+        if verdict.hard_deny or verdict.risk is SecurityRisk.HIGH:
+            reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+            title += f" (high risk: {reason})"
+        decision = str(
+            await self._wait_outside_model(
+                self.approval_cb("run_command", title, f"{RUN_COMMAND_PREVIEW_PREFIX}{cmd}")
+            )
+        ).strip().lower()
+        if decision == "all":
+            self.auto_run_commands = True
+            return True
+        if decision == "session":
+            keys = session_rule_offer(cmd, workspace_root=self.workspace)
+            if keys:
+                self.session_command_rules.update(keys)
+            return True
+        return decision in ("y", "yes", "auto")
 
     def agent_tool_schemas(
         self, *, caps: ModelCapabilities, base_count: int
@@ -822,15 +883,12 @@ class WorkspaceToolkit:
             if not cmd.strip():
                 return "Error: 'command' is required (the shell command to run)."
             timeout = int(args.get("timeout_seconds") or 60)
-            if not await self._confirm(
-                "run_command",
-                f"Run command in {self.workspace}",
-                f"$ {cmd}",
-            ):
+            if not await self._confirm_command(cmd):
                 return f"Denied: user declined command `{cmd}`."
             out = strip_pty_queries(
                 await _run_command_tool(self.workspace, cmd, timeout_seconds=timeout)
             )
+            self.commands_run.append(cmd)
             with contextlib.suppress(Exception):
                 first = out.splitlines()[0]
                 if first.startswith("exit_code=") and first != "exit_code=0":

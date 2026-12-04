@@ -35,6 +35,9 @@ class SessionMetadata(StrictModel):
     linked_runs: list[str] = Field(default_factory=list)
     harness_sessions: dict[str, str] = Field(default_factory=dict)
     active_skills: list[str] = Field(default_factory=list)
+    # Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md).
+    allowed_commands: list[str] = Field(default_factory=list)
+    auto_run_commands: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0

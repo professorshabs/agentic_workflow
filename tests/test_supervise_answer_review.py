@@ -945,3 +945,22 @@ def test_review_merger_config_validation_and_shipped_default(tmp_path):
     chat = ModelRouter(repo / "config" / "harness.yaml").chat_config()
     assert chat["review_merger"] == "sonnet"
     assert chat["supervisors"] == ["sonnet", "neon-medium"]
+
+
+async def test_select_with_a_model_name_does_not_turn_the_name_into_focus(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path)
+    _seed_exchange(sess)
+    seen: list[dict[str, Any]] = []
+
+    async def fake_review(**kw: Any) -> ReviewedAnswer:
+        seen.append(kw)
+        return _reviewed()
+
+    async def fake_pick() -> list[str]:
+        return ["sonnet", "neon-medium"]
+
+    monkeypatch.setattr(app_module, "review_answer_parallel", fake_review)
+    monkeypatch.setattr(sess, "_select_supervisor_models", fake_pick)
+    await sess.handle_slash("supervise", ["--select", "sonnet"], "--select sonnet")
+    assert seen[-1]["supervisors"] == ["sonnet", "neon-medium"]  # the picker decides
+    assert seen[-1]["focus"] == ""  # "sonnet" is a model name, not something to check

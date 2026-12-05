@@ -14,12 +14,13 @@ from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Switch chat driver (gemma, any Claude Code or AGY model, or openrouter)"),
     ("/supervise", "Supervisors review your last question + answer and write a better one "
-                   "(/supervise opus)"),
+                   "(/supervise opus; --whole-session reviews every answer; off stops)"),
     ("/supervisors", "Select active supervisor models (all Claude Code & AGY models)"),
     ("/handoff", "Hand off current task to any Claude Code or AGY model in a scratch copy"),
     ("/qdrant", "Search local Qdrant vector DB (/qdrant --collections or /qdrant <query>)"),
     ("/brain", "Search Obsidian shared brain/wiki (/brain [--wiki|--machine|--human] <query>)"),
-    ("/permissions", "Set tool approval mode (ask, auto-edit, read-only)"),
+    ("/permissions", "Approval mode (ask, auto-edit, read-only); allow PROGRAM|all|web ahead"),
+    ("/add-dir", "Let every model reach another folder (/add-dir PATH; --remove PATH)"),
     ("/local", "Inspect, restart, or stop the active local brain (LM Studio / Ollama)"),
     ("/tokens", "Show session token and API-equivalent cost summary"),
     ("/compact", "Summarize older conversation turns to free context"),
@@ -73,7 +74,8 @@ _SUPERVISOR_MODEL_CHOICES: tuple[tuple[str, str], ...] = (
 # Fixed argument choices offered after `/<command> `.
 ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
     "/permissions": (("ask", "approve each edit/command"), ("auto-edit", "edits auto, shell asks"),
-                     ("read-only", "no edits or shell")),
+                     ("read-only", "no edits or shell"),
+                     ("allow", "allow a program, all commands or web for this session")),
     "/model": (
         ("gemma", "local Gemma 4"),
         *_SUPERVISOR_MODEL_CHOICES,
@@ -85,6 +87,8 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
         ("--models", "comma-separated supervisor models for this call"),
         ("--merge-by", "model that merges the reviews (default chat.review_merger)"),
         ("--raw", "also show each supervisor's own review"),
+        ("--whole-session", "review every answer this session (/supervise off stops)"),
+        ("off", "stop session supervision"),
     ),
     "/supervisors": (
         ("reset", "restore config/harness.yaml default supervisors"),

@@ -10,12 +10,13 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from atlas.schemas import AuthMode, CostSource, WorkspaceBuildResult
 
+from .approval_bridge import ApprovalBridge, ApprovalHandler
 from .base import (
     AuthStatus,
     HarnessAdapter,
@@ -33,6 +34,8 @@ from .base import (
 
 ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
 ALLOWED_WORKSPACE_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
+# Tools that need the user's live approval (`--permission-prompt-tool`): commands and the web.
+APPROVED_TOOLS = ("Bash", "WebFetch", "WebSearch")
 ALLOWED_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 _AUTH_ERROR_MARKERS = (
@@ -156,6 +159,34 @@ async def role_isolation_args(binary: str, env: dict[str, str]) -> list[str]:
     return [SAFE_MODE_FLAG] if await _supports_safe_mode(binary, env) else []
 
 
+async def _communicate_with_pauses(
+    proc: asyncio.subprocess.Process,
+    stdin_bytes: bytes | None,
+    *,
+    timeout_seconds: float,
+    paused_seconds: Callable[[], float],
+) -> tuple[bytes, bytes]:
+    """`proc.communicate()` with a time limit that doesn't count `paused_seconds()`.
+
+    Time spent waiting for the user to approve a command must not use up Claude's time.
+    """
+    task = asyncio.ensure_future(proc.communicate(stdin_bytes))
+    started = time.monotonic()
+    try:
+        while True:
+            remaining = timeout_seconds + paused_seconds() - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait({task}, timeout=min(remaining, 5.0))
+            if done:
+                return task.result()
+    except BaseException:
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        raise
+
+
 async def _run_cli(
     args: list[str],
     *,
@@ -163,6 +194,7 @@ async def _run_cli(
     timeout_seconds: float,
     cwd: Path | None = None,
     input_text: str | None = None,
+    paused_seconds: Callable[[], float] | None = None,
 ) -> tuple[int, str, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -178,9 +210,14 @@ async def _run_cli(
         raise HarnessUnavailableError(f"Could not start Claude Code CLI: {exc}") from exc
     stdin_bytes = input_text.encode("utf-8") if input_text is not None else None
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(stdin_bytes), timeout=timeout_seconds
-        )
+        if paused_seconds is None:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(stdin_bytes), timeout=timeout_seconds
+            )
+        else:
+            stdout_b, stderr_b = await _communicate_with_pauses(
+                proc, stdin_bytes, timeout_seconds=timeout_seconds, paused_seconds=paused_seconds
+            )
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -697,8 +734,16 @@ class ClaudeCodeAdapter(HarnessAdapter):
         max_budget_usd: float | None = None,
         effort: str | None = None,
         add_dirs: list[Path] | None = None,
+        approver: ApprovalHandler | None = None,
+        allowed_tools: list[str] | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
-        """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`."""
+        """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`.
+
+        With `approver`, `Bash`, `WebFetch` and `WebSearch` may be offered: every use that
+        Claude's own rules don't allow (`allowed_tools`, its read-only command set) is sent to
+        `approver` through `--permission-prompt-tool` while Claude waits, and the time spent
+        waiting doesn't count against `timeout_seconds`.
+        """
         if effort is not None and effort not in ALLOWED_EFFORT_LEVELS:
             raise ValueError(
                 f"Unsupported Claude Code effort level '{effort}'; expected one of "
@@ -712,9 +757,14 @@ class ClaudeCodeAdapter(HarnessAdapter):
         auth_mode = _resolved_auth_mode(auth, env)
         version = await self._version(binary, env)
         selected_tools = list(tools) if tools is not None else list(ALLOWED_WORKSPACE_TOOLS)
-        disallowed = [t for t in selected_tools if t not in set(ALLOWED_WORKSPACE_TOOLS)]
+        permitted = set(ALLOWED_WORKSPACE_TOOLS) | (
+            set(APPROVED_TOOLS) if approver is not None else set()
+        )
+        disallowed = [t for t in selected_tools if t not in permitted]
         if disallowed:
             raise ValueError(f"ClaudeCodeAdapter.run_chat_turn disallowed tools: {disallowed}")
+        if allowed_tools and any(t in APPROVED_TOOLS for t in allowed_tools):
+            raise ValueError("Commands and web tools need the user's approval; don't pre-allow.")
 
         args = [
             binary,
@@ -727,6 +777,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "json",
             "--permission-mode",
             permission_mode,
+            *(["--allowedTools", ",".join(allowed_tools)] if allowed_tools else []),
             *(["--restricted"] if sandbox else []),
             "--tools",
             ",".join(selected_tools),
@@ -737,13 +788,25 @@ class ClaudeCodeAdapter(HarnessAdapter):
             args.extend(["--add-dir", str(Path(directory).expanduser().resolve())])
 
         started = time.monotonic()
-        rc, out, err = await _run_cli(
-            args,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            cwd=cwd.resolve(),
-            input_text=prompt_text,
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            paused: Callable[[], float] | None = None
+            if approver is not None:
+                bridge = await stack.enter_async_context(ApprovalBridge(approver))
+                args.extend(bridge.claude_args())
+                env = {**env, **bridge.claude_env()}
+
+                def _paused() -> float:
+                    return bridge.waiting_seconds
+
+                paused = _paused
+            rc, out, err = await _run_cli(
+                args,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                cwd=cwd.resolve(),
+                input_text=prompt_text,
+                paused_seconds=paused,
+            )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
 
         envelope = _parse_envelope(out)
@@ -771,3 +834,87 @@ class ClaudeCodeAdapter(HarnessAdapter):
             **usage,
         )
         return text.strip(), next_sid, invocation
+
+    async def run_review_task(
+        self,
+        *,
+        role: str,
+        model: str,
+        system: str,
+        user: str,
+        json_schema: dict[str, Any],
+        cwd: Path,
+        approver: ApprovalHandler,
+        add_dirs: list[Path] | None = None,
+        timeout_seconds: float = 600.0,
+        auth: str | None = None,
+        max_budget_usd: float | None = None,
+        read_only: bool = False,
+    ) -> HarnessInvocationResult:
+        """A role call (e.g. a `/supervise` reviewer) with full tools in a copy (`cwd`).
+
+        Edits land in the copy; commands and web pages go to `approver` live through
+        `--permission-prompt-tool`. `--safe-mode` would switch that MCP server off, so the
+        call is kept apart from the user's setup with `--restricted --strict-mcp-config`
+        and `--no-session-persistence` instead (docs/SUPERVISE_SESSION_DESIGN.md).
+        """
+        binary = self._find_binary()
+        if not binary:
+            raise HarnessUnavailableError("Claude Code CLI (`claude`) is not installed on PATH.")
+        env = _claude_env(auth)
+        auth_mode = _resolved_auth_mode(auth, env)
+        version = await self._version(binary, env)
+        allowed = ["Read", "Grep", "Glob"] + ([] if read_only else ["Edit", "Write"])
+        tools = allowed + ([] if read_only else ["Bash"]) + ["WebFetch", "WebSearch"]
+        prompt_text = f"SYSTEM INSTRUCTIONS:\n{system.strip()}\n\nUSER REQUEST:\n{user.strip()}"
+        args = [
+            binary,
+            "-p",
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--json-schema",
+            json.dumps(json_schema),
+            "--permission-mode",
+            "default",
+            "--allowedTools",
+            ",".join(allowed),
+            "--restricted",
+            "--tools",
+            ",".join(tools),
+            "--no-session-persistence",
+        ]
+        if max_budget_usd is not None:
+            args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
+        for directory in add_dirs or []:
+            args.extend(["--add-dir", str(Path(directory).expanduser().resolve())])
+
+        started = time.monotonic()
+        async with ApprovalBridge(approver) as bridge:
+            args.extend(bridge.claude_args(strict=True))
+            rc, out, err = await _run_cli(
+                args,
+                env={**env, **bridge.claude_env()},
+                timeout_seconds=timeout_seconds,
+                cwd=cwd.resolve(),
+                input_text=prompt_text,
+                paused_seconds=lambda: bridge.waiting_seconds,
+            )
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        envelope = _parse_envelope(out)
+        if rc != 0 or (envelope is not None and envelope.get("is_error") is True):
+            raise _claude_failure(role=role, rc=rc, stdout=out, stderr=err, auth_mode=auth_mode)
+        text, usage = _extract_claude_text_and_usage(out, auth_mode=auth_mode)
+        if not text.strip():
+            raise HarnessError(f"Claude Code returned empty output for role '{role}'.", usage=usage)
+        return HarnessInvocationResult(
+            text=text.strip(),
+            used_model=model,
+            harness=self.provider,
+            harness_version=version,
+            auth_mode=auth_mode,
+            elapsed_ms=elapsed_ms,
+            exit_code=rc,
+            **usage,
+        )

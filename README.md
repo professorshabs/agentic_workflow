@@ -55,6 +55,43 @@ What each model needs:
 | Antigravity | The `agy` CLI, signed in. |
 | OpenRouter | `OPENROUTER_API_KEY` in `.env`. Used only when you pick an OpenRouter model, or say yes when both harnesses fail. |
 
+## Set up on another computer
+
+Atlas itself installs anywhere Python 3.11+ runs, but the harnesses, the local model and the knowledge sources are per machine. On a new computer:
+
+1. **Code.** Clone and install, then link `atlas` into `~/.local/bin` as in [Install](#install):
+
+   ```bash
+   git clone https://github.com/professorshabs/agentic_workflow.git atlas
+   cd atlas
+   python3 -m venv .venv && source .venv/bin/activate
+   pip install -e ".[pdf]"        # add ",dev" to run the tests
+   cp .env.example .env           # fill in only what you use; .env never goes to git
+   ```
+
+2. **At least one model**, signed in on this machine (see the table above):
+   - **Claude Code:** install `claude`, then `claude auth login` with a Pro, Max, Team or Enterprise plan. On a machine without a browser, run `claude setup-token` on one that has one and put the token in `CLAUDE_CODE_OAUTH_TOKEN` (see `.env.example`).
+   - **Antigravity:** install the `agy` CLI, run `agy` once to sign in, and check that `agy models` works.
+   - **Gemma:** LM Studio or Ollama with Gemma 4 12B (about 8.5 GB), loaded with at least 49,152 tokens of context. 16 GB of RAM or more is safest.
+   - **OpenRouter:** `OPENROUTER_API_KEY` in `.env`.
+
+3. **Config that matches what you installed.** `config/harness.yaml` assumes all three harnesses: chat on `gemma`, supervisors and hand-off on `[sonnet, neon-medium]`. With only Claude Code, start with `atlas --model sonnet --no-local-start`, or change `chat.driver`, `chat.supervisors` and `chat.handoff`.
+
+4. **Local paths.** These settings point at folders on the original Mac; recreate them or change the settings:
+
+   | Setting | Points at | If it's missing |
+   | :--- | :--- | :--- |
+   | `skills.sources` | `~/Documents/skills`; several skills there are links into `~/Documents/brain/_backend/skills` and `~/.gemini/config/plugins` | Those chat skills aren't offered. Skills are local for now; publishing them on GitHub is on the [roadmap](ROADMAP.md). |
+   | `knowledge.qdrant_url` | Qdrant at `http://localhost:6333` (`knowledge_base`, `ee_playbooks__active`) | Each turn notes `Qdrant auto-search skipped`. Set `knowledge.auto_context: keywords` or `off`. |
+   | `knowledge.brain_path` | `~/Documents/brain/open_brain` | No Obsidian excerpts. |
+   | `skill_gen.library_dirs`, `skill_gen.output_dir` | Folders under `~/Documents` | Change them to folders that exist before `atlas generate-skill`. |
+
+5. **macOS-only parts.** The Seatbelt sandbox for commands and starting the LM Studio app are macOS-only; other systems are untested.
+
+6. **Check it:** `atlas doctor` (exits 1 if something needed is unhealthy), `atlas detect-local --ensure`, `agy models`.
+
+Nothing else needs copying: sessions (`~/.atlas/sessions`), `usage/`, `runs/` and `app/` belong to each machine.
+
 ## Use it
 
 ```bash
@@ -78,16 +115,18 @@ Switch with `/permissions` or `Shift+Tab` (which also offers "plan (next)").
 
 A command prompt also offers two session options. **Allow `ls` this session** `[s]` lets later commands made only of programs you allowed run without asking (simple, low-risk commands: no redirects, `$(...)` or shells; `git status` and `python -m pytest` count per subcommand or module). **Allow all commands (session)** `[a]` stops command prompts for the session. High-risk commands (`sudo`, force push, recursive deletes outside the folder) still ask either way. `atlas -c` keeps these approvals; `/permissions` shows them and `/permissions <mode>` clears them. See [docs/SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md).
 
-The file tools reach only the folder you started Atlas in. For anything else, such as cloning a repository, a download or another folder, the model uses `run_command`, so you approve the exact command. Simplest: start `atlas` in the folder you want changed. The model is told to do the work itself. If it stops to ask you to run a command or paste output without trying its tools, or claims a change no tool made, Atlas sends it back once, and warns you if it still claims an unmade change.
+The file tools reach the folder you started Atlas in, plus any folder you add with `/add-dir PATH` (by absolute path, with the same approvals). For anything else, such as cloning a repository or a download, the model uses `run_command`, so you approve the exact command. Simplest: start `atlas` in the folder you want changed. Gemma and OpenRouter models can also read a web page with `web_fetch` (by URL; public pages only; you approve each page, or **Allow web access (session)** `[w]`). The model is told to do the work itself. If it stops to ask you to run a command or paste output without trying its tools, or claims a change no tool made, Atlas sends it back once, and warns you if it still claims an unmade change.
 
 When the local model gets stuck, Atlas escalates:
 1. The supervisors give guidance. They run in parallel and read-only; Neon Medium merges their answers.
 2. If Gemma is still stuck, the task is handed to the hand-off models (Sonnet, then Neon Medium by default). They work in a scratch copy, and their diff is applied only after you approve it.
 3. OpenRouter is used only if you say yes.
 
-Claude Code and `agy` chat models run their own tools in a copy of the folder. Their changes come back as a diff: in `ask` mode you approve it, in `auto-edit` it applies, and in `read-only` it is discarded.
+Claude Code and `agy` chat models run their own tools in a copy of the folder (and of any `/add-dir` folders). Their changes come back as one diff: in `ask` mode you approve it, in `auto-edit` it applies, and in `read-only` it is discarded. A Claude Code model can also run commands (for example your tests: the folder's `.venv` and `node_modules` are linked into the copy) and read or search the web; each command and page shows the same approval card while Claude waits, and the session approvals apply. Headless `agy` can't ask while it works, so it gets only what you allowed for the session; allow ahead with `/permissions allow pytest`, `/permissions allow all` or `/permissions allow web`, and Atlas lists what agy skipped.
 
-For a second opinion on any answer, run `/supervise`. Your supervisors (Sonnet and Neon Medium by default) review your question and the answer in parallel, read-only, with the same Qdrant and Obsidian excerpts. Sonnet merges their reviews (`chat.review_merger`). You see a short list of what the answer got wrong or missed, then the better answer, which becomes the latest reply. `/supervise opus` asks only Opus.
+For a second opinion on any answer, run `/supervise`. Your supervisors (Sonnet and Neon Medium by default) review your question and the answer in parallel, with the same Qdrant and Obsidian excerpts. Each works in its own copy of the folder: it may change files, run commands such as the tests, and read the web, and you approve its commands and pages as they come up. After the better answer, each supervisor's changes are offered as a diff, one at a time; a diff that touches a file changed since (by you or an earlier supervisor) is skipped. Set `chat.supervise_access: read-only` for the old read-only reviews (a `read-only` session always gets them). Sonnet merges their reviews (`chat.review_merger`). You see a short list of what the answer got wrong or missed, then the better answer, which becomes the latest reply. `/supervise opus` asks only Opus. Add a focus in quotes: `/supervise opus "also verify that the feature is complete"`. If nothing has been answered yet, the text is a question: the chat model (Gemma or a cloud model) answers it first, then the supervisors review that answer.
+
+To supervise the whole session, run `/supervise opus --whole-session` (optionally with a focus). From then on, after every answer the chat model gives, Opus reviews it and writes the better answer, until `/supervise off`. The setting is saved with the session, so `atlas -c` keeps it. Each turn then takes longer: a review adds a supervisor call. See [docs/SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md).
 
 The input line is `❯` between two thin borders, with the status line (mode, model, context use) underneath. In plain terminals (`NO_COLOR`, `TERM=dumb`) it is `> `, with the mode in front, e.g. `(plan) > `.
 
@@ -112,9 +151,11 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 | `/plan <what>` | Plan to `PLAN.md`, supervisor review, one revision, then build with a picked model. |
 | `/model [name]` | Switch chat model (picker without a name): `gemma`, any Claude Code or `agy` model, or an OpenRouter id. |
 | `/supervisors [models\|reset]` | Pick the supervisor panel (any mix of Claude Code and `agy` models). |
-| `/supervise [models] [--merge-by M] [focus]` | The supervisors review your last question and the answer in parallel, list what was wrong or missing, and write a better answer that becomes the latest reply. Bare: your panel (Sonnet \|\| Neon Medium), merged by Sonnet. `/supervise opus` asks only Opus; `--merge-by` picks another merger for one call; `--raw` also shows each review. |
+| `/supervise [models] [--merge-by M] [--whole-session] [focus]` | The supervisors review your last question and the answer in parallel, list what was wrong or missing, and write a better answer that becomes the latest reply. Bare: your panel (Sonnet \|\| Neon Medium), merged by Sonnet. `/supervise opus` asks only Opus; `--merge-by` picks another merger for one call; `--raw` also shows each review. With no answer yet, the chat model answers the focus text first. `--whole-session` reviews every later answer; `/supervise off` stops. |
 | `/handoff [--select\|<model>] [task]` | Give the task to a Claude Code or `agy` model in a scratch copy; you approve the diff. |
-| `/permissions ask\|auto-edit\|read-only` | Approval mode. |
+| `/permissions [ask\|auto-edit\|read-only]` | Approval mode. Without a mode it also shows the session approvals (commands, web, added folders); setting a mode clears the approvals. |
+| `/permissions allow <program>\|all\|web` | Approve ahead for this session: one program (`pytest`, `git status`), all commands but high-risk ones, or web pages. Needed for `agy`, which can't ask. |
+| `/add-dir [path\|--remove path]` | Let every model reach another folder (Gemma by absolute path; Claude Code and `agy` in a copy). No argument lists them. |
 | `/goal [--check 'pytest -q'] <objective>` | Keep working until the checks pass. |
 | `/grill-me <topic>` | Design interview, one question at a time; saves `design.md`. |
 | `/diff`, `/rewind`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. |
@@ -146,7 +187,7 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 4. Atlas's own `config/harness.yaml`.
 
 - [`config/harness.yaml`](config/harness.yaml), the everyday profile:
-  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, theme and streaming;
+  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, theme and streaming;
   - `backends.builder` holds the local Gemma choice (LM Studio first, then Ollama; 12B only; at least 49K context);
   - `knowledge:` and `skill_gen:` are also here.
 - [`config/models.yaml`](config/models.yaml) is a pure-OpenRouter profile.
@@ -160,6 +201,12 @@ Every chat model can use two local, read-only sources (`knowledge:` in the confi
 
 **Search first.** Before any chat model answers, Atlas searches both sources for your message (filler words dropped) and sends the best matches with it; you see `Searched Qdrant and Obsidian first: …`. `knowledge.auto_context` sets this: `always` (the shipped configs), `keywords` (only when the message mentions Qdrant, Obsidian, the brain or the wiki; `true` means this) or `off`. Gemma and OpenRouter models can also call `search_qdrant`, `search_brain` and `read_brain_note` as tools for more, and `/qdrant` and `/brain` add results to your next message for any model. `/supervise` gives the supervisors the same excerpts.
 
+## Chat skills
+
+Skills are read from `skills.sources` (`~/Documents/skills`, then `.agents/skills` in the current folder). The chat model is offered the ones in both `skills.allowlist` and `skills.by_role.chat`: the study and Obsidian skills (`book-study`, `paper-study`, `docs-study`, `obsidian-*`, `json-canvas`, `defuddle`, `knap`, `fode`, `llm-evals`) and the coding skills `understanding-codebases`, `implementing-features`, `debugging-code`, `designing-frontend` and `setting-up-agentic-projects`.
+
+Name a skill in your message ("use understanding-codebases to explain this repo") to switch it on for the rest of the session; at most two are active. Gemma and OpenRouter models also see the list of offered skills with each message. Claude Code and `agy` chat models get the named skill's instructions and a disposable copy of its folder. Details: [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md#chat-skills).
+
 ## Tokens and cost
 
 `usage/ledger.jsonl` gets one line per chat session (`mode: chat`) and per skill-generator run. It counts every chat turn, supervisor and consolidator call, hand-off and plan review.
@@ -167,6 +214,8 @@ Every chat model can use two local, read-only sources (`knowledge:` in the confi
 - `cost_usd` is real billed cost.
 - `api_cost_usd` estimates what your subscription calls (Claude Code, `agy`) would cost at pay-per-token prices. It is not a charge.
 - An unknown cost is never shown as $0.
+
+On a usage-based Claude Team or Enterprise seat, every `claude` call, including each supervisor review, is billed to the organisation at API rates, so there `api_cost_usd` is an estimate of a real charge. `/supervise --whole-session` adds one review per answer; Sonnet costs less than Opus for it.
 
 See `atlas tokens --all` and `/tokens`.
 

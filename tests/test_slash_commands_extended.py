@@ -86,7 +86,7 @@ def test_command_completion_includes_new_commands(tmp_path):
 
 def test_argument_completion(tmp_path):
     comp = AtlasCompleter(tmp_path)
-    assert _complete(comp, "/permissions a") == ["ask", "auto-edit"]
+    assert _complete(comp, "/permissions a") == ["ask", "auto-edit", "allow"]
     assert _complete(comp, "/goal --") == ["--check", "--max", "--scope", "--no-changes"]
     assert "neon-medium" in _complete(comp, "/model ne")
     assert "haiku" in _complete(comp, "/supervisors ha")

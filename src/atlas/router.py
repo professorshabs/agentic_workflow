@@ -82,6 +82,9 @@ def _validate_chat_config(chat: Any) -> None:
         raise ValueError(
             "chat.review_merger must be a Claude Code or agy model name (e.g. sonnet)"
         )
+    access = chat.get("supervise_access")
+    if access is not None and access not in ("full", "read-only"):
+        raise ValueError("chat.supervise_access must be 'full' or 'read-only'")
     consolidator = chat.get("consolidator")
     if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
         raise ValueError(

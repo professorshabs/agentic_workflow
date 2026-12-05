@@ -10,10 +10,13 @@ Two kinds of supervision live here:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
 import random
 import re
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,10 +28,18 @@ from atlas.harnesses import (
     ClaudeCodeAdapter,
     HarnessInvocationResult,
 )
+from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
 from atlas.harnesses.base import snapshot_file_hashes
 from atlas.llm_utils import extract_json_object
 from atlas.schemas import StrictModel
 
+from .handoff import (
+    FolderChange,
+    FolderCopies,
+    apply_workspace_changes,
+    combined_diff,
+    copy_folders,
+)
 from .models import format_model_display, resolve_harness_model
 
 _WORD_RE = re.compile(r"[a-z0-9_]{4,}")
@@ -519,6 +530,81 @@ class ReviewedAnswer(StrictModel):
     arbiter_usage: HarnessInvocationResult | None = None
 
 
+@dataclass
+class SupervisorEdit:
+    """A full-access supervisor's copy of the folders and the changes it made there."""
+
+    name: str
+    copies: FolderCopies
+    changes: list[FolderChange] = field(default_factory=list)
+
+    @property
+    def diff_text(self) -> str:
+        return combined_diff(self.changes, headers=len(self.copies.pairs) > 1)
+
+
+DiffApproval = Callable[[str, str], Awaitable[bool]]
+
+
+async def apply_supervisor_edits(
+    edits: Sequence[SupervisorEdit],
+    *,
+    permission_mode: str,
+    approval_cb: DiffApproval | None,
+) -> list[str]:
+    """Offer each supervisor's changes in turn; skip a diff whose files changed since its copy
+    was made (by you, or by an earlier supervisor's diff). Always removes the copies.
+
+    Returns notices for the chat.
+    """
+    notices: list[str] = []
+    try:
+        for edit in edits:
+            if not edit.changes:
+                continue
+            who = format_model_display(edit.name)
+            files = ", ".join(f for c in edit.changes for f in c.files)
+            if permission_mode == "read-only":
+                notices.append(f"{who} changed {files} in its copy; read-only mode discarded it.")
+                continue
+            clashes = edit.copies.conflicts(edit.changes)
+            if clashes:
+                notices.append(
+                    f"Skipped {who}'s changes: {', '.join(clashes[:5])} changed since it started "
+                    "(your edit or another supervisor's)."
+                )
+                continue
+            if permission_mode == "auto-edit":
+                approved = True
+            elif approval_cb is not None:
+                approved = await approval_cb(f"Apply {who}'s changes?", edit.diff_text)
+            else:
+                approved = False
+            if not approved:
+                notices.append(f"{who}'s changes were declined; nothing was changed.")
+                continue
+            if edit.copies.conflicts(edit.changes):
+                notices.append(f"Skipped {who}'s changes: the files changed while you decided.")
+                continue
+            for change in edit.changes:
+                apply_workspace_changes(
+                    change.copy,
+                    change.real,
+                    created=change.created,
+                    modified=change.modified,
+                    deleted=change.deleted,
+                )
+            notices.append(f"Applied {who}'s changes: {files}.")
+    finally:
+        for edit in edits:
+            edit.copies.cleanup()
+    return notices
+
+
+async def _deny_all(request: ApprovalRequest) -> ApprovalDecision:
+    return ApprovalDecision(False, "No one can approve this here.")
+
+
 _REVIEWER_SYSTEM = """\
 You are a senior expert reviewing another AI model's answer to a user's question.
 The brief (JSON) holds: `question`; `answer`, written by `answered_by`; `focus`, what the user
@@ -536,6 +622,18 @@ It must stand on its own: never mention an earlier answer, a review, or yourself
 was right, and make it as long as the question needs and no longer.
 Respond ONLY with JSON matching the requested schema.
 """
+
+# `/supervise` with full access (docs/SUPERVISE_SESSION_DESIGN.md, Phase 2).
+_REVIEWER_SYSTEM_FULL = _REVIEWER_SYSTEM.replace(
+    "and `workspace`, a folder you may read to check facts but must not\n"
+    "change (do not create, edit or delete files or run commands that change anything).",
+    "`workspace`, a copy of the user's project folder; and `added_folders`, copies of other\n"
+    "folders the user added (real path -> copy). You may read and change files in these copies,\n"
+    "run commands (for example the tests) and read web pages. The user approves each command and\n"
+    "web page as you go, and sees your file changes as a diff to apply or not. Change files only\n"
+    "when the question is about the code or files and a change is needed; keep changes small.\n"
+    "If you changed files, say which and why in `better_answer`.",
+)
 
 _ANSWER_MERGE_SYSTEM = """\
 You merge independent reviews (reviewer_a, reviewer_b, ...) of the same answer into ONE best
@@ -587,10 +685,21 @@ async def review_answer_parallel(
     claude_adapter: ClaudeCodeAdapter | None = None,
     agy_adapter: AntigravityCLIAdapter | None = None,
     rng: random.Random | None = None,
+    access: str = "read-only",
+    approver_factory: Callable[[Path, str], ApprovalHandler] | None = None,
+    agy_settings: dict[str, Any] | None = None,
+    extra_dirs: Sequence[Path] = (),
+    edits_out: list[SupervisorEdit] | None = None,
 ) -> ReviewedAnswer | None:
-    """Ask the supervisors (read-only, in parallel) to review `answer` to `question` and write
-    a better answer; `merger` (any Claude Code or agy model, `chat.review_merger`) merges
-    several reviews into one. With no `answer`, they answer `question`.
+    """Ask the supervisors (in parallel) to review `answer` to `question` and write a better
+    answer; `merger` (any Claude Code or agy model, `chat.review_merger`) merges several reviews
+    into one. With no `answer`, they answer `question`.
+
+    `access="read-only"` reads the real folder. `access="full"` (Phase 2) gives each supervisor
+    its own copy of the folder and of `extra_dirs`, where it may edit, run commands and read
+    the web: Claude's commands and pages go to `approver_factory(copy, name)` live, agy gets
+    the session approvals as `agy_settings`. Each supervisor's changes are appended to
+    `edits_out` for `apply_supervisor_edits`; without `edits_out` they are discarded.
 
     Returns `None` when no supervisor could review.
     """
@@ -627,14 +736,74 @@ async def review_answer_parallel(
         "workspace": str(resolved_ws),
     }
     user_prompt = json.dumps(brief, indent=2)
+    full = access == "full"
+    edits: dict[str, SupervisorEdit] = {}
 
-    has_agy = any(harness == "agy" for harness, _, _ in selected)
+    has_agy = not full and any(harness == "agy" for harness, _, _ in selected)
     before_hashes = (
         snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
     )
 
-    async def _review(harness: str, model_id: str, name: str) -> ReviewerReport:
+    async def _review_with_access(
+        harness: str, model_id: str, name: str
+    ) -> HarnessInvocationResult:
+        copies = await asyncio.to_thread(copy_folders, resolved_ws, list(extra_dirs))
+        edit = SupervisorEdit(name=name, copies=copies)
+        edits[name] = edit
+        work = copies.project[1]
+        full_brief = {
+            **brief,
+            "workspace": str(work),
+            "added_folders": {str(real): str(copy) for real, copy in copies.extras},
+        }
+        prompt = json.dumps(full_brief, indent=2)
         if harness == "claude_code":
+            approver = (
+                approver_factory(work, name) if approver_factory is not None else _deny_all
+            )
+            res = await claude.run_review_task(
+                role="chat_supervisor",
+                model=model_id,
+                system=_REVIEWER_SYSTEM_FULL,
+                user=prompt,
+                json_schema=schema,
+                cwd=work,
+                approver=approver,
+                add_dirs=copies.add_dirs,
+                timeout_seconds=max(timeout_seconds, 600.0),
+                auth="subscription",
+                max_budget_usd=2.00,
+            )
+        else:
+            settings_path: Path | None = None
+            if agy_settings:
+                settings_path = copies.root / "agy-settings.json"
+                fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(agy_settings, fh)
+            res = await agy.run_structured(
+                role="chat_supervisor",
+                model=model_id,
+                system=_REVIEWER_SYSTEM_FULL,
+                user=prompt,
+                json_schema=schema,
+                timeout_seconds=max(timeout_seconds, 600.0),
+                cwd=work,
+                mode="accept-edits",
+                add_dirs=copies.add_dirs or None,
+                settings_path=settings_path,
+                allow_changes=True,
+            )
+            if settings_path is not None:
+                with contextlib.suppress(OSError):
+                    settings_path.unlink()
+        edit.changes = await asyncio.to_thread(copies.changes)
+        return res
+
+    async def _review(harness: str, model_id: str, name: str) -> ReviewerReport:
+        if full:
+            res = await _review_with_access(harness, model_id, name)
+        elif harness == "claude_code":
             res = await claude.run_structured(
                 role="chat_supervisor",
                 model=model_id,
@@ -663,9 +832,20 @@ async def review_answer_parallel(
             name=name, model=res.used_model, harness=res.harness, review=review, usage=res
         )
 
-    outcomes = await asyncio.gather(
-        *(_review(h, m, n) for h, m, n in selected), return_exceptions=True
-    )
+    try:
+        outcomes = await asyncio.gather(
+            *(_review(h, m, n) for h, m, n in selected), return_exceptions=True
+        )
+    except BaseException:
+        for edit in edits.values():
+            edit.copies.cleanup()
+        raise
+    ordered_edits = [edits[n] for _h, _m, n in selected if n in edits]
+    if edits_out is not None:
+        edits_out.extend(ordered_edits)
+    else:
+        for edit in ordered_edits:
+            edit.copies.cleanup()
 
     mutated: list[str] = []
     if has_agy:

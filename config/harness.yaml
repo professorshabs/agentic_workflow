@@ -160,6 +160,7 @@ chat:
   plan_review: true                # /plan: supervisors review PLAN.md, then one revision
   consolidator: always_neon        # Neon Medium merges answers (or on_conflict: only when they differ)
   review_merger: sonnet            # /supervise: merges the supervisors' reviews into one answer (any Claude Code / agy model)
+  supervise_access: full           # /supervise: full = each supervisor edits, runs commands and reads the web in its own copy (you approve); read-only = read the real folder only
   guidance_max_tokens: 2000
   handoff: [sonnet, neon-medium]   # any Claude Code and/or AGY models in priority order
   openrouter_fallback: ask         # ask | never

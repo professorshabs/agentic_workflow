@@ -480,13 +480,28 @@ async def test_supervise_without_an_answer(monkeypatch, tmp_path):
     assert seen == []
     assert "Nothing to review yet" in console.export_text()
 
+    # With a question and no answer yet, the chat model answers first and the supervisor
+    # reviews that answer (owner decision 2026-12-05, docs/SUPERVISE_SESSION_DESIGN.md).
+    cand = LocalModelCandidate(
+        provider="lm_studio", name="google/gemma-4-12b-qat", base_url="http://localhost:1234/v1"
+    )
+    sess.bootstrap_result = BootstrapResult(ready=True, provider="lm_studio", candidate=cand)
+
+    async def fake_gemma_turn(self: Any, **kw: Any) -> DriverTurnResult:
+        return DriverTurnResult(
+            text="Gemma's answer", driver="gemma", model="gemma", harness="local_openai"
+        )
+
+    async def no_knowledge(text: str) -> str:
+        return ""
+
+    monkeypatch.setattr(LocalGemmaDriver, "run_turn", fake_gemma_turn)
+    monkeypatch.setattr(sess, "_auto_knowledge", no_knowledge)
     await sess.handle_slash("supervise", ["opus", "what", "is", "dbt?"], "opus what is dbt?")
     assert seen[-1]["question"] == "what is dbt?"
-    assert seen[-1]["answer"] == ""
-    assert sess.history == [
-        {"role": "user", "content": "what is dbt?"},
-        {"role": "assistant", "content": "Direct answer"},
-    ]
+    assert seen[-1]["answer"] == "Gemma's answer"
+    assert sess.history[0] == {"role": "user", "content": "what is dbt?"}
+    assert sess.history[-1] == {"role": "assistant", "content": "Direct answer"}
 
 
 async def test_failed_review_leaves_the_conversation_alone(monkeypatch, tmp_path):

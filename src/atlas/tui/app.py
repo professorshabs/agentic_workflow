@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,12 @@ from atlas.engine.agent_tools import AgentToolState
 from atlas.engine.condenser import SUMMARY_ACK, SUMMARY_OPEN, summary_messages
 from atlas.engine.escape_filter import strip_pty_queries
 from atlas.engine.middleware import claims_changes
-from atlas.engine.policy import PolicyRailSecurityAnalyzer, SecurityRisk, session_rule_offer
+from atlas.engine.policy import (
+    PolicyRailSecurityAnalyzer,
+    SecurityRisk,
+    session_command_keys,
+    session_rule_offer,
+)
 from atlas.engine.sandbox import (
     SeatbeltConfig,
     cleanup_sandbox_temp,
@@ -45,6 +50,7 @@ from atlas.engine.sandbox import (
 from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
 from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
+from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.knowledge import (
     KnowledgeConfig,
     auto_knowledge_block,
@@ -112,6 +118,8 @@ from .streaming import LiveMarkdownStreamer
 from .supervisors import (
     ConsolidatedGuidance,
     ReviewedAnswer,
+    SupervisorEdit,
+    apply_supervisor_edits,
     format_guidance_for_gemma,
     format_raw_reports,
     format_review_problems,
@@ -120,7 +128,12 @@ from .supervisors import (
     review_answer_parallel,
 )
 from .tool_blocks import describe_tool_call, describe_tool_start
-from .tools import WorkspaceToolkit, command_from_preview
+from .tools import (
+    WorkspaceToolkit,
+    agy_permission_settings,
+    command_from_preview,
+    make_harness_approver,
+)
 
 
 def _extractive_history_summary(older: list[dict[str, Any]], *, max_chars: int = 1500) -> str:
@@ -431,6 +444,30 @@ def _validate_session_workspace(meta: SessionMetadata, workspace: Path) -> None:
             f"Session {meta.session_id} belongs to '{stored}', but the current folder is "
             f"'{current}'. Change to the saved folder and resume again."
         )
+
+
+# Folders `/add-dir` never adds: credentials and Claude's / agy's / Atlas's own data.
+_PROTECTED_DIR_NAMES = frozenset(
+    {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".claude", ".gemini", ".atlas",
+     ".password-store", "Keychains"}
+)
+
+
+def _added_dir_problem(path: Path, workspace: Path) -> str:
+    """Why `path` can't be added with `/add-dir` ("" when it can)."""
+    if not path.is_dir():
+        return f"{path} is not a folder."
+    home = Path.home().resolve()
+    if path == Path(path.anchor) or path == home:
+        return f"Adding {path} would expose too much; add a project folder instead."
+    if any(part in _PROTECTED_DIR_NAMES for part in path.parts):
+        return f"{path} holds credentials or app data; Atlas never adds it."
+    ws = workspace.resolve()
+    if path == ws or ws in path.parents:
+        return f"{path} is already inside the project folder."
+    if path in ws.parents:
+        return f"{path} contains the project folder; start atlas there instead."
+    return ""
 
 
 class AtlasInteractiveSession:
@@ -1070,11 +1107,98 @@ class AtlasInteractiveSession:
             parts.append("all commands (high-risk ones still ask)")
         if self.meta.allowed_commands:
             parts.append(", ".join(f"`{k}`" for k in self.meta.allowed_commands))
-        return "Commands allowed this session: " + ("; ".join(parts) if parts else "none")
+        text = "Commands allowed this session: " + ("; ".join(parts) if parts else "none")
+        web = "allowed this session" if self.meta.allow_web else "ask each time"
+        text += f"\nWeb pages: {web}"
+        if self.meta.extra_dirs:
+            text += "\nAdded folders: " + ", ".join(self.meta.extra_dirs)
+        return text
+
+    def _add_dir(self, args: list[str]) -> None:
+        """`/add-dir [PATH | --remove PATH]`: another folder every model may read and edit.
+
+        Gemma reaches it by absolute path with the usual approvals; Claude Code and agy work
+        on a copy and its changes join the turn's diff (docs/SUPERVISE_SESSION_DESIGN.md).
+        """
+        if not args:
+            if self.meta.extra_dirs:
+                self.renderer.render_notice(
+                    "Added folders: " + ", ".join(self.meta.extra_dirs)
+                    + ". Remove one with /add-dir --remove PATH."
+                )
+            else:
+                self.renderer.render_notice(
+                    "No folders added. /add-dir PATH lets every model read and edit another "
+                    "folder (with your approval)."
+                )
+            return
+        remove = args[0] in ("--remove", "remove")
+        raw = " ".join(args[1:] if remove else args).strip()
+        if not raw:
+            self.renderer.render_error("Name a folder: /add-dir PATH")
+            return
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = self.workspace / path
+        path = path.resolve()
+        if remove:
+            if str(path) not in self.meta.extra_dirs:
+                self.renderer.render_error(f"{path} is not an added folder.")
+                return
+            self.meta.extra_dirs.remove(str(path))
+            self.store.save_metadata(self.meta)
+            self.renderer.render_notice(f"Removed {path}.", style="cyan")
+            return
+        problem = _added_dir_problem(path, self.workspace)
+        if problem:
+            self.renderer.render_error(problem)
+            return
+        if str(path) not in self.meta.extra_dirs:
+            self.meta.extra_dirs.append(str(path))
+            self.store.save_metadata(self.meta)
+        self.renderer.render_notice(
+            f"Added {path}. Every model can read it and propose edits: Gemma by absolute path, "
+            "Claude Code and agy in a copy. Changes follow /permissions (a diff you approve in "
+            "ask mode).",
+            style="cyan",
+        )
+
+    def _allow_for_session(self, words: list[str]) -> None:
+        """`/permissions allow PROGRAM... | all | web`: approve ahead of time for this session.
+
+        Also how an `agy` chat model gets commands or the web: headless `agy` can't ask.
+        """
+        what = " ".join(words).strip()
+        if not what:
+            self.renderer.render_error(
+                "Say what to allow: /permissions allow pytest | allow git status | "
+                "allow all | allow web"
+            )
+            return
+        if what.lower() == "all":
+            self.meta.auto_run_commands = True
+            msg = "All commands allowed this session (high-risk ones still ask)."
+        elif what.lower() == "web":
+            self.meta.allow_web = True
+            msg = "Web pages allowed this session."
+        else:
+            keys = session_command_keys(what)
+            if keys is None:
+                self.renderer.render_error(
+                    f"Can't allow `{what}` by program (redirects, `$(...)`, shells and inline "
+                    "code are never allowed ahead of time). Name the program, e.g. "
+                    "/permissions allow pytest."
+                )
+                return
+            self._remember_session_commands(keys)
+            msg = "Allowed this session: " + ", ".join(f"`{k}`" for k in keys) + "."
+        self.store.save_metadata(self.meta)
+        self.renderer.render_notice(msg, style="cyan")
 
     async def _approval_cb(self, action: str, title: str, preview: str) -> str:
         is_edit = action in ("write_file", "edit_file")
         is_command = action == "run_command"
+        is_web = action == "web_fetch"
         # "Allow <program> this session" only for simple, low-risk commands
         # (docs/SESSION_COMMAND_APPROVALS.md).
         session_keys = (
@@ -1126,6 +1250,17 @@ class AtlasInteractiveSession:
                     if is_command
                     else []
                 ),
+                *(
+                    [
+                        PickerOption(
+                            "web",
+                            "Allow web access (session)",
+                            "don't ask again for web pages",
+                        )
+                    ]
+                    if is_web
+                    else []
+                ),
                 PickerOption("expand", "Expand full detail", "reprint full preview"),
             ]
             keys = {
@@ -1135,6 +1270,7 @@ class AtlasInteractiveSession:
                 **({"a": "auto"} if is_edit else {}),
                 **({"s": "session"} if session_keys else {}),
                 **({"a": "all"} if is_command else {}),
+                **({"w": "web"} if is_web else {}),
             }
             while True:
                 picked = await self._pick_option(
@@ -1163,6 +1299,10 @@ class AtlasInteractiveSession:
                     self.meta.auto_run_commands = True
                     self.store.save_metadata(self.meta)
                     return "all"
+                if choice == "web" and is_web:
+                    self.meta.allow_web = True
+                    self.store.save_metadata(self.meta)
+                    return "web"
                 return "yes" if choice == "yes" else "no"
 
         if is_edit:
@@ -1173,6 +1313,8 @@ class AtlasInteractiveSession:
                 options.append("[s]ession: " + ", ".join(session_keys))
             options.append("[a]ll commands (session)")
             prompt = " / ".join(options) + ": "
+        elif is_web:
+            prompt = "Allow? [y]es / [n]o / [w]eb access (session): "
         else:
             prompt = "Allow? [y]es / [n]o: "
         ans = await self._ask(prompt, default="n")
@@ -1188,6 +1330,10 @@ class AtlasInteractiveSession:
             self.meta.auto_run_commands = True
             self.store.save_metadata(self.meta)
             return "all"
+        if low in ("w", "web") and is_web:
+            self.meta.allow_web = True
+            self.store.save_metadata(self.meta)
+            return "web"
         return "yes" if low in ("y", "yes") else "no"
 
     async def _diff_approval_cb(self, title: str, diff_text: str) -> bool:
@@ -1231,14 +1377,15 @@ class AtlasInteractiveSession:
                 if focus_txt.strip():
                     self._working.update(focus_txt.strip())
 
-    def _make_toolkit(self) -> WorkspaceToolkit:
+    def _make_toolkit(self, workspace: Path | None = None) -> WorkspaceToolkit:
+        """Gemma's tools, or (with `workspace`, a harness's copy) the approvals for a harness."""
         history_dir = (
             self.store.session_dir(self.meta.session_id) / "file_history"
             if self.store.history_enabled
             else None
         )
         return WorkspaceToolkit(
-            self.workspace,
+            workspace or self.workspace,
             permission_mode=self.meta.permissions,
             allow_shell=self.meta.permissions != "read-only",
             approval_cb=self._approval_cb,
@@ -1248,7 +1395,19 @@ class AtlasInteractiveSession:
             history_dir=history_dir,
             session_command_rules=self.meta.allowed_commands,
             auto_run_commands=self.meta.auto_run_commands,
+            allow_web=self.meta.allow_web,
+            extra_roots=self.meta.extra_dirs,
         )
+
+    def _harness_approver_factory(self, model: str) -> Callable[[Path], ApprovalHandler]:
+        """Live approvals for a harness's commands and web pages, run in its copy `ws`."""
+
+        def factory(ws: Path) -> ApprovalHandler:
+            return make_harness_approver(
+                self._make_toolkit(workspace=ws), who=format_model_display(model)
+            )
+
+        return factory
 
     def _record_turn(self, user_text: str, res: DriverTurnResult) -> None:
         masked_text = self.secret_registry.mask_text(res.text)
@@ -1584,14 +1743,24 @@ class AtlasInteractiveSession:
         return note or ""
 
     async def _supervise(self, args: list[str]) -> None:
-        """`/supervise [MODELS] [--select] [--models A,B] [--merge-by M] [--raw] [FOCUS]`: the
-        supervisors review your last question and the chat model's answer in parallel and
+        """`/supervise [MODELS] [--select] [--models A,B] [--merge-by M] [--raw]
+        [--whole-session] [FOCUS]`, and `/supervise off`.
+
+        The supervisors review your last question and the chat model's answer in parallel and
         write a better answer (merged by `chat.review_merger`, default Sonnet), which becomes
-        the latest reply. With no answer yet, FOCUS is a question for them."""
+        the latest reply. With no answer yet, FOCUS is a question: the chat model answers it
+        first, then the supervisors review that answer. `--whole-session` saves the models,
+        focus and merger and reviews every later answer until `/supervise off`
+        (docs/SUPERVISE_SESSION_DESIGN.md)."""
+        if len(args) == 1 and args[0].strip().lower() in ("off", "--off"):
+            self._stop_session_supervision()
+            return
         show_raw = False
         pick_sups = False
+        whole_session = False
         override: list[str] | None = None
-        merger = str(self.router.chat_config().get("review_merger") or "sonnet").strip()
+        merger_flag = ""
+        merger = self._default_review_merger()
         rest: list[str] = []
         idx = 0
         while idx < len(args):
@@ -1600,16 +1769,25 @@ class AtlasInteractiveSession:
                 show_raw = True
             elif tok == "--select":
                 pick_sups = True
+            elif tok in ("--whole-session", "--session"):
+                whole_session = True
+            elif (
+                tok == "--"
+                and idx + 1 < len(args)
+                and args[idx + 1].strip().lower() in ("whole-session", "session")
+            ):
+                whole_session = True
+                idx += 1
             elif tok == "--models" and idx + 1 < len(args):
                 override = _split_models(args[idx + 1])
                 idx += 1
             elif tok.startswith("--models="):
                 override = _split_models(tok.split("=", 1)[1])
             elif tok == "--merge-by" and idx + 1 < len(args):
-                merger = args[idx + 1].strip()
+                merger = merger_flag = args[idx + 1].strip()
                 idx += 1
             elif tok.startswith("--merge-by="):
-                merger = tok.split("=", 1)[1].strip()
+                merger = merger_flag = tok.split("=", 1)[1].strip()
             else:
                 rest.append(tok)
             idx += 1
@@ -1643,6 +1821,10 @@ class AtlasInteractiveSession:
             self.store.save_metadata(self.meta)
 
         focus = " ".join(rest).strip()
+        sups = override if override is not None else self._active_supervisors()
+        if whole_session:
+            self._start_session_supervision(sups, focus=focus, merger=merger_flag)
+            return
         question, answer, answered_by, earlier = self._last_exchange()
         if not answer:
             if not focus:
@@ -1650,9 +1832,102 @@ class AtlasInteractiveSession:
                     "Nothing to review yet: ask a question first, or use /supervise <question>."
                 )
                 return
-            question, focus, earlier = focus, "", list(self.history)
+            # The chat model answers first; then the supervisors review its answer.
+            asked = focus
+            await self.handle_chat_turn(asked)
+            question, answer, answered_by, earlier = self._last_exchange()
+            if answer and self.meta.auto_supervise:
+                return  # session supervision already reviewed this answer
+            if answer:
+                focus = ""
+            else:
+                self.renderer.render_notice(
+                    "The chat model gave no answer; asking "
+                    f"{format_supervisors_label(sups)} directly."
+                )
+                question, focus, earlier = asked, "", list(self.history)
+        await self._review_last_answer(
+            question=question,
+            answer=answer,
+            answered_by=answered_by,
+            earlier=earlier,
+            focus=focus,
+            sups=sups,
+            merger=merger,
+            show_raw=show_raw,
+        )
 
-        sups = override if override is not None else self._active_supervisors()
+    def _default_review_merger(self) -> str:
+        return str(self.router.chat_config().get("review_merger") or "sonnet").strip()
+
+    def _start_session_supervision(self, sups: list[str], *, focus: str, merger: str) -> None:
+        """`/supervise ... --whole-session`: review every later answer (saved in the session)."""
+        if not sups:
+            self.renderer.render_error(
+                "Name a supervisor model, e.g. /supervise opus --whole-session."
+            )
+            return
+        self.meta.auto_supervise = list(sups)
+        self.meta.auto_supervise_focus = focus
+        self.meta.auto_supervise_merger = merger
+        self.store.save_metadata(self.meta)
+        label = format_supervisors_label(sups)
+        msg = f"Session supervision on: {label} will review every answer"
+        if focus:
+            msg += f", with this focus: {focus}"
+        msg += ". Turn it off with /supervise off."
+        if not self._last_exchange()[1]:
+            msg += (
+                f" Your next message goes to {format_model_display(self.meta.driver)} first, "
+                f"then to {label}."
+            )
+        self.renderer.render_notice(msg, style="cyan")
+
+    def _stop_session_supervision(self) -> None:
+        if not self.meta.auto_supervise:
+            self.renderer.render_notice("Session supervision is not on.")
+            return
+        label = format_supervisors_label(self.meta.auto_supervise)
+        self.meta.auto_supervise = []
+        self.meta.auto_supervise_focus = ""
+        self.meta.auto_supervise_merger = ""
+        self.store.save_metadata(self.meta)
+        self.renderer.render_notice(
+            f"Session supervision off: {label} no longer reviews each answer.", style="cyan"
+        )
+
+    async def _review_each_answer(self) -> None:
+        """Session supervision: review the answer the chat turn just produced."""
+        if not self.meta.auto_supervise:
+            return
+        question, answer, answered_by, earlier = self._last_exchange()
+        if not answer:
+            return
+        await self._review_last_answer(
+            question=question,
+            answer=answer,
+            answered_by=answered_by,
+            earlier=earlier,
+            focus=self.meta.auto_supervise_focus,
+            sups=list(self.meta.auto_supervise),
+            merger=self.meta.auto_supervise_merger or self._default_review_merger(),
+            show_raw=False,
+        )
+
+    async def _review_last_answer(
+        self,
+        *,
+        question: str,
+        answer: str,
+        answered_by: str,
+        earlier: list[dict[str, Any]],
+        focus: str,
+        sups: list[str],
+        merger: str,
+        show_raw: bool,
+    ) -> None:
+        """Ask `sups` to review `answer` (or answer `question` when it is empty) and record
+        the better answer as the latest reply."""
         knowledge = self._knowledge_for(answer) if answer else []
         if not knowledge:
             block = await self._auto_knowledge(f"{question}\n{focus}".strip())
@@ -1661,8 +1936,19 @@ class AtlasInteractiveSession:
 
         sup_label = format_supervisors_label(sups)
         what = "review the last answer" if answer else "answer"
-        self.renderer.render_notice(f"Asking {sup_label} to {what} (read-only)...", style="cyan")
+        # Phase 2 (docs/SUPERVISE_SESSION_DESIGN.md): supervisors work in their own copies,
+        # with commands and web pages approved live and their changes offered as diffs.
+        access = str(self.router.chat_config().get("supervise_access") or "full").strip().lower()
+        if self.meta.permissions == "read-only":
+            access = "read-only"
+        how = (
+            "(read-only)"
+            if access != "full"
+            else "(each in its own copy: you approve its commands, web pages and changes)"
+        )
+        self.renderer.render_notice(f"Asking {sup_label} to {what} {how}...", style="cyan")
         self._working.start(f"Waiting for {sup_label}...")
+        edits: list[SupervisorEdit] = []
         try:
             reviewed = await review_answer_parallel(
                 question=question,
@@ -1674,9 +1960,59 @@ class AtlasInteractiveSession:
                 workspace=self.workspace,
                 supervisors=sups,
                 merger=merger,
+                access=access,
+                approver_factory=self._supervisor_approver,
+                agy_settings=agy_permission_settings(
+                    allowed_commands=self.meta.allowed_commands,
+                    auto_run_commands=self.meta.auto_run_commands,
+                    allow_web=self.meta.allow_web,
+                ),
+                extra_dirs=[Path(d) for d in self.meta.extra_dirs],
+                edits_out=edits,
             )
+        except BaseException:
+            for edit in edits:
+                edit.copies.cleanup()
+            raise
         finally:
             self._working.stop()
+        try:
+            await self._finish_review(
+                reviewed,
+                question=question,
+                answer=answer,
+                focus=focus,
+                knowledge=knowledge,
+                show_raw=show_raw,
+            )
+            if edits:
+                for note in await apply_supervisor_edits(
+                    edits,
+                    permission_mode=self.meta.permissions,
+                    approval_cb=self._diff_approval_cb,
+                ):
+                    self.renderer.render_notice(note, style="cyan")
+        finally:
+            for edit in edits:
+                edit.copies.cleanup()
+
+    def _supervisor_approver(self, work: Path, name: str) -> ApprovalHandler:
+        """Live approvals for a full-access supervisor working in its copy `work`."""
+        return make_harness_approver(
+            self._make_toolkit(workspace=work), who=f"{format_model_display(name)} (supervisor)"
+        )
+
+    async def _finish_review(
+        self,
+        reviewed: ReviewedAnswer | None,
+        *,
+        question: str,
+        answer: str,
+        focus: str,
+        knowledge: list[str],
+        show_raw: bool,
+    ) -> None:
+        """Show the supervisors' review and record the better answer as the latest reply."""
         if reviewed is None:
             self.renderer.render_error(
                 "No supervisor could review the answer (all failed or are unavailable). "
@@ -1791,16 +2127,24 @@ class AtlasInteractiveSession:
                 state_lbl = "on" if self.store.history_enabled else "off"
                 self.renderer.render_notice(f"History is {state_lbl}.")
             return "continue"
+        if name == "add-dir":
+            self._add_dir(args)
+            return "continue"
         if name == "permissions":
-            if args and args[0] in ("ask", "auto-edit", "read-only"):
+            if args and args[0] == "allow":
+                self._allow_for_session(args[1:])
+            elif args and args[0] in ("ask", "auto-edit", "read-only"):
                 self.meta.permissions = args[0]
-                cleared = bool(self.meta.allowed_commands or self.meta.auto_run_commands)
+                cleared = bool(
+                    self.meta.allowed_commands or self.meta.auto_run_commands or self.meta.allow_web
+                )
                 self.meta.allowed_commands = []
                 self.meta.auto_run_commands = False
+                self.meta.allow_web = False
                 self.store.save_metadata(self.meta)
                 self.renderer.render_notice(
                     f"Permissions set to '{self.meta.permissions}'."
-                    + (" Session command approvals cleared." if cleared else ""),
+                    + (" Session approvals cleared." if cleared else ""),
                     style="cyan",
                 )
             else:
@@ -2641,6 +2985,13 @@ class AtlasInteractiveSession:
                     diff_approval_cb=self._diff_approval_cb,
                     active_skills=list(self.meta.active_skills),
                     skill_text=user_text,
+                    approver_factory=self._harness_approver_factory(drv),
+                    extra_dirs=[Path(d) for d in self.meta.extra_dirs],
+                    agy_settings=agy_permission_settings(
+                        allowed_commands=self.meta.allowed_commands,
+                        auto_run_commands=self.meta.auto_run_commands,
+                        allow_web=self.meta.allow_web,
+                    ),
                 )
             finally:
                 self._working.stop()
@@ -2704,6 +3055,8 @@ class AtlasInteractiveSession:
             )
         turn_knowledge.extend(toolkit.knowledge_results)
         self._last_turn_knowledge = (self.history[-1]["content"], turn_knowledge)
+        # Session supervision (`/supervise --whole-session`): review this answer now.
+        await self._review_each_answer()
         local_prov = (
             self.bootstrap_result.provider
             if self.bootstrap_result and self.bootstrap_result.ready

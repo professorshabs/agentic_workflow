@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,24 @@ def workspace_hashes(folder: Path) -> dict[str, str]:
     return snapshot_file_hashes(folder, skip_escaping_symlinks=True)
 
 
-def _copy_workspace_tree(src: Path, dst: Path) -> None:
+# Environments a copy may use to run tests (`.venv/bin/pytest`, `npm test`), linked rather
+# than copied. They are ignored by the diff, so nothing in them is ever applied back.
+LINKED_ENV_DIRS = (".venv", "venv", "node_modules")
+
+
+def _copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) -> None:
+    """Copy `src` into `dst`, leaving out ignored folders, credential files and links.
+
+    `link_env_dirs` links top-level `.venv`, `venv` and `node_modules` into the copy, so a
+    harness can run the project's tests there. Commands that write into them change the real
+    folders, so they still need the user's approval.
+    """
+    if link_env_dirs:
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in LINKED_ENV_DIRS:
+            env_dir = src / name
+            if env_dir.is_dir() and not env_dir.is_symlink() and not (dst / name).exists():
+                (dst / name).symlink_to(env_dir.resolve(), target_is_directory=True)
     for dirpath, dirnames, filenames in os.walk(src):
         rel_dir = Path(dirpath).relative_to(src)
         dirnames[:] = [
@@ -325,3 +343,104 @@ async def run_scratch_handoff(
 
 
 _UNUSED_ANY = Any
+
+
+@dataclass
+class FolderChange:
+    """What a harness changed in its copy of one folder."""
+
+    real: Path
+    copy: Path
+    diff_text: str
+    created: list[str]
+    modified: list[str]
+    deleted: list[str]
+
+    @property
+    def files(self) -> list[str]:
+        return [*self.modified, *self.created, *self.deleted]
+
+
+@dataclass
+class FolderCopies:
+    """Copies of the project (and `/add-dir` folders) for one harness run, with the file
+    hashes of the real folders when they were copied, so changes can be checked per file."""
+
+    root: Path
+    project: tuple[Path, Path]
+    extras: list[tuple[Path, Path]] = field(default_factory=list)
+    base: dict[Path, dict[str, str]] = field(default_factory=dict)
+
+    @property
+    def pairs(self) -> list[tuple[Path, Path]]:
+        return [self.project, *self.extras]
+
+    @property
+    def add_dirs(self) -> list[Path]:
+        return [copy for _real, copy in self.extras]
+
+    def changes(self) -> list[FolderChange]:
+        out: list[FolderChange] = []
+        for real, copy in self.pairs:
+            diff, created, modified, deleted = compute_workspace_diff(
+                real, copy, exclude_sensitive=True
+            )
+            if created or modified or deleted:
+                out.append(FolderChange(real, copy, diff, created, modified, deleted))
+        return out
+
+    def conflicts(self, changes: list[FolderChange]) -> list[str]:
+        """Files these changes touch that changed in the real folder since the copy."""
+        clashes: list[str] = []
+        for change in changes:
+            now = workspace_hashes(change.real)
+            before = self.base.get(change.real, {})
+            for rel in change.files:
+                if now.get(rel) != before.get(rel):
+                    clashes.append(str(change.real / rel))
+        return clashes
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def copy_folders(project: Path, extras: list[Path] | tuple[Path, ...] = ()) -> FolderCopies:
+    """Copy `project` (with its `.venv` / `node_modules` linked) and `extras` to a new private
+    temp folder."""
+    root = Path(tempfile.mkdtemp(prefix="atlas-copy-"))
+    real_project = project.resolve()
+    project_copy = root / "ws"
+    copies = FolderCopies(root=root, project=(real_project, project_copy))
+    try:
+        project_copy.mkdir(mode=0o700)
+        copies.base[real_project] = workspace_hashes(real_project)
+        _copy_workspace_tree(real_project, project_copy, link_env_dirs=True)
+        for idx, extra in enumerate(extras):
+            real = Path(extra).expanduser().resolve()
+            copy = root / f"dir{idx}-{real.name or 'root'}"
+            copy.mkdir(mode=0o700)
+            copies.base[real] = workspace_hashes(real)
+            _copy_workspace_tree(real, copy)
+            copies.extras.append((real, copy))
+    except BaseException:
+        copies.cleanup()
+        raise
+    return copies
+
+
+def combined_diff(changes: list[FolderChange], *, headers: bool) -> str:
+    """One diff for several folders (`# <folder>` above each when `headers`)."""
+    if not headers:
+        return "\n".join(c.diff_text for c in changes)
+    return "\n".join(f"# {c.real}\n{c.diff_text}" for c in changes)
+
+
+def added_folders_note(copies: FolderCopies) -> str:
+    """Prompt lines that map each added folder to its copy ("" without added folders)."""
+    if not copies.extras:
+        return ""
+    lines = [f"- {real} is at {copy}" for real, copy in copies.extras]
+    return (
+        "ADDED FOLDERS: the user also added these folders. Work on them at these copies; "
+        "your changes come back to the user as a diff.\n" + "\n".join(lines)
+    )

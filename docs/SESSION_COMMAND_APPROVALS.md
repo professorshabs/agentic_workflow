@@ -19,6 +19,10 @@ Edits already have "Auto-edit (session)"; commands had no session option.
 ## Non-goals
 - No change to file edits (`Auto-edit (session)` stays), harness chat models (Claude Code / agy
   run their own tools), `!command`, or read-only mode.
+  - Update 2026-12-05: Phase 2 of `docs/SUPERVISE_SESSION_DESIGN.md` now uses these approvals for
+    Claude Code's commands too (asked live through `--permission-prompt-tool`), passes them to
+    `agy` as `--settings` permission rules, adds a session web approval (`[w]`), and adds
+    `/permissions allow PROGRAM | all | web` to approve ahead of time.
 - No rules saved across sessions or in config.
 
 ## Rules

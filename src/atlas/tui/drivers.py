@@ -48,6 +48,7 @@ from atlas.harnesses import (
     HarnessError,
     HarnessInvocationResult,
 )
+from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.harnesses.local_openai import make_local_summarizer, run_openai_tool_loop
 from atlas.local_models import LocalModelCandidate
 from atlas.router import ModelRouter
@@ -114,10 +115,12 @@ Do the work yourself:
 _REACH_WITH_SHELL = """\
 - `read_file`, `write_file`, `edit_file` and `list_files` only reach files inside the workspace.
   For anything else, such as `git clone` of a repository, a download, or a folder outside the
-  workspace, use `run_command`: the user approves each command."""
+  workspace, use `run_command`: the user approves each command.
+- To read a web page, call `web_fetch` with its full URL (the user approves it)."""
 _REACH_NO_SHELL = """\
 - Your file tools only reach the workspace. Shell commands are off in this session (read-only),
-  so for anything else say exactly what you would run."""
+  so for anything else say exactly what you would run.
+- To read a web page, call `web_fetch` with its full URL (the user approves it)."""
 
 
 def _chat_system_prompt_and_skills(
@@ -128,14 +131,19 @@ def _chat_system_prompt_and_skills(
     active_skills: Sequence[str] | None = None,
     workspace: Path | None = None,
     model: str = "",
+    extra_dirs: Sequence[Path] = (),
 ) -> tuple[str, list[str]]:
     """Build chat driver system prompt and return updated session `active_skills`."""
     base = _GEMMA_CHAT_SYSTEM.format(shell_hint=shell_hint)
     if workspace is not None:
+        reach = _REACH_WITH_SHELL if shell_hint else _REACH_NO_SHELL
+        if extra_dirs:
+            reach += (
+                "\n- The user also added these folders. Your file tools reach them by absolute "
+                "path, with the same approvals: " + ", ".join(str(d) for d in extra_dirs)
+            )
         base += "\n" + _WORKSPACE_RULES.format(
-            model=model or "a local model",
-            workspace=workspace,
-            reach=_REACH_WITH_SHELL if shell_hint else _REACH_NO_SHELL,
+            model=model or "a local model", workspace=workspace, reach=reach
         )
     resolved = resolve_chat_skills(user_text, router.skills_config(), active_skills=active_skills)
     prompt = f"{base}\n\n{resolved.prompt}" if resolved.prompt else base
@@ -416,13 +424,16 @@ class LocalGemmaDriver:
             active_skills=active_skills,
             workspace=toolkit.workspace,
             model=f"Gemma 4 ({self.candidate.name}, local)",
+            extra_dirs=toolkit.extra_roots,
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *history,
             {"role": "user", "content": user_text},
         ]
-        tools = chat_tool_schemas(allow_shell=toolkit.allow_shell, include_consult=True)
+        tools = chat_tool_schemas(
+            allow_shell=toolkit.allow_shell, include_consult=True, include_web=True
+        )
         oracle: AskOracleTool | None = None
         if self.ask_oracle:
             claude = self.claude
@@ -769,6 +780,12 @@ class LocalGemmaDriver:
         )
 
 
+def _folders_label(labels: list[str]) -> str:
+    """'project', 'folder /x' or 'project and folder /x' for a staleness message."""
+    names = ["project" if label == "project" else f"folder {label}" for label in labels]
+    return " and ".join(names)
+
+
 class HarnessChatDriver:
     """Direct Claude Code or Antigravity CLI chat driver supporting all harness models."""
 
@@ -813,7 +830,19 @@ class HarnessChatDriver:
         diff_approval_cb: DiffApprovalFn | None = None,
         active_skills: Sequence[str] | None = None,
         skill_text: str | None = None,
+        approver_factory: Callable[[Path], ApprovalHandler] | None = None,
+        extra_dirs: Sequence[Path] = (),
+        agy_settings: dict[str, Any] | None = None,
     ) -> DriverTurnResult:
+        """One chat turn in a fresh copy of the folder; its changes come back as one diff.
+
+        `approver_factory(copy)` gives the live approval for a Claude Code model's commands
+        and web pages (docs/SUPERVISE_SESSION_DESIGN.md, Phase 2). Without it, Claude gets
+        file tools only, as before. `extra_dirs` (from `/add-dir`) are copied too, passed with
+        `--add-dir`, and their changes join the same diff. `agy_settings` (the session
+        approvals as agy permission rules) is passed to `agy` with `--settings`: headless agy
+        can't ask, and the actions it skipped are reported in the reply.
+        """
         resolved_ws = workspace.resolve()
         requested_session_ws = session_workspace.expanduser()
         if requested_session_ws.is_symlink():
@@ -849,8 +878,17 @@ class HarnessChatDriver:
             else user_text
         )
         extra_dir_kw: dict[str, Any] = {}
-
-        initial_workspace_hashes = workspace_hashes(resolved_ws)
+        dirs_root = resolved_session_ws.parent / f"{resolved_session_ws.name}-dirs"
+        agy_settings_file = resolved_session_ws.parent / f"{resolved_session_ws.name}-agy.json"
+        agy_skipped: list[str] = []
+        added = [Path(d).expanduser().resolve() for d in extra_dirs]
+        for real in [resolved_ws, *added]:
+            if dirs_root == real or real in dirs_root.parents or dirs_root in real.parents:
+                raise ValueError("Copies of added folders must be isolated from the folders.")
+        # (label, real folder, its copy, hashes before the turn); the project comes first.
+        folders: list[tuple[str, Path, Path, dict[str, str]]] = [
+            ("project", resolved_ws, resolved_session_ws, workspace_hashes(resolved_ws))
+        ]
         try:
             for private_dir in reversed(resolved_session_ws.parents[:3]):
                 if private_dir == private_dir.anchor or not str(private_dir):
@@ -861,18 +899,53 @@ class HarnessChatDriver:
             if resolved_session_ws.exists():
                 shutil.rmtree(resolved_session_ws)
             resolved_session_ws.mkdir(parents=True, mode=0o700)
-            _copy_workspace_tree(resolved_ws, resolved_session_ws)
+            _copy_workspace_tree(resolved_ws, resolved_session_ws, link_env_dirs=True)
+            add_dirs: list[Path] = []
             if skill_res.skill_dir_map or skill_copy_root.exists():
-                skill_copies = sync_skill_copies(skill_res.skill_dir_map, skill_copy_root)
-                if skill_copies:
-                    extra_dir_kw["add_dirs"] = skill_copies
-            if self.provider == "claude_code":
-                tools = (
-                    ["Read", "Grep", "Glob"]
-                    if permission_mode == "read-only"
-                    else ["Read", "Grep", "Glob", "Edit", "Write"]
+                add_dirs.extend(sync_skill_copies(skill_res.skill_dir_map, skill_copy_root))
+            if dirs_root.exists():
+                shutil.rmtree(dirs_root)
+            if added:
+                dirs_root.mkdir(parents=True, mode=0o700)
+                mapping: list[str] = []
+                for idx, real in enumerate(added):
+                    copy = dirs_root / f"{idx}-{real.name or 'root'}"
+                    copy.mkdir(mode=0o700)
+                    _copy_workspace_tree(real, copy)
+                    folders.append((str(real), real, copy, workspace_hashes(real)))
+                    add_dirs.append(copy)
+                    mapping.append(f"- {real} is at {copy}")
+                effective_prompt = (
+                    "ADDED FOLDERS: the user also added these folders. Work on them at these "
+                    "copies; your changes come back to the user as one diff.\n"
+                    + "\n".join(mapping)
+                    + "\n\n"
+                    + effective_prompt
                 )
-                perm = "plan" if permission_mode == "read-only" else "acceptEdits"
+            if add_dirs:
+                extra_dir_kw["add_dirs"] = add_dirs
+            if self.provider == "claude_code":
+                read_only = permission_mode == "read-only"
+                approver = (
+                    approver_factory(resolved_session_ws) if approver_factory is not None else None
+                )
+                allowed: list[str] | None = None
+                if approver is not None:
+                    # Edits land in the copy and come back as one diff; commands and web
+                    # pages go to the user live (`--permission-prompt-tool`).
+                    allowed = ["Read", "Grep", "Glob"] + ([] if read_only else ["Edit", "Write"])
+                    tools = allowed + ([] if read_only else ["Bash"]) + ["WebFetch", "WebSearch"]
+                    perm = "default"
+                else:
+                    tools = (
+                        ["Read", "Grep", "Glob"]
+                        if read_only
+                        else ["Read", "Grep", "Glob", "Edit", "Write"]
+                    )
+                    perm = "plan" if read_only else "acceptEdits"
+                approval_kw: dict[str, Any] = (
+                    {"approver": approver, "allowed_tools": allowed} if approver else {}
+                )
                 text, next_sid, inv = await self.claude.run_chat_turn(
                     model=self.model,
                     prompt_text=effective_prompt,
@@ -882,10 +955,19 @@ class HarnessChatDriver:
                     permission_mode=perm,
                     sandbox=True,
                     auth="subscription",
+                    **approval_kw,
                     **extra_dir_kw,
                 )
             else:
                 mode = "plan" if permission_mode == "read-only" else "accept-edits"
+                settings_kw: dict[str, Any] = {}
+                if agy_settings:
+                    fd = os.open(
+                        agy_settings_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                    )
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(agy_settings, fh)
+                    settings_kw["settings_path"] = agy_settings_file
                 text, next_sid, inv = await self.agy.run_chat_turn(
                     model=self.model,
                     prompt_text=effective_prompt,
@@ -893,27 +975,50 @@ class HarnessChatDriver:
                     conversation_id=harness_session_id,
                     mode=mode,
                     sandbox=True,
+                    skipped=agy_skipped,
+                    **settings_kw,
                     **extra_dir_kw,
                 )
 
             status_text = text.strip()
             diff_text = ""
-            if workspace_hashes(resolved_ws) != initial_workspace_hashes:
+            if agy_skipped:
                 status_text += (
-                    "\n\nThe project changed while the harness was working; "
+                    "\n\nagy skipped actions that need your approval (headless agy can't ask): "
+                    + "; ".join(agy_skipped)
+                    + ". Allow them ahead with /permissions allow PROGRAM | all | web, "
+                    "then ask again."
+                )
+
+            def _stale() -> list[str]:
+                return [
+                    label for label, real, _copy, base in folders
+                    if workspace_hashes(real) != base
+                ]
+
+            if stale := _stale():
+                status_text += (
+                    f"\n\nThe {_folders_label(stale)} changed while the harness was working; "
                     "its diff was not applied. Review and retry."
                 )
             else:
-                diff_text, created, modified, deleted = compute_workspace_diff(
-                    resolved_ws, resolved_session_ws, exclude_sensitive=True
-                )
-                changed = bool(created or modified or deleted)
-                if changed and permission_mode == "read-only":
+                changes: list[tuple[str, Path, Path, str, list[str], list[str], list[str]]] = []
+                for label, real, copy, _base in folders:
+                    fdiff, created, modified, deleted = compute_workspace_diff(
+                        real, copy, exclude_sensitive=True
+                    )
+                    if created or modified or deleted:
+                        changes.append((label, real, copy, fdiff, created, modified, deleted))
+                if len(folders) > 1:
+                    diff_text = "\n".join(f"# {c[1]}\n{c[3]}" for c in changes)
+                elif changes:
+                    diff_text = changes[0][3]
+                if changes and permission_mode == "read-only":
                     status_text += (
                         "\n\nThe harness changed its isolated copy; "
                         "read-only mode discarded those changes."
                     )
-                elif changed:
+                elif changes:
                     if permission_mode == "auto-edit":
                         keep = True
                     elif permission_mode == "ask" and diff_approval_cb is not None:
@@ -927,19 +1032,16 @@ class HarnessChatDriver:
                         status_text += (
                             "\n\nChanges were declined and the project folder was left unchanged."
                         )
-                    elif workspace_hashes(resolved_ws) != initial_workspace_hashes:
+                    elif stale := _stale():
                         status_text += (
-                            "\n\nThe project changed while awaiting approval; "
+                            f"\n\nThe {_folders_label(stale)} changed while awaiting approval; "
                             "its diff was not applied. Review and retry."
                         )
                     else:
-                        apply_workspace_changes(
-                            resolved_session_ws,
-                            resolved_ws,
-                            created=created,
-                            modified=modified,
-                            deleted=deleted,
-                        )
+                        for _label, real, copy, _d, created, modified, deleted in changes:
+                            apply_workspace_changes(
+                                copy, real, created=created, modified=modified, deleted=deleted
+                            )
 
             api_cost, _ = api_equivalent_cost(inv.model_dump(mode="json"), self.router.pricing())
             return DriverTurnResult(
@@ -972,6 +1074,10 @@ class HarnessChatDriver:
                 os.chmod(resolved_session_ws, 0o700)
             except OSError:
                 pass
+            if not dirs_root.is_symlink():
+                shutil.rmtree(dirs_root, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                agy_settings_file.unlink()
 
 
 class OpenRouterChatDriver:
@@ -1010,13 +1116,16 @@ class OpenRouterChatDriver:
             active_skills=active_skills,
             workspace=toolkit.workspace,
             model=f"{self.model} (OpenRouter)",
+            extra_dirs=toolkit.extra_roots,
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *history,
             {"role": "user", "content": user_text},
         ]
-        tools = chat_tool_schemas(allow_shell=toolkit.allow_shell, include_consult=False)
+        tools = chat_tool_schemas(
+            allow_shell=toolkit.allow_shell, include_consult=False, include_web=True
+        )
 
         caps = resolve_model_capabilities(self.model)
         tools = [*tools, *toolkit.agent_tool_schemas(caps=caps, base_count=len(tools))]

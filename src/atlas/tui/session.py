@@ -38,6 +38,14 @@ class SessionMetadata(StrictModel):
     # Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md).
     allowed_commands: list[str] = Field(default_factory=list)
     auto_run_commands: bool = False
+    # Session approval for web pages (docs/SUPERVISE_SESSION_DESIGN.md, Phase 2).
+    allow_web: bool = False
+    # Folders added with `/add-dir`, reachable by every model (copied, diff approved).
+    extra_dirs: list[str] = Field(default_factory=list)
+    # Session supervision (docs/SUPERVISE_SESSION_DESIGN.md): models, focus, merger.
+    auto_supervise: list[str] = Field(default_factory=list)
+    auto_supervise_focus: str = ""
+    auto_supervise_merger: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0

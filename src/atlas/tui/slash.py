@@ -31,6 +31,8 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "artifact",
         # Tier 1 TUI upgrades
         "edit-prompt", "multiline", "expand", "copy", "export", "theme", "jobs", "stream",
+        # Phase 2 access (docs/SUPERVISE_SESSION_DESIGN.md)
+        "add-dir",
     }
 )
 

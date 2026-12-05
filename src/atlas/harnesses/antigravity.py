@@ -326,6 +326,27 @@ def _agy_failure(
     )
 
 
+# How headless `agy` reports an action it skipped because it couldn't ask (wording varies by
+# version; e.g. "a tool required the "command" permission that headless mode cannot prompt
+# for, so it was auto-denied").
+_SKIP_MARKERS = re.compile(
+    r"auto[- ]?denied|soft[- ]?denied|cannot prompt|can't prompt|denied by permission",
+    re.IGNORECASE,
+)
+
+
+def agy_skipped_actions(stderr: str, *, limit: int = 5) -> list[str]:
+    """Lines of `agy` output saying an action was skipped for lack of an approval."""
+    found: list[str] = []
+    for line in stderr.splitlines():
+        text = line.strip()
+        if text and _SKIP_MARKERS.search(text) and text[:200] not in found:
+            found.append(text[:200])
+            if len(found) >= limit:
+                break
+    return found
+
+
 def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[str, Any]]:
     raw = stdout.strip()
     if not raw:
@@ -657,7 +678,11 @@ class AntigravityCLIAdapter(HarnessAdapter):
         conversation_id: str | None = None,
         add_dirs: list[Path] | None = None,
         settings_path: Path | None = None,
+        allow_changes: bool = False,
     ) -> HarnessInvocationResult:
+        """One structured (JSON) role call. Read-only unless `allow_changes`: then `cwd` is a
+        copy the model may edit (with `mode="accept-edits"`), e.g. a `/supervise` reviewer
+        with full access whose changes come back as a diff."""
         del max_budget_usd
         binary = self._find_binary()
         if not binary:
@@ -670,6 +695,11 @@ class AntigravityCLIAdapter(HarnessAdapter):
             "JSON object. Do NOT call any tools, read or write files, run shell commands, "
             "search the web, or spawn subagents.\n\n"
             if cwd is None
+            else (
+                "EXECUTION CONSTRAINT: Work only inside the given folders. Finish by returning "
+                "ONLY the requested JSON object.\n\n"
+            )
+            if allow_changes
             else (
                 "EXECUTION CONSTRAINT: You are in strictly read-only review mode. Do NOT "
                 "create, edit, or delete files, run mutating commands, or spawn subagents; "
@@ -756,11 +786,14 @@ class AntigravityCLIAdapter(HarnessAdapter):
         add_dirs: list[Path] | None = None,
         settings_path: Path | None = None,
         stream_json: bool = False,
+        skipped: list[str] | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `agy -p`, preserving `--conversation`.
 
         `stream_json=True` asks for NDJSON events (`--output-format stream-json`) when the
         installed `agy` lists it, and still parses a plain JSON reply if it does not.
+        Headless `agy` can't ask for approval: actions no allow rule covers are skipped
+        ("soft-denied"). Lines that report such a skip are added to `skipped`.
         """
         binary = self._find_binary()
         if not binary:
@@ -793,6 +826,8 @@ class AntigravityCLIAdapter(HarnessAdapter):
             args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
         )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        if skipped is not None:
+            skipped.extend(agy_skipped_actions(err))
         if rc != 0:
             raise _agy_failure(role="chat_driver", rc=rc, stdout=out, stderr=err)
 

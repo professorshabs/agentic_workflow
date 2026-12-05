@@ -15,6 +15,8 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from atlas.engine.agent_tools import AgentToolState, agent_tool_schemas, select_agent_tools
 from atlas.engine.capabilities import ModelCapabilities
 from atlas.engine.edit import EditError, FileHistoryManager, atomic_write_text, resolve_unique_edit
@@ -28,6 +30,7 @@ from atlas.engine.policy import (
 )
 from atlas.engine.tools import coerce_and_normalize_args
 from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
+from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS, _is_sensitive_snapshot_path
 from atlas.harnesses.local_openai import (
     _list_files_tool,
@@ -47,6 +50,7 @@ from atlas.knowledge import (
 )
 from atlas.skills import readable_skill_dirs
 from atlas.verify import credential_free_env
+from atlas.webfetch import WebFetchError, fetch_web_text
 
 ApprovalCallback = Callable[[str, str, str], Awaitable[str]]
 RUN_COMMAND_PREVIEW_PREFIX = "$ "
@@ -233,8 +237,30 @@ KNOWLEDGE_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 
+WEB_FETCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "web_fetch",
+        "description": (
+            "Read a public web page by URL (http or https) and return its text. The user "
+            "approves each page (or all pages this session). There is no web search: you need "
+            "the URL."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "Full http(s) URL."}},
+            "required": ["url"],
+        },
+    },
+}
+
+
 def chat_tool_schemas(
-    *, allow_shell: bool = True, include_consult: bool = True, include_undo: bool = False
+    *,
+    allow_shell: bool = True,
+    include_consult: bool = True,
+    include_undo: bool = False,
+    include_web: bool = False,
 ) -> list[dict[str, Any]]:
     """OpenAI-compatible tool definitions exposed to DIY chat drivers."""
     tools: list[dict[str, Any]] = [
@@ -352,6 +378,8 @@ def chat_tool_schemas(
                 },
             }
         )
+    if include_web:
+        tools.append(WEB_FETCH_TOOL)
     if include_consult:
         tools.append(
             {
@@ -489,8 +517,13 @@ class WorkspaceToolkit:
         include_undo: bool = False,
         session_command_rules: Iterable[str] | None = None,
         auto_run_commands: bool = False,
+        allow_web: bool = False,
+        extra_roots: Iterable[Path | str] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
+        # Folders added with `/add-dir`: reached by absolute path, same approvals as the
+        # workspace (docs/SUPERVISE_SESSION_DESIGN.md, Phase 2).
+        self.extra_roots: list[Path] = [Path(p).expanduser().resolve() for p in extra_roots or ()]
         self.skills_cfg: dict[str, Any] = dict(skills_cfg) if skills_cfg else {}
         # Live plan tools (`update_steps`, `update_focus`, `task_tracker`, `think`).
         self.agent_state = agent_state
@@ -511,7 +544,9 @@ class WorkspaceToolkit:
         self.output_max_chars = output_max_chars
         self._schemas = {
             t["function"]["name"]: t["function"].get("parameters") or {}
-            for t in chat_tool_schemas(allow_shell=True, include_consult=True, include_undo=True)
+            for t in chat_tool_schemas(
+                allow_shell=True, include_consult=True, include_undo=True, include_web=True
+            )
         }
         # Set by a successful write/edit to code, cleared by a passing test/lint command.
         self.mutated_since_last_verify = False
@@ -521,6 +556,8 @@ class WorkspaceToolkit:
         # Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md).
         self.session_command_rules: set[str] = set(session_command_rules or ())
         self.auto_run_commands = auto_run_commands
+        # Session approval for web pages (`web_fetch`, Claude's WebFetch / WebSearch).
+        self.allow_web = allow_web
         self.consult_cb = consult_cb
         self.knowledge_cfg = knowledge_cfg or KnowledgeConfig.from_dict(None)
         self.tool_error_streak = 0
@@ -536,6 +573,22 @@ class WorkspaceToolkit:
         # Time spent waiting on the user or on supervisors, excluded from Gemma's time limit.
         self.waiting_seconds = 0.0
         self._waiting_since: float | None = None
+
+    def _root_for(self, raw_path: str) -> tuple[Path, str]:
+        """The folder a tool path belongs to: an added folder for an absolute path inside one,
+        else the workspace. Paths are checked against that folder by the tools themselves."""
+        text = (raw_path or "").strip()
+        if text.startswith("~"):
+            text = str(Path(text).expanduser())
+        if text and os.path.isabs(text):
+            logical = Path(os.path.normpath(text))
+            for root in self.extra_roots:
+                if logical == root or root in logical.parents:
+                    return root, text
+        return self.workspace, raw_path
+
+    def _label(self, root: Path, rel_posix: str) -> str:
+        return rel_posix if root == self.workspace else str(root / rel_posix)
 
     def _read_skill_file(
         self,
@@ -652,7 +705,25 @@ class WorkspaceToolkit:
             return True
         return decision in ("y", "yes")
 
-    async def _confirm_command(self, cmd: str) -> bool:
+    async def confirm_web(self, title: str, target: str) -> bool:
+        """Approve reading a web page or a web search: the session approval, then the user.
+
+        The user may answer `web` to allow web access for the rest of the session. Reading
+        the web changes nothing, so this works in every permission mode.
+        """
+        if self.allow_web:
+            return True
+        if self.approval_cb is None:
+            return False
+        decision = str(
+            await self._wait_outside_model(self.approval_cb("web_fetch", title, target))
+        ).strip().lower()
+        if decision == "web":
+            self.allow_web = True
+            return True
+        return decision in ("y", "yes")
+
+    async def _confirm_command(self, cmd: str, *, title: str | None = None) -> bool:
         """Approve a shell command: session approvals first, then the user.
 
         The user may answer `session` (allow this command's programs for the session) or
@@ -670,7 +741,7 @@ class WorkspaceToolkit:
             return True
         if self.approval_cb is None:
             return False
-        title = f"Run command in {self.workspace}"
+        title = title or f"Run command in {self.workspace}"
         verdict = PolicyRailSecurityAnalyzer().analyze(
             "run_command", {"command": cmd}, workspace_root=self.workspace
         )
@@ -756,18 +827,18 @@ class WorkspaceToolkit:
         if self.agent_state is not None and self.agent_state.handles(name):
             return await self.agent_state.dispatch(name, args)
         if name == "list_files":
-            return _list_files_tool(self.workspace, str(args.get("path") or "."))
+            root, path_arg = self._root_for(str(args.get("path") or "."))
+            return _list_files_tool(root, path_arg)
         if name == "glob_files":
             return maybe_truncate(
                 glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*")),
                 max_chars=self.output_max_chars,
             )
         if name == "grep_search":
+            grep_root, grep_path = self._root_for(str(args.get("path") or "."))
             return maybe_truncate(
                 await grep_search_workspace(
-                    self.workspace,
-                    str(args.get("pattern") or ""),
-                    path=str(args.get("path") or "."),
+                    grep_root, str(args.get("pattern") or ""), path=grep_path
                 ),
                 max_chars=self.output_max_chars,
             )
@@ -779,9 +850,10 @@ class WorkspaceToolkit:
                     start_line=int(args.get("start_line") or 1),
                     end_line=int(args.get("end_line") or 500),
                 )
-            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path)
+            root, raw_path = self._root_for(raw_path)
+            target, rel_posix = _resolve_workspace_path(root, raw_path)
             try:
-                sensitive_rel = target.resolve().relative_to(self.workspace.resolve())
+                sensitive_rel = target.resolve().relative_to(root)
             except ValueError:
                 return "Error: read target escapes workspace directory."
             if _is_sensitive_snapshot_path(sensitive_rel):
@@ -795,7 +867,7 @@ class WorkspaceToolkit:
                         "is blocked by default."
                     )
             return _read_file_tool(
-                self.workspace,
+                root,
                 raw_path,
                 start_line=int(args.get("start_line") or 1),
                 end_line=int(args.get("end_line") or 500),
@@ -809,18 +881,20 @@ class WorkspaceToolkit:
             content = args.get("content", "")
             if not isinstance(content, str):
                 return "Error: 'content' must be a string."
-            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            root, raw_path = self._root_for(raw_path)
+            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
+            label = self._label(root, rel_posix)
             old_text = (
                 target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
             )
-            diff = _unified_diff(rel_posix, old_text, content)
-            if not await self._confirm("write_file", f"Write {rel_posix}", diff):
-                return f"Denied: user declined write to '{rel_posix}'."
+            diff = _unified_diff(label, old_text, content)
+            if not await self._confirm("write_file", f"Write {label}", diff):
+                return f"Denied: user declined write to '{label}'."
             if self.history_manager is not None and target.is_file():
                 with contextlib.suppress(OSError):
                     self.history_manager.record(target, old_text)
-            res = _write_file_tool(self.workspace, raw_path, content)
-            self._note_mutation(rel_posix)
+            res = _write_file_tool(root, raw_path, content)
+            self._note_mutation(label)
             return res
         if name == "edit_file":
             raw_path = str(args.get("path") or "")
@@ -832,35 +906,38 @@ class WorkspaceToolkit:
             new_text = args.get("new_text", "")
             if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
                 return "Error: 'old_text' must be non-empty string and 'new_text' a string."
-            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            root, raw_path = self._root_for(raw_path)
+            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
+            label = self._label(root, rel_posix)
             if not target.is_file():
-                return f"Error: file not found: {rel_posix}"
+                return f"Error: file not found: {label}"
             original = target.read_text(encoding="utf-8", errors="replace")
             try:
                 resolution = resolve_unique_edit(original, old_text, new_text)
             except EditError as exc:
-                return f"Error: {exc} (in {rel_posix}). Read the file to verify the exact text."
+                return f"Error: {exc} (in {label}). Read the file to verify the exact text."
             # The preview and the write use the same resolved content, so what the user
             # approves is exactly what lands on disk.
-            diff = _unified_diff(rel_posix, original, resolution.new_content)
-            if not await self._confirm("edit_file", f"Edit {rel_posix}", diff):
-                return f"Denied: user declined edit to '{rel_posix}'."
+            diff = _unified_diff(label, original, resolution.new_content)
+            if not await self._confirm("edit_file", f"Edit {label}", diff):
+                return f"Denied: user declined edit to '{label}'."
             if self.history_manager is not None:
                 with contextlib.suppress(OSError):
                     self.history_manager.record(target, original)
             atomic_write_text(target, resolution.new_content)
-            self._note_mutation(rel_posix)
+            self._note_mutation(label)
             size = len(resolution.new_content.encode("utf-8"))
             stage = resolution.stage.value
             fuzzy = "" if stage == "exact" else f", matched {stage}"
-            return f"Edited {rel_posix} ({size} bytes{fuzzy})."
+            return f"Edited {label} ({size} bytes{fuzzy})."
         if name == "undo_edit":
             if self.permission_mode == "read-only":
                 return "Denied: session is in read-only permission mode."
             if self.history_manager is None:
                 return "Error: undo_edit is not enabled in this session."
-            raw_path = str(args.get("path") or "")
-            target, rel_posix = _resolve_workspace_path(self.workspace, raw_path, for_write=True)
+            root, raw_path = self._root_for(str(args.get("path") or ""))
+            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
+            rel_posix = self._label(root, rel_posix)
             try:
                 prev = self.history_manager.undo(target)
             except EditError as exc:
@@ -903,6 +980,20 @@ class WorkspaceToolkit:
             # instructions), so it is clipped and marked as untrusted data.
             return wrap_untrusted_tool_result(
                 maybe_truncate(out, max_chars=self.output_max_chars), source="run_command"
+            )
+        if name == "web_fetch":
+            url = str(args.get("url") or "").strip()
+            if not url:
+                return "Error: 'url' is required (a full http or https URL)."
+            if not await self.confirm_web("Read a web page", url):
+                return f"Denied: user declined web access to {url}."
+            try:
+                page = await fetch_web_text(url)
+            except (WebFetchError, httpx.HTTPError) as exc:
+                return f"Error: could not read {url}: {exc}"
+            # Pages can contain anything, including text that looks like instructions.
+            return wrap_untrusted_tool_result(
+                maybe_truncate(page, max_chars=self.output_max_chars), source="web_fetch"
             )
         if name == "consult_supervisors":
             if self.consult_cb is None:
@@ -962,3 +1053,88 @@ class WorkspaceToolkit:
             except ValueError as exc:
                 return f"Error: {exc}"
         return f"Error: unknown tool '{name}'."
+
+
+def make_harness_approver(toolkit: WorkspaceToolkit, *, who: str) -> ApprovalHandler:
+    """Answer a Claude Code tool use with Atlas's approvals (docs/SUPERVISE_SESSION_DESIGN.md).
+
+    `toolkit.workspace` is the harness's copy of the folder, where its commands run. Commands
+    follow the permission mode, the policy rail and the session approvals; web pages follow the
+    session's web approval. Anything else is refused.
+    """
+
+    async def approve(request: ApprovalRequest) -> ApprovalDecision:
+        tool = request.tool_name
+        data = request.input
+        if tool == "Bash":
+            cmd = str(data.get("command") or "").strip()
+            if not cmd:
+                return ApprovalDecision(False, "Empty command.")
+            if toolkit.permission_mode == "read-only":
+                return ApprovalDecision(
+                    False, "The user's session is read-only: commands are off."
+                )
+            verdict = PolicyRailSecurityAnalyzer().analyze(
+                "run_command", {"command": cmd}, workspace_root=toolkit.workspace
+            )
+            if verdict.hard_deny:
+                reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+                return ApprovalDecision(False, f"Atlas never runs this command ({reason}).")
+            ok = await toolkit._confirm_command(
+                cmd, title=f"{who} wants to run a command in its copy of the folder"
+            )
+            if ok:
+                toolkit.commands_run.append(cmd)
+                return ApprovalDecision(True)
+            return ApprovalDecision(False, f"The user declined the command `{cmd}`.")
+        if tool in ("WebFetch", "WebSearch"):
+            if tool == "WebFetch":
+                target = str(data.get("url") or "")
+                title = f"{who} wants to read a web page"
+            else:
+                target = f"search: {data.get('query') or ''}"
+                title = f"{who} wants to search the web"
+            if await toolkit.confirm_web(title, target):
+                return ApprovalDecision(True)
+            return ApprovalDecision(False, "The user declined web access for this.")
+        return ApprovalDecision(False, f"Atlas does not allow the {tool or 'unknown'} tool here.")
+
+    return approve
+
+
+# High-risk commands that "all commands" never covers. Headless `agy` can't ask, so for agy they
+# become deny rules (agy matches a rule as a command prefix).
+AGY_HIGH_RISK_PREFIXES = (
+    "sudo",
+    "doas",
+    "rm -rf",
+    "rm -fr",
+    "rm -r",
+    "git push --force",
+    "git push -f",
+    "git reset --hard",
+    "git clean",
+)
+
+
+def agy_permission_settings(
+    *, allowed_commands: Iterable[str], auto_run_commands: bool, allow_web: bool
+) -> dict[str, Any] | None:
+    """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`).
+
+    Headless `agy` can't ask while it runs, so what the user allowed for the session is
+    allowed up front and everything else is skipped. `None` when nothing is allowed.
+    """
+    allow = [f"command({key})" for key in allowed_commands]
+    deny: list[str] = []
+    if auto_run_commands:
+        allow.append("command(*)")
+        deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
+    if allow_web:
+        allow.append("read_url(*)")
+    if not allow:
+        return None
+    perms: dict[str, Any] = {"allow": allow}
+    if deny:
+        perms["deny"] = deny
+    return {"permissions": perms}

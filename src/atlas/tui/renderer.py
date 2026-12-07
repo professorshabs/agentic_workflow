@@ -22,6 +22,7 @@ from atlas import __version__
 
 from .branding import BrandIdentity, TUITheme, resolve_theme
 from .session import SessionMetadata
+from .usage import QuotaWindow, format_usage_bar
 
 _TOOL_LABELS: dict[str, str] = {
     "search_brain": "brain search",
@@ -236,6 +237,74 @@ def _friendly_activity_label(raw_label: str, kind: str) -> str:
 def _friendly_finish_reason(reason: str) -> str:
     norm = (reason or "stop").strip()
     return _FINISH_LABELS.get(norm, norm)
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _strip_diff_path(raw_path: str) -> str:
+    header = raw_path.strip().split("\t", 1)[0]
+    if header.startswith(("a/", "b/")):
+        return header[2:]
+    return header
+
+
+def summarize_unified_diff(diff_text: str) -> list[tuple[str, int, int]]:
+    """Return `[(path, additions, deletions), ...]` parsed from a unified diff."""
+    stats: list[tuple[str, int, int]] = []
+    cur_path: str | None = None
+    prev_minus_path: str | None = None
+    adds = 0
+    dels = 0
+    rem_old = 0
+    rem_new = 0
+
+    def _flush() -> None:
+        if cur_path is not None:
+            stats.append((cur_path, adds, dels))
+
+    for raw in diff_text.splitlines():
+        if rem_old > 0 or rem_new > 0:
+            if raw.startswith("\\"):
+                continue
+            if raw.startswith("+"):
+                adds += 1
+                rem_new = max(0, rem_new - 1)
+            elif raw.startswith("-"):
+                dels += 1
+                rem_old = max(0, rem_old - 1)
+            else:
+                rem_old = max(0, rem_old - 1)
+                rem_new = max(0, rem_new - 1)
+            continue
+
+        m = _HUNK_HEADER_RE.match(raw)
+        if m:
+            rem_old = int(m.group(2)) if m.group(2) is not None else 1
+            rem_new = int(m.group(4)) if m.group(4) is not None else 1
+            continue
+        if raw.startswith("--- "):
+            minus_path = _strip_diff_path(raw[4:])
+            prev_minus_path = None if minus_path == "/dev/null" else minus_path
+            continue
+        if raw.startswith("+++ "):
+            _flush()
+            header = _strip_diff_path(raw[4:])
+            if header == "/dev/null" and prev_minus_path:
+                cur_path = prev_minus_path
+            else:
+                cur_path = header
+            prev_minus_path = None
+            adds = 0
+            dels = 0
+            continue
+        if cur_path is not None:
+            if raw.startswith("+"):
+                adds += 1
+            elif raw.startswith("-"):
+                dels += 1
+    _flush()
+    return stats
 
 
 class TUIRenderer:
@@ -641,14 +710,38 @@ class TUIRenderer:
             return
         self.console.print(self.build_markdown_renderable(cleaned))
 
-    def render_diff(self, diff_text: str, *, title: str = "Proposed changes") -> None:
+    def render_diff(
+        self,
+        diff_text: str,
+        *,
+        title: str = "Proposed changes",
+        max_inline_lines: int = 80,
+    ) -> None:
         if not diff_text.strip():
             style = "none" if self._is_plain() else "dim"
             self.console.print(Text(f"(no file changes for {title})", style=style))
             return
         plain = self._is_plain()
+        stats = summarize_unified_diff(diff_text)
+        if stats:
+            total_add = sum(a for _, a, _ in stats)
+            total_del = sum(d for _, _, d in stats)
+            noun = "file" if len(stats) == 1 else "files"
+            summary = Text()
+            summary.append(f"{len(stats)} {noun} · ", style="none" if plain else "bold")
+            summary.append(f"+{total_add}", style="none" if plain else "green")
+            summary.append(" / ", style="none" if plain else "dim")
+            summary.append(f"-{total_del}", style="none" if plain else "red")
+            if len(stats) <= 8:
+                files_str = ", ".join(f"{p} (+{a} -{d})" for p, a, d in stats)
+                summary.append(f"  ({files_str})", style="none" if plain else "dim")
+            self.console.print(summary, overflow="fold")
+
+        lines = diff_text.splitlines()
+        truncated = len(lines) > max_inline_lines
+        shown_text = "\n".join(lines[:max_inline_lines]) if truncated else diff_text
         syntax = Syntax(
-            diff_text,
+            shown_text,
             "diff",
             theme="none" if plain else self.theme.code_theme,
             word_wrap=False,
@@ -661,6 +754,12 @@ class TUIRenderer:
                 padding=(0, 1),
             )
         )
+        if truncated:
+            self.record_expandable(
+                title,
+                diff_text,
+                summary_line=f"Full diff for {title} ({len(lines)} lines)",
+            )
 
     def record_expandable(self, title: str, detail: str, *, summary_line: str) -> None:
         self.expandable_details.append((title, detail))
@@ -774,6 +873,9 @@ class TUIRenderer:
         table.add_row("Driver", meta.driver)
         table.add_row("Calls", str(meta.total_calls))
         table.add_row("Prompt tokens", f"{meta.prompt_tokens:,}")
+        if meta.prompt_tokens > 0 and meta.cached_tokens > 0:
+            hit_pct = min(100.0, (meta.cached_tokens / meta.prompt_tokens) * 100.0)
+            table.add_row("Cache hit", f"{hit_pct:.1f}% ({meta.cached_tokens:,} cached)")
         table.add_row("Completion tokens", f"{meta.completion_tokens:,}")
         table.add_row("Total tokens", f"{meta.total_tokens:,}")
         table.add_row("Billed USD", f"${meta.cost_usd:.6f}" if meta.cost_usd is not None else "n/a")
@@ -785,6 +887,63 @@ class TUIRenderer:
         if meta.linked_runs:
             table.add_row("Linked builds", ", ".join(meta.linked_runs))
         self.console.print(table)
+
+    def render_usage(
+        self,
+        meta: SessionMetadata,
+        *,
+        windows: Sequence[QuotaWindow] = (),
+    ) -> None:
+        """Render session token usage, cache-hit %, and provider quota progress bars."""
+        self.render_tokens(meta)
+        plain = self._is_plain()
+        uni = self._use_unicode()
+        if not windows:
+            self.console.print(
+                Text(
+                    "(No provider quota windows recorded yet; limits appear when reported "
+                    "by Claude or `agy usage --json`.)",
+                    style="none" if plain else "dim",
+                )
+            )
+            return
+        self.console.print(
+            Text(
+                "Provider Quota Windows",
+                style="none" if plain else f"bold {self.brand.accent_primary}",
+            )
+        )
+        for win in windows:
+            bar = format_usage_bar(win.pct, width=18, unicode=uni)
+            color = "red" if win.pct >= 90.0 else ("yellow" if win.pct >= 70.0 else "green")
+            row = Text("  ")
+            row.append(f"{win.provider}:{win.label:<16} ", style="none" if plain else "bold")
+            row.append(bar, style="none" if plain else color)
+            if win.resets_at:
+                row.append(f"  resets {win.resets_at}", style="none" if plain else "dim")
+            elif win.detail:
+                row.append(f"  ({win.detail})", style="none" if plain else "dim")
+            self.console.print(row, overflow="fold")
+
+    def render_harness_event_row(self, event: dict[str, Any]) -> None:
+        """Render a compact streamed tool/subagent row during an external harness turn."""
+        plain = self._is_plain()
+        uni = self._use_unicode()
+        bullet = "*" if plain or not uni else "●"
+        etype = str(event.get("type") or "")
+        name = str(event.get("tool_name") or ("Subagent" if etype == "subagent" else "tool"))
+        summary = str(event.get("summary") or "").strip()
+        row = Text()
+        bullet_style = (
+            "none"
+            if plain
+            else (self.brand.accent_supervisor if etype == "subagent" else "cyan")
+        )
+        row.append(f"{bullet} ", style=bullet_style)
+        row.append(name, style="none" if plain else "bold")
+        if summary:
+            row.append(f" {summary}", style="none" if plain else "dim")
+        self.console.print(row, overflow="fold")
 
     # -- Wave 4: live plan, focus and context breakdown -----------------------------------
 

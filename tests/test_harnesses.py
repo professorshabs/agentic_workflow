@@ -71,7 +71,7 @@ backends:
     max_budget_usd: 1.50
   builder:
     type: local_harness
-    local_harness: antigravity_sdk
+    local_harness: local_openai
     local_providers:
       ollama: http://localhost:11434/v1
       lm_studio: http://localhost:1234/v1
@@ -452,7 +452,7 @@ backends:
     auth: api
   builder:
     type: local_harness
-    local_harness: antigravity_sdk
+    local_harness: local_openai
   fixer:
     type: harness
     provider: antigravity
@@ -480,8 +480,8 @@ limits:
     async def fake_agy_auth(self, *, auth=None):
         return AuthStatus(provider="antigravity", available=True, authenticated=True)
 
-    async def fake_sdk_auth(self, *, auth=None):
-        return AuthStatus(provider="antigravity_sdk", available=True, authenticated=True)
+    async def fake_local_auth(self, *, auth=None):
+        return AuthStatus(provider="local_openai", available=True, authenticated=True)
 
     async def fake_local(**kwargs):
         return LocalResolutionResult(reason="stopped")
@@ -490,7 +490,7 @@ limits:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr(ClaudeCodeAdapter, "check_auth", fake_claude_auth)
     monkeypatch.setattr(AntigravityCLIAdapter, "check_auth", fake_agy_auth)
-    monkeypatch.setattr("atlas.harnesses.AntigravitySDKAdapter.check_auth", fake_sdk_auth)
+    monkeypatch.setattr("atlas.harnesses.LocalOpenAIAdapter.check_auth", fake_local_auth)
     monkeypatch.setattr("atlas.harnesses.resolve_local_model", fake_local)
 
     report = await run_doctor(ModelRouter(cfg))
@@ -538,3 +538,63 @@ limits:
     by_provider = {check["provider"]: check for check in report["checks"]}
     assert by_provider["openai"]["authenticated"] is True
     assert "openrouter" not in by_provider
+
+
+@pytest.mark.asyncio
+async def test_run_doctor_reports_signed_out_harness(tmp_path, monkeypatch):
+    cfg = tmp_path / "doctor_signed_out.yaml"
+    cfg.write_text(
+        """
+roles:
+  parser: [claude_code/sonnet]
+  reviewer: [gemini-4-neon-medium]
+backends:
+  parser:
+    type: harness
+    provider: claude_code
+    model: sonnet
+    fallback: router
+  reviewer:
+    type: harness
+    provider: antigravity
+    model: gemini-4-neon-medium
+    fallback: router
+limits:
+  max_parallel_calls: 1
+  max_tokens: 1000
+  timeout_seconds: 10
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    from atlas.harnesses.base import AuthStatus
+
+    async def fake_claude_auth(self, *, auth=None):
+        return AuthStatus(
+            provider="claude_code",
+            available=True,
+            authenticated=False,
+            login_hint="Run `claude login` to authenticate.",
+        )
+
+    async def fake_agy_auth(self, *, auth=None):
+        return AuthStatus(
+            provider="antigravity",
+            available=True,
+            authenticated=False,
+            login_hint="Run `agy auth login` to authenticate.",
+        )
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(ClaudeCodeAdapter, "check_auth", fake_claude_auth)
+    monkeypatch.setattr(AntigravityCLIAdapter, "check_auth", fake_agy_auth)
+
+    report = await run_doctor(ModelRouter(cfg))
+    by_provider = {check["provider"]: check for check in report["checks"]}
+    assert by_provider["claude_code"]["available"] is True
+    assert by_provider["claude_code"]["authenticated"] is False
+    assert "claude login" in by_provider["claude_code"]["login_hint"]
+    assert by_provider["antigravity"]["available"] is True
+    assert by_provider["antigravity"]["authenticated"] is False
+    assert "agy auth login" in by_provider["antigravity"]["login_hint"]

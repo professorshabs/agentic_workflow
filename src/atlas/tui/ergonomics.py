@@ -687,8 +687,10 @@ class SessionErgonomics:
         del raw_arg
         sid = self.s.meta.session_id
         branch = self._branch()
-        target = args[0] if args else "1"
-        if not args and self.s._use_interactive_picker():
+        restore_files = "--files" in args
+        clean_args = [a for a in args if a != "--files"]
+        target = clean_args[0] if clean_args else "1"
+        if not clean_args and self.s._use_interactive_picker():
             users = [e for e in branch if e.get("kind") == "user" and e.get("event_id")]
             if not users:
                 # History off (`/history off`): no transcript, but the turns are in memory.
@@ -775,10 +777,25 @@ class SessionErgonomics:
         touched = sorted({f for e in dropped for f in (e.get("files_touched") or [])})
         msg = f"Rewound to {len(self.s.history)} message(s); the next turn starts a new branch."
         self.s.renderer.render_notice(msg, style="cyan")
-        if touched:
+        if restore_files and hasattr(self.s, "checkpoints"):
+            target_turn = self.s._checkpoint_index()
+            restored = await asyncio.to_thread(self.s.checkpoints.restore, target_turn)
+            if restored:
+                self.s.renderer.render_notice(
+                    f"Restored {len(restored)} workspace file(s) from checkpoint "
+                    f"#{target_turn}: {', '.join(restored[:12])}",
+                    style="green",
+                )
+            else:
+                self.s.renderer.render_notice(
+                    f"Workspace already matches checkpoint #{target_turn} "
+                    "(or no checkpoint recorded for that turn)."
+                )
+        elif touched:
             self.s.renderer.render_notice(
                 "Files changed in the rewound turns were NOT reverted: "
-                + ", ".join(touched[:12]) + ". Review them with /diff."
+                + ", ".join(touched[:12])
+                + ". Pass `/rewind <n> --files` to restore or review with /diff."
             )
 
     def _move_leaf(self, sid: str, leaf: str | None, ts: Any) -> None:

@@ -1,0 +1,153 @@
+# Portable default harness profile shipped inside the Atlas / Lungisi package.
+# Override per-user in ~/.atlas/config.yaml or per-project in ./config/harness.yaml.
+roles:
+  skill_outline: [openrouter/google/gemini-4-neon]
+  skill_distill: [openrouter/google/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-opus-5.5]
+
+role_fallbacks:
+  skill_outline: [gemini/gemini-4-neon]
+  skill_distill: [gemini/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
+
+fallbacks: []
+
+backends:
+  builder:
+    type: local_harness
+    local_harness: local_openai
+    local_providers:
+      lm_studio: http://localhost:1234/v1
+      ollama: http://localhost:11434/v1
+    local_model: null
+    preferred:
+      - google/gemma-4-12b-qat
+      - gemma4:12b-mlx
+      - gemma4:12b
+    only_preferred: true
+    max_parameter_size_b: 14
+    require_tools: true
+    min_context_tokens: 49152
+    memory_budget_fraction: 0.70
+    require_tool_smoke_check: true
+    smoke_timeout_seconds: 90
+    timeout_seconds: 900
+    stall_seconds: 420
+    allow_shell: false
+    sandbox: true
+    sandbox_allow_localhost: false
+    repo_map: false
+    agent_tools: false
+    reasoning_effort: none
+    max_completion_tokens: 4096
+    max_turns: 24
+
+  skill_outline:
+    type: harness
+    provider: antigravity
+    model: gemini-4-neon-medium
+    tools: []
+    timeout_seconds: 180
+    fallback: router
+
+  skill_distill:
+    type: harness
+    provider: antigravity
+    model: gemini-4-neon-medium
+    tools: []
+    timeout_seconds: 300
+    max_parallel: 3
+    fallback: router
+
+  skill_synth:
+    type: harness
+    provider: claude_code
+    model: opus
+    read_only: true
+    auth: subscription
+    max_budget_usd: 2.00
+    timeout_seconds: 420
+    fallback: router
+
+skills:
+  sources:
+    - ~/.atlas/skills
+    - .agents/skills
+  discovery_mode: progressive
+  allowlist: []
+  by_role: {}
+
+pricing:
+  sonnet: {input: 2.00, output: 10.00, cache_read: 0.10}
+  opus: {input: 4.00, output: 20.00, cache_read: 0.20}
+  haiku: {input: 0.80, output: 4.00, cache_read: 0.08}
+  gemini-4-neon: {input: 3.00, output: 15.00, cache_read: 0.15}
+
+limits:
+  max_parallel_calls: 6
+  max_tokens: 6000
+  max_tokens_by_role:
+    skill_outline: 8000
+    skill_distill: 8000
+    skill_synth: 16000
+  timeout_seconds: 90
+  timeout_seconds_by_role:
+    skill_outline: 180
+    skill_distill: 300
+    skill_synth: 420
+  attempts_per_model: 2
+  repair_attempts: 1
+  max_total_tokens: null
+  max_cost_usd: 2.0
+
+limits_extra:
+  max_total_tokens_per_run: null
+
+chat:
+  driver: gemma
+  permissions: ask
+  local_bootstrap:
+    enabled: true
+    order: [lm_studio, ollama]
+    lm_studio_context: 49152
+    lm_studio_ttl_seconds: 1800
+    ollama_context: 64000
+    ollama_keep_alive: 15m
+  supervisors: [sonnet, neon-medium]
+  plan_review: true
+  consolidator: always_neon
+  review_merger: sonnet
+  supervise_access: full
+  guidance_max_tokens: 2000
+  handoff: [sonnet, neon-medium]
+  openrouter_fallback: ask
+  agent_tools: true
+  stream_markdown: false
+  theme: lungisi-dark
+  shell_sandbox: false
+  escalation:
+    tool_error_streak: 3
+    repeat_failure: 2
+    idle_seconds: 120
+    request_timeout_seconds: 600
+
+knowledge:
+  qdrant_url: http://localhost:6333
+  qdrant_collections: []
+  embedding_model: gemini-embedding-2
+  embedding_dim: 768
+  brain_path: null
+  auto_context: "off"
+  max_results: 5
+  timeout_seconds: 15
+
+skill_gen:
+  library_dirs: []
+  output_dir: ~/.atlas/skills
+  max_source_tokens: 400000
+  min_pdf_coverage: 0.8
+  chunk_tokens: 12000
+  chunk_max_bytes: 98304
+  synth_input_tokens: 60000
+  max_cost_usd: 5.0
+  verbatim_max_words: 25

@@ -58,11 +58,24 @@ def _short_temp_root() -> str | None:
     return "/tmp" if os.path.isdir("/tmp") else None
 
 
+def _approval_mcp_command() -> tuple[str, list[str]]:
+    """Return `(command, args)` to launch the approval MCP server (frozen-binary safe)."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, ["_approval-mcp"]
+    return sys.executable, ["-I", str(APPROVAL_MCP_SCRIPT)]
+
+
 class ApprovalBridge:
     """Async context manager: socket server + MCP config for one or more `claude -p` runs."""
 
-    def __init__(self, handler: ApprovalHandler) -> None:
+    def __init__(
+        self,
+        handler: ApprovalHandler,
+        *,
+        extra_mcp_servers: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         self.handler = handler
+        self.extra_mcp_servers = dict(extra_mcp_servers) if extra_mcp_servers else {}
         self.waiting_seconds = 0.0
         self.requests: list[ApprovalRequest] = []
         self.denied: list[ApprovalRequest] = []
@@ -83,19 +96,20 @@ class ApprovalBridge:
         with contextlib.suppress(OSError):
             os.chmod(self.socket_path, 0o600)
         self.config_path = self._dir / "mcp.json"
-        config = {
-            "mcpServers": {
-                APPROVAL_SERVER_NAME: {
-                    "type": "stdio",
-                    "command": sys.executable,
-                    "args": ["-I", str(APPROVAL_MCP_SCRIPT)],
-                    "env": {
-                        "ATLAS_APPROVAL_SOCKET": str(self.socket_path),
-                        "ATLAS_APPROVAL_TOKEN": self.token,
-                    },
-                }
-            }
+        mcp_cmd, mcp_args = _approval_mcp_command()
+        servers: dict[str, Any] = {
+            **self.extra_mcp_servers,
+            APPROVAL_SERVER_NAME: {
+                "type": "stdio",
+                "command": mcp_cmd,
+                "args": mcp_args,
+                "env": {
+                    "ATLAS_APPROVAL_SOCKET": str(self.socket_path),
+                    "ATLAS_APPROVAL_TOKEN": self.token,
+                },
+            },
         }
+        config = {"mcpServers": servers}
         fd = os.open(self.config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(config, fh)

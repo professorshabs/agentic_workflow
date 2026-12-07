@@ -21,6 +21,16 @@ The command is `atlas`; the interface is branded Lungisi.
 
 ## Install
 
+### Quick install (macOS & Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/professorshabs/agentic_workflow/main/scripts/install.sh | sh
+```
+
+This verifies SHA-256 checksums, installs an isolated Python 3.12 runtime under `~/.atlas/runtime/`, and links both `atlas` and `lungisi` into `~/.local/bin` (upgrade later with `atlas update`, remove with `atlas uninstall`).
+
+### From source (development)
+
 Python 3.11 or newer.
 
 ```bash
@@ -101,6 +111,7 @@ atlas --model opus            # start with a Claude Code model; or neon-high, ge
 atlas -c                      # continue the latest session for this folder
 atlas --resume                # pick a saved session (or --resume <uuid>)
 atlas -p "explain src/app.py" # one prompt, no TUI
+atlas --worktree              # work in a separate git worktree; /worktree apply copies the changes back
 ```
 
 ### In an existing codebase
@@ -144,7 +155,7 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 
 ### Chat commands
 
-`/help` lists them all. The main ones:
+`/help` lists them all; [Inside chat](docs/TESTING_AND_DEPLOYING.md#inside-chat) in the testing guide has every option and the keyboard shortcuts.
 
 | Command | What it does |
 | :--- | :--- |
@@ -158,12 +169,17 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 | `/add-dir [path\|--remove path]` | Let every model reach another folder (Gemma by absolute path; Claude Code and `agy` in a copy). No argument lists them. |
 | `/goal [--check 'pytest -q'] <objective>` | Keep working until the checks pass. |
 | `/grill-me <topic>` | Design interview, one question at a time; saves `design.md`. |
-| `/diff`, `/rewind`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. |
+| `/learn @path <note>`, `/btw <question>`, `/artifact [name]` | Save a lesson about a file after you confirm it; ask a side question that isn't added to the conversation; list saved plans and designs, or show one. |
+| `/diff`, `/rewind`, `/undo`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. `/undo` is `/rewind 1`; rewinding keeps files unless you add `--files` (`/rewind 2 --files`), which restores the folder as it was before those turns. |
+| `/worktree [status\|on\|diff\|apply\|off]` | Work in a git worktree of this repository (with your uncommitted and untracked files), then copy the changes back with `apply`. Your staging area is left alone. |
 | `/tokens`, `/context` | Session usage and cost estimate; what fills the context window. |
 | `/qdrant`, `/brain` | Search the local Qdrant collections or the Obsidian brain. |
 | `/generate-skill <source>` | Turn a PDF or docs folder into an Agent Skill. |
 | `/verify`, `/doctor`, `/local` | Run checks, diagnostics, local model control. |
 | `!cmd`, `Ctrl+B`, `/jobs` | Run a shell command yourself, in the foreground or background. |
+| `/copy [n] [path]`, `/export [path]`, `/expand [n]` | Copy a reply as Markdown to the clipboard, export the conversation to Markdown, open a stored detail panel. |
+| `/edit-prompt`, `/multiline` (`/ml`), `/theme`, `/stream` | Edit the draft in `$VISUAL` / `$EDITOR`, multiline input, colour theme (`lungisi-dark`, `lungisi-light`, `terminal`, `auto`), progressive Markdown streaming (Gemma and OpenRouter replies). |
+| `/help`, `?`, `/exit` | All commands, the keyboard shortcuts, save and quit. |
 
 ### Other commands
 
@@ -187,10 +203,12 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 4. Atlas's own `config/harness.yaml`.
 
 - [`config/harness.yaml`](config/harness.yaml), the everyday profile:
-  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, theme and streaming;
+  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, the size of supervisor guidance (`guidance_max_tokens`), the live step checklist (`agent_tools`), theme, streaming, and Seatbelt for `!commands` (`shell_sandbox`). Every key is listed in [The `chat:` settings](docs/TESTING_AND_DEPLOYING.md#the-chat-settings);
   - `backends.builder` holds the local Gemma choice (LM Studio first, then Ollama; 12B only; at least 49K context);
   - `knowledge:` and `skill_gen:` are also here.
 - [`config/models.yaml`](config/models.yaml) is a pure-OpenRouter profile.
+- `~/.atlas/config.yaml` (yours, never a project's) can set `chat.status_line_command`: a command whose output Atlas shows in the status line. `ATLAS_STATUS_LINE_CMD` does the same.
+- Environment settings (keys, paths, knowledge sources) are listed with comments in [`.env.example`](.env.example).
 
 ## Knowledge sources
 
@@ -222,10 +240,10 @@ See `atlas tokens --all` and `/tokens`.
 ## Main files
 
 - `src/atlas/tui/`: the chat session (`app.py`); chat models (`drivers.py`); tools and approvals (`tools.py`); supervisors (`supervisors.py`); hand-off (`handoff.py`); `/plan` and other commands (`ergonomics.py`); the model list (`models.py`); sessions in `~/.atlas/sessions/`.
-- `src/atlas/harnesses/`: `claude_code`, `antigravity` (`agy`), `local_openai` (local tool loop), `acp`, plus `doctor` and conformance.
+- `src/atlas/harnesses/`: `claude_code`, `antigravity` (`agy`), `local_openai` (local tool loop), `acp`, `approval_bridge` and `approval_mcp` (live approvals for `claude -p`), plus `doctor` and conformance.
 - `src/atlas/engine/`: the inner coding engine (edits, policy and sandbox, secret masking, stuck detection, condensing, trajectory, goal critics).
-- `src/atlas/verify.py`, `skills.py`, `knowledge.py`, `skill_gen/`, `router.py`, `telemetry.py`, `local_bootstrap.py`, `local_models.py`.
+- `src/atlas/verify.py`, `skills.py`, `knowledge.py`, `webfetch.py` (pages for `web_fetch`), `skill_gen/`, `router.py`, `telemetry.py`, `local_bootstrap.py`, `local_models.py`.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it fits together. [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md): testing Atlas locally. [ROADMAP.md](ROADMAP.md): what's next.
 - [AGENTS.md](AGENTS.md): rules for coding agents working on this repo.
 
-Older design documents in `docs/` (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.
+Current design notes in `docs/`: [SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md) (`/supervise`, live approvals, web access, `/add-dir`), [SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md), [HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) (the next harness work; §6 is the 2026-12-05 research update), [HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md), [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) and the decision records in `docs/decisions/`. Older documents (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.

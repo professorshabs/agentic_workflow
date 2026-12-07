@@ -31,6 +31,18 @@ from .base import (
     snapshot_file_hashes,
     snapshot_git_status,
 )
+from .process_group import (
+    cached_binary_version,
+    default_pid_registry_path,
+    forget_pid,
+    resolve_cli_binary,
+    run_streaming_lines,
+    spawn_in_group,
+    stop_group,
+)
+from .quota_guard import DEFAULT_QUOTA_GUARD
+
+CLAUDE_CONVERSATION_NOT_FOUND = "No conversation found with session ID:"
 
 ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
 ALLOWED_WORKSPACE_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
@@ -53,7 +65,9 @@ def _claude_env(auth: str | None = None) -> dict[str, str]:
     """Billing guard: strip `ANTHROPIC_API_KEY` unless `auth == 'api'` is explicitly set."""
     normalized = (auth or "subscription").strip().lower()
     drop = set() if normalized == "api" else {"ANTHROPIC_API_KEY"}
-    return scoped_subprocess_env(("ANTHROPIC_", "CLAUDE_"), {"NO_COLOR"}, drop_names=drop)
+    env = scoped_subprocess_env(("ANTHROPIC_", "CLAUDE_"), {"NO_COLOR"}, drop_names=drop)
+    env.setdefault("DISABLE_AUTOUPDATER", "1")
+    return env
 
 
 def _resolved_auth_mode(auth: str | None, env: dict[str, str]) -> AuthMode:
@@ -196,14 +210,21 @@ async def _run_cli(
     input_text: str | None = None,
     paused_seconds: Callable[[], float] | None = None,
 ) -> tuple[int, str, str]:
+    registry = default_pid_registry_path()
+    is_probe = any(flag in args for flag in ("--version", "--help", "auth"))
+    if not is_probe:
+        cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
+        if cooldown_reason:
+            raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn_in_group(
             *args,
-            cwd=str(cwd) if cwd is not None else None,
+            cwd=cwd,
             env=env,
             stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            registry_path=registry,
         )
     except OSError as exc:
         # Missing/non-executable binary, or E2BIG when an argument is too long.
@@ -219,16 +240,22 @@ async def _run_cli(
                 proc, stdin_bytes, timeout_seconds=timeout_seconds, paused_seconds=paused_seconds
             )
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await stop_group(
+            proc, interrupt_grace=1.0, term_grace=1.0, prefer_sigint=True, registry_path=registry
+        )
         raise HarnessError(
             f"Claude Code CLI timed out after {timeout_seconds:.0f}s."
         ) from None
     except asyncio.CancelledError:
-        # A cancelled run (Esc / Ctrl+C in chat) must not leave `claude` editing files.
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        # A cancelled run (Esc / Ctrl+C in chat) must not leave `claude` or MCP children running.
+        await stop_group(
+            proc, interrupt_grace=5.0, term_grace=1.0, prefer_sigint=True, registry_path=registry
+        )
         raise
+    finally:
+        pid = getattr(proc, "pid", None)
+        if proc.returncode is not None and isinstance(pid, int):
+            forget_pid(registry, pid)
     return (
         proc.returncode or 0,
         stdout_b.decode("utf-8", errors="replace"),
@@ -254,6 +281,115 @@ def _parse_envelope(stdout: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_claude_stream_event(line: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Extract `(text_delta, result_envelope)` from one Claude `stream-json` NDJSON line."""
+    raw = line.strip()
+    if not raw.startswith("{"):
+        return None, None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(obj, dict):
+        return None, None
+    etype = str(obj.get("type") or "")
+    if etype == "result":
+        return None, obj
+    if etype == "stream_event":
+        ev = obj.get("event")
+        if isinstance(ev, dict) and ev.get("type") == "content_block_delta":
+            delta = ev.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                txt = delta.get("text")
+                if isinstance(txt, str) and txt:
+                    return txt, None
+    delta = obj.get("delta")
+    if isinstance(delta, dict) and isinstance(delta.get("text"), str) and delta["text"]:
+        return str(delta["text"]), None
+    return None, None
+
+
+def _summarize_tool_input(raw: Any) -> str:
+    if isinstance(raw, dict):
+        for key in ("file_path", "path", "command", "query", "rel_path", "pattern", "url"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:120]
+        for val in raw.values():
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:120]
+    elif isinstance(raw, str):
+        return raw.strip()[:120]
+    return ""
+
+
+def _parse_claude_stream_meta_event(line: str) -> dict[str, Any] | None:
+    """Extract metadata/tool/rate-limit/subagent event from a Claude `stream-json` line."""
+    raw = line.strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    etype = str(obj.get("type") or "")
+    subtype = str(obj.get("subtype") or "")
+    if etype == "system" and subtype == "init":
+        tools = obj.get("tools")
+        mcps = obj.get("mcp_servers")
+        return {
+            "type": "init",
+            "model": str(obj.get("model") or ""),
+            "tools_count": len(tools) if isinstance(tools, list) else 0,
+            "mcp_servers": [
+                str(m.get("name") or m) if isinstance(m, dict) else str(m)
+                for m in (mcps if isinstance(mcps, list) else [])
+            ],
+        }
+    if etype == "system" and subtype == "api_retry":
+        return {
+            "type": "api_retry",
+            "attempt": obj.get("attempt") or 1,
+            "error": str(obj.get("error") or obj.get("message") or "retrying API request")[:160],
+        }
+    if etype == "rate_limit_event":
+        raw_info = obj.get("rate_limit_info")
+        info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else obj
+        util = info.get("utilization")
+        pct = 0.0
+        if isinstance(util, (int, float)) and not isinstance(util, bool):
+            pct = round(float(util) * 100.0 if float(util) <= 1.0 else float(util), 1)
+        window = str(info.get("rateLimitType") or info.get("window") or "session")
+        resets = str(info.get("resetsAt") or info.get("resets_at") or "")
+        return {"type": "rate_limit", "window": window, "pct": pct, "resets_at": resets}
+    if etype == "stream_event":
+        ev = obj.get("event")
+        if isinstance(ev, dict) and ev.get("type") == "content_block_start":
+            cb = ev.get("content_block")
+            if isinstance(cb, dict) and cb.get("type") == "tool_use":
+                name = str(cb.get("name") or "tool")
+                return {
+                    "type": "subagent" if name in ("Agent", "Task") else "tool_use",
+                    "tool_name": name,
+                    "summary": _summarize_tool_input(cb.get("input")),
+                }
+    if etype == "assistant":
+        msg = obj.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = str(block.get("name") or "tool")
+                    return {
+                        "type": "subagent" if name in ("Agent", "Task") else "tool_use",
+                        "tool_name": name,
+                        "summary": _summarize_tool_input(block.get("input")),
+                    }
+    return None
 
 
 def _claude_usage(parsed: dict[str, Any], *, auth_mode: AuthMode) -> dict[str, Any]:
@@ -358,6 +494,8 @@ def _claude_failure(
     """
     parsed = _parse_envelope(stdout)
     usage: dict[str, Any] = {}
+    status: Any = None
+    error_type = ""
     if parsed is None:
         msg = stderr.strip() or stdout.strip() or f"claude exited with code {rc}"
         is_auth = any(marker in msg.lower() for marker in _AUTH_ERROR_MARKERS)
@@ -385,6 +523,11 @@ def _claude_failure(
             "Run `claude auth login` or set `auth: api` with `ANTHROPIC_API_KEY`.",
             usage=usage,
         )
+    # The API status decides when the CLI reports one; the text only when it doesn't.
+    if status == 429 or error_type == "rate_limit_error":
+        DEFAULT_QUOTA_GUARD.record_cooldown("claude", msg)
+    elif status is None:
+        DEFAULT_QUOTA_GUARD.record_quota_error("claude", msg)
     return HarnessError(f"Claude Code failed for role '{role}' (exit={rc}): {msg}", usage=usage)
 
 
@@ -394,16 +537,19 @@ class ClaudeCodeAdapter(HarnessAdapter):
     provider = "claude_code"
 
     def _find_binary(self) -> str | None:
-        return shutil.which("claude")
+        return resolve_cli_binary("claude", which_fn=shutil.which)
 
     async def _version(self, binary: str, env: dict[str, str]) -> str | None:
-        try:
-            rc, out, _ = await _run_cli([binary, "--version"], env=env, timeout_seconds=5.0)
-            if rc == 0 and out.strip():
-                return out.strip().splitlines()[0]
-        except Exception:
-            pass
-        return None
+        async def _probe() -> str | None:
+            try:
+                rc, out, _ = await _run_cli([binary, "--version"], env=env, timeout_seconds=5.0)
+                if rc == 0 and out.strip():
+                    return out.strip().splitlines()[0]
+            except Exception:
+                pass
+            return None
+
+        return await cached_binary_version(binary, _probe)
 
     async def check_auth(self, auth: str | None = None) -> AuthStatus:
         status = await self._check_auth_status(auth)
@@ -582,6 +728,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "json",
             "--tools",
             tools_arg,
+            "--no-session-persistence",
         ]
         if json_schema is not None:
             args.extend(["--json-schema", json.dumps(json_schema)])
@@ -736,6 +883,10 @@ class ClaudeCodeAdapter(HarnessAdapter):
         add_dirs: list[Path] | None = None,
         approver: ApprovalHandler | None = None,
         allowed_tools: list[str] | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        extra_mcp_servers: dict[str, dict[str, Any]] | None = None,
+        fallback_context: str | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`.
 
@@ -752,6 +903,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Claude Code CLI (`claude`) is not installed on PATH.")
+        cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
+        if cooldown_reason:
+            raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
 
         env = _claude_env(auth)
         auth_mode = _resolved_auth_mode(auth, env)
@@ -766,56 +920,131 @@ class ClaudeCodeAdapter(HarnessAdapter):
         if allowed_tools and any(t in APPROVED_TOOLS for t in allowed_tools):
             raise ValueError("Commands and web tools need the user's approval; don't pre-allow.")
 
-        args = [
-            binary,
-            "-p",
-            "--model",
-            model,
-            *(["--effort", effort] if effort is not None else []),
-            *(["--resume", session_id] if session_id else []),
-            "--output-format",
-            "json",
-            "--permission-mode",
-            permission_mode,
-            *(["--allowedTools", ",".join(allowed_tools)] if allowed_tools else []),
-            *(["--restricted"] if sandbox else []),
-            "--tools",
-            ",".join(selected_tools),
-        ]
-        if max_budget_usd is not None:
-            args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
-        for directory in add_dirs or []:
-            args.extend(["--add-dir", str(Path(directory).expanduser().resolve())])
+        use_stream = on_text_delta is not None or on_event is not None
+
+        def _build_args(sid: str | None) -> list[str]:
+            cmd = [
+                binary,
+                "-p",
+                "--model",
+                model,
+                *(["--effort", effort] if effort is not None else []),
+                *(["--resume", sid] if sid else []),
+                "--output-format",
+                "stream-json" if use_stream else "json",
+                *(["--verbose", "--include-partial-messages"] if use_stream else []),
+                "--permission-mode",
+                permission_mode,
+                *(["--allowedTools", ",".join(allowed_tools)] if allowed_tools else []),
+                *(["--restricted"] if sandbox else []),
+                "--tools",
+                ",".join(selected_tools),
+            ]
+            if max_budget_usd is not None:
+                cmd.extend(["--max-budget-usd", format(max_budget_usd, "g")])
+            for directory in add_dirs or []:
+                cmd.extend(["--add-dir", str(Path(directory).expanduser().resolve())])
+            return cmd
+
+        async def _invoke(
+            sid: str | None, turn_input: str
+        ) -> tuple[int, str, str, dict[str, Any] | None, str]:
+            cmd = _build_args(sid)
+            run_env = dict(env)
+            stream_deltas: list[str] = []
+            result_env: dict[str, Any] | None = None
+
+            def _on_line(line: str) -> None:
+                nonlocal result_env
+                delta_txt, res_obj = _parse_claude_stream_event(line)
+                if delta_txt:
+                    stream_deltas.append(delta_txt)
+                    if on_text_delta is not None:
+                        on_text_delta(delta_txt)
+                if on_event is not None:
+                    meta_ev = _parse_claude_stream_meta_event(line)
+                    if meta_ev is not None:
+                        on_event(meta_ev)
+                if res_obj is not None:
+                    result_env = res_obj
+
+            async with contextlib.AsyncExitStack() as stack:
+                paused: Callable[[], float] | None = None
+                if approver is not None:
+                    bridge = await stack.enter_async_context(
+                        ApprovalBridge(approver, extra_mcp_servers=extra_mcp_servers)
+                    )
+                    cmd.extend(bridge.claude_args())
+                    run_env = {**run_env, **bridge.claude_env()}
+
+                    def _paused() -> float:
+                        return bridge.waiting_seconds
+
+                    paused = _paused
+                elif extra_mcp_servers:
+                    mcp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="atlas-mcp-"))
+                    cfg_file = Path(mcp_dir) / "mcp.json"
+                    fd = os.open(cfg_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump({"mcpServers": extra_mcp_servers}, fh)
+                    cmd.extend(["--mcp-config", str(cfg_file)])
+                if use_stream:
+                    try:
+                        rc_i, out_i, err_i = await run_streaming_lines(
+                            cmd,
+                            env=run_env,
+                            cwd=cwd.resolve(),
+                            timeout_seconds=timeout_seconds,
+                            input_text=turn_input,
+                            paused_seconds=paused,
+                            on_stdout_line=_on_line,
+                        )
+                    except OSError as exc:
+                        raise HarnessUnavailableError(
+                            f"Could not start Claude Code CLI: {exc}"
+                        ) from exc
+                    except TimeoutError:
+                        raise HarnessError(
+                            f"Claude Code CLI timed out after {timeout_seconds:.0f}s."
+                        ) from None
+                else:
+                    rc_i, out_i, err_i = await _run_cli(
+                        cmd,
+                        env=run_env,
+                        timeout_seconds=timeout_seconds,
+                        cwd=cwd.resolve(),
+                        input_text=turn_input,
+                        paused_seconds=paused,
+                    )
+            return rc_i, out_i, err_i, result_env, "".join(stream_deltas)
 
         started = time.monotonic()
-        async with contextlib.AsyncExitStack() as stack:
-            paused: Callable[[], float] | None = None
-            if approver is not None:
-                bridge = await stack.enter_async_context(ApprovalBridge(approver))
-                args.extend(bridge.claude_args())
-                env = {**env, **bridge.claude_env()}
-
-                def _paused() -> float:
-                    return bridge.waiting_seconds
-
-                paused = _paused
-            rc, out, err = await _run_cli(
-                args,
-                env=env,
-                timeout_seconds=timeout_seconds,
-                cwd=cwd.resolve(),
-                input_text=prompt_text,
-                paused_seconds=paused,
-            )
+        resumed_fresh = False
+        rc, out, err, stream_env, streamed_text = await _invoke(session_id, prompt_text)
+        envelope = stream_env if stream_env is not None else _parse_envelope(out)
+        if session_id and (rc != 0 or (envelope is not None and envelope.get("is_error") is True)):
+            result_msg = str(envelope.get("result") or "") if isinstance(envelope, dict) else ""
+            if CLAUDE_CONVERSATION_NOT_FOUND in f"{err}\n{result_msg}\n{out}":
+                resumed_fresh = True
+                retry_prompt = (
+                    f"{fallback_context}\n\nUSER REQUEST:\n{prompt_text}"
+                    if fallback_context
+                    else prompt_text
+                )
+                rc, out, err, stream_env, streamed_text = await _invoke(None, retry_prompt)
+                envelope = stream_env if stream_env is not None else _parse_envelope(out)
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
 
-        envelope = _parse_envelope(out)
         if rc != 0 or (envelope is not None and envelope.get("is_error") is True):
+            err_payload = json.dumps(envelope) if stream_env is not None else out
             raise _claude_failure(
-                role="chat_driver", rc=rc, stdout=out, stderr=err, auth_mode=auth_mode
+                role="chat_driver", rc=rc, stdout=err_payload, stderr=err, auth_mode=auth_mode
             )
 
-        text, usage = _extract_claude_text_and_usage(out, auth_mode=auth_mode)
+        parse_src = json.dumps(envelope) if stream_env is not None else out
+        text, usage = _extract_claude_text_and_usage(parse_src, auth_mode=auth_mode)
+        if not text.strip() and streamed_text.strip():
+            text = streamed_text
         if not text.strip():
             raise HarnessError("Claude Code returned empty output for chat turn.", usage=usage)
         next_sid = (
@@ -831,6 +1060,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             auth_mode=auth_mode,
             elapsed_ms=elapsed_ms,
             exit_code=rc,
+            resumed_fresh=resumed_fresh,
             **usage,
         )
         return text.strip(), next_sid, invocation
@@ -861,6 +1091,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError("Claude Code CLI (`claude`) is not installed on PATH.")
+        cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
+        if cooldown_reason:
+            raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
         env = _claude_env(auth)
         auth_mode = _resolved_auth_mode(auth, env)
         version = await self._version(binary, env)

@@ -1,6 +1,13 @@
 # Atlas: give each harness its full power (what to borrow from t3code) (2026-12-04)
 
-> **Updated 2026-12-05:** research checked this plan against current vendor docs and other orchestrators. The plan holds with five amendments; §6 has all the findings, corrects §1–§2 (agy modes, read-only supervisors), refines §4, and replaces the order in §5 (Phase 0 measure, Phase 1 ten quick fixes, then Phases 2–6).
+> **Consolidated Active Roadmap (Updated 2026-12-07, `HEAD` `fcc07c3`):** As of `2026-12-07`, this document is Atlas's **single canonical active harness & architecture roadmap**. It:
+> - consolidates [docs/HARNESS_QUICK_WINS_DESIGN.md](HARNESS_QUICK_WINS_DESIGN.md) (Items 16 & 18 folded into §6.7 / §8; Item 19 already shipped),
+> - extracts the remaining live backlog from [docs/HARNESS_UPGRADE_BUILD_PLAN.md](HARNESS_UPGRADE_BUILD_PLAN.md) (paused C4 skills metadata, unclosed ADR 0002 A6 parallel read batching in chat, selective Wave 5 MCP client / `atlas acp` server),
+> - supersedes the historical [docs/HARNESS_PLAN.md](HARNESS_PLAN.md) (whose spec-to-app pipeline was removed 2026-12-03),
+> - incorporates code-verified patterns from `pingdotgg/t3code` and `xai-org/grok-build` (§7),
+> - adds measured **Fast / More Reliable / Look Better** upgrades (§8), the `improve-codebase-architecture` deepening candidates (§9), and links the standalone `curl -fsSL` installer design in [docs/BINARY_DISTRIBUTION_DESIGN.md](BINARY_DISTRIBUTION_DESIGN.md) (§10).
+>
+> **Previous update (2026-12-05):** research checked this plan against current vendor docs and other orchestrators. The plan holds with five amendments; §6 has all the findings, corrects §1–§2 (agy modes, read-only supervisors), refines §4, and replaces the order in §5 (Phase 0 measure, Phase 1 ten quick fixes, then Phases 2–6).
 
 Sources: Atlas on the Mac (`src/atlas/harnesses/*`, `tui/drivers.py`, `tui/handoff.py`, `config/harness.yaml`); t3code `pingdotgg/t3code` at `5c9b36d` (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`, `AntigravityAdapterV2.ts`, `provider/acp/AntigravityAcpSupport.ts`, `provider/claudeUsageLimits.ts`, `docs/user/*`); official docs: Claude Code CLI reference + "Run Claude Code programmatically" (headless), Antigravity CLI "Headless mode" and "ACP".
 
@@ -25,11 +32,11 @@ Sources: Atlas on the Mac (`src/atlas/harnesses/*`, `tui/drivers.py`, `tui/hando
 
 | Atlas call | Flags | Verdict |
 |---|---|---|
-| Supervisors, `/supervise`, plan review, consolidator, skill-gen (`run_structured`) | claude: `-p --safe-mode --tools Read,Grep,Glob\|"" --json-schema --max-budget-usd`; agy: `-p --mode plan --sandbox --disable-slash-commands --json-schema <file> --print-timeout` | **Right tool.** One-shot, isolated, typed JSON. Keep. |
-| Chat model = Claude (`HarnessChatDriver`) | `-p --resume <id> --permission-mode acceptEdits\|plan --restricted --tools Read,Grep,Glob,Edit,Write`, cwd = a **copy** of the folder (`~/.atlas/sessions/<id>/harness-workspaces/<model>`, re-copied and emptied every turn) | **Crippled.** No shell (can't run tests), no web, no subagents; `--restricted` ignores your user/project settings, so your skills, plugins, MCP servers and CLAUDE.md are off. No streaming (spinner until the final JSON). No live approvals (only a diff afterwards). Esc kills the process. Full copy each turn is slow on big repos. |
-| Chat model = agy | `-p --conversation <id> --mode accept-edits\|plan --sandbox`, same copy | Same, plus commands are soft-denied. **Check:** `accept-edits` isn't in the headless docs (only `auto`/`default`), and t3code notes the agy CLI rejects `auto_edit`/`yolo`; Atlas's tests use a fake `agy`, so verify with `agy --help`. |
-| Hand-off (`run_workspace_task`) | claude: `-p --safe-mode --permission-mode acceptEdits --restricted --tools …Edit,Write --no-session-persistence`; agy: `-p --mode auto --sandbox` in a temp copy | Fine as a sandboxed fixer; same no-shell limits. |
-| Knowledge, supervisors for harness models | Only pasted as text before the message | Claude/agy can't **call** `search_qdrant`, `search_brain`, `consult_supervisors` the way Gemma can. |
+| Supervisors, `/supervise` (read-only), plan review, consolidator, skill-gen (`run_structured`) | claude: `-p --safe-mode --tools Read,Grep,Glob\|"" --json-schema --max-budget-usd`; agy: `-p --mode plan --sandbox --disable-slash-commands --json-schema <file> --print-timeout` | **Right tool, two bugs.** One-shot, isolated, typed JSON. Keep, but (1) `run_structured` omits `--no-session-persistence`, and (2) `--disable-slash-commands` likely disables `agy --mode plan` (needs read-only `--settings` deny-list). |
+| Chat model = Claude (`HarnessChatDriver`) | `-p --resume <id> --permission-mode acceptEdits\|plan --restricted --tools Read,Grep,Glob,Edit,Write[,Bash,WebFetch] --permission-prompt-tool mcp__atlas__approve` (`fcc07c3`), cwd = a **copy** of the folder (`~/.atlas/sessions/<id>/harness-workspaces/<model>`, re-copied and emptied every turn) | **Partially unlocked (`fcc07c3`), still boxed in.** Live command/web approvals (`approval_bridge.py` + `approval_mcp.py`) and `/add-dir` shipped on 2026-12-05, but `--restricted` still skips user/project skills, plugins, MCP servers, and `CLAUDE.md`; no streaming (spinner until final JSON); Esc kills the child without process-group SIGINT teardown; per-turn `shutil.copy2` + unpruned `rglob` hashing burn ~4s/turn on big repos. |
+| Chat model = agy | `-p --conversation <id> --mode accept-edits\|plan --sandbox [--settings <session-rules>]`, same copy | **Partially unlocked (`fcc07c3`), still boxed in.** Session command approvals via `--settings`, `/add-dir`, and JSON `status` / soft-deny notices shipped, plus `ACP_PRESETS_WITHOUT_CLIENT_WRITES` (`item 19`), but still no streaming (`stream_json=True` is never passed and `proc.communicate()` buffers), no live per-call approvals, and slow per-turn copy/hash. |
+| Hand-off (`run_workspace_task`) & full-access `/supervise` | claude: `-p --safe-mode --permission-mode acceptEdits --restricted --tools …Edit,Write --no-session-persistence` (plus `Bash,WebFetch` + approval bridge in full-access `/supervise`); agy: `-p --mode auto --sandbox` in a temp copy | Fine as a sandboxed fixer / parallel supervisor copy. |
+| Knowledge, supervisors for harness models | Only pasted as text before the message | Claude/agy still cannot **call** `search_qdrant`, `search_brain`, or `consult_supervisors` as MCP tools the way Gemma calls local tools. |
 
 ## 3. What t3code does instead
 
@@ -88,6 +95,8 @@ Read from `.t3code_ref/` (copies of `ClaudeAdapterV2.ts`, `AntigravityAdapterV2.
 Principle: **two lanes.** Keep `-p` for role calls (one-shot JSON, isolated: it is exactly what they need). Give chat and hand-off a **live session** so the harness runs with its own tools, settings, skills and approvals, and Atlas only adds what it uniquely has (supervisors, knowledge, ledger, approvals UI).
 
 ### Claude Code (chat)
+> **Design fork to resolve (§12 Decision #1):** Below originally proposed `ClaudeSDKClient` (`claude-agent-sdk`). On `2026-12-05`, [SUPERVISE_SESSION_DESIGN.md](SUPERVISE_SESSION_DESIGN.md#L83) recorded the owner's choice for Claude approvals as *"B, the prompt-tool bridge, no Agent SDK"*, and `approval_bridge.py` + `approval_mcp.py` shipped in `fcc07c3`. Before Phase 4 starts, confirm whether to stay SDK-free via long-lived `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool` or revisit `ClaudeSDKClient`.
+
 1. **Live session via the Python `claude-agent-sdk` (`ClaudeSDKClient`)**, the same route t3code takes (TS there). One client per Atlas session.
    - `permission_mode`: `ask`→`default` + `can_use_tool` → Atlas's existing approval prompt (show the Edit diff / exact command, like Gemma's); `auto-edit`→`acceptEdits`; `read-only`→`plan`; add `auto`→Claude's auto mode.
    - `setting_sources=["user","project","local"]`, **set explicitly** (t3code's `query()` doesn't pass it; don't rely on an SDK default) → your `~/.claude/skills`, plugins, MCP servers, CLAUDE.md all work (answers "will it know my skill").
@@ -233,34 +242,35 @@ Full report with sources: "Driving claude and agy from Atlas" (2026-12-05), in t
 4. **SDK settings:** set every option deliberately (6.3): explicit `setting_sources`; Edit/Write out of `allowed_tools` in ask mode; 64 MB buffer; `cli_path`; pinned SDK; idle release and reconnect.
 5. **Order:** process safety and version policy move to the front (they fix real bugs today and protect every later phase from the `--bare` flip).
 
-### 6.7 Revised order (replaces §5)
+### 6.7 Revised order (replaces §5; status audited against `HEAD` `fcc07c3` on 2026-12-07)
 **Phase 0: measure (on the Mac).**
 - Ledger: three `claude -p --resume` turns with a one-line prompt; compare `modelUsage` and `total_cost_usd` across envelopes. Repeat with two `agy -p --conversation` turns.
-- Time split: `which`, `--version`, spawn to first byte, model time, copy, each hash pass, diff; `hyperfine 'claude --version'` and `'agy --version'`.
+- Time split: `which`, `--version`, spawn to first byte, model time, copy, each hash pass, diff; `hyperfine 'claude --version'` and `'agy --version'`. *(Baseline CLI/fs measurements already reproduced on `.venv` in §8.1.)*
 - Cache: log the per-request cache fields above.
 - Conformance probe in `atlas doctor --conformance`: CLI versions; `agy acp` `initialize` (`agentCapabilities`, `agentInfo`) and `session/new` (modes, config options, models); SDK option parity.
 
-**Phase 1: ten fixes, no redesign.**
-- P1.1 Resolve each binary once per run (ladder in 6.4); cache realpath and version; floors Claude ≥ 2.1.248 (for `--restricted`), agy ≥ 1.5.20.
-- P1.2 Pin per session: spawn the cached realpath, `DISABLE_AUTOUPDATER=1`, resolve model aliases once.
-- P1.3 `start_new_session=True`; Esc = SIGINT, about 5 s, SIGTERM to the group, then SIGKILL; forward Ctrl+C; always drain stderr. (Overlaps item 18 / `HARNESS_QUICK_WINS_DESIGN.md`.)
-- P1.4 `stdin=DEVNULL` for agy when the prompt is a flag; for `claude`, write the prompt and close stdin.
-- P1.5 Judge agy by JSON `status`; surface soft-deny notices; `--print-timeout` on agy role calls; handle exit code 3.
-- P1.6 Role calls: `--no-session-persistence` for Claude; never `--resume` the chat session (two writers lose messages); fix agy plan mode vs `--disable-slash-commands`; handle missing `structured_output`.
+**Phase 1: ten fixes, no redesign (plus folded Quick Wins 16 & 18).**
+- P1.1 **Done (`2026-12-07`):** Binary `--version` cached per `(realpath, mtime_ns, size)` (`harnesses/process_group.py:cached_binary_version`), non-PATH fallback ladder (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) shipped in `resolve_cli_binary`, and non-fatal version floor warnings (`HARNESS_MIN_VERSIONS` / `check_version_floor`) surfaced by `atlas doctor` (Claude ≥ 2.1.248, agy ≥ 1.5.20, acp:agy ≥ 1.5.15).
+- P1.2 **Done (`2026-12-07`):** `DISABLE_AUTOUPDATER=1` set in `_claude_env()`; remaining: spawn cached realpath + resolve model aliases once.
+- P1.3 **Done (`2026-12-07`, folded Quick Win 18):** Extracted shared `harnesses/process_group.py` (`spawn_in_group` with `start_new_session=True`, `stop_group` sending `SIGINT → SIGTERM(pgid) → SIGKILL`, plus PID/pgid/start-time registry at `~/.atlas/harness-pids.jsonl` reaped at TUI startup & `atlas doctor --reap`); wired into `claude_code.py`, `antigravity.py`, and `acp.py`.
+- P1.4 **Done (`fcc07c3`):** `stdin=DEVNULL` for `agy` when the prompt is a flag (`antigravity.py:162`); for `claude`, write the prompt and close stdin (`claude_code.py:204,215`).
+- P1.5 **Done (`2026-12-07`):** JSON `status` checks, soft-deny notices, `--print-timeout` (`fcc07c3`), plus explicit exit-code-3 handling in `_agy_failure`.
+- P1.6 **Done (`2026-12-07`):** Added `--no-session-persistence` to `ClaudeCodeAdapter.run_structured` and `_READ_ONLY_SETTINGS` deny-list to read-only `AntigravityCLIAdapter.run_structured` (`allow_changes=False, cwd!=None`); never `--resume` the chat session; handle missing `structured_output`.
 - P1.7 Run read-only role calls from one stable folder with identical flags (shared cached prefix).
-- P1.8 Chat output to `stream-json` now (Claude `--verbose --include-partial-messages`); render deltas; read `system/init` and `api_retry`.
+- P1.8 **Done (`2026-12-07`):** Incremental line streaming + meta events shipped (`run_streaming_lines`, Claude `--output-format stream-json --verbose --include-partial-messages` + `_parse_claude_stream_event` + `_parse_claude_stream_meta_event`, `agy` `--output-format stream-json` + `_extract_agy_stream_delta` + `_extract_agy_stream_event`, `LiteLLMTransport(stream=True)`, and `on_text_delta`/`on_event` wired in `HarnessChatDriver`/`app.py` with live tool/subagent rows and retry notices).
 - P1.9 Byte-identical flags every turn; never change `--tools` mid-session (not restored on resume).
-- P1.10 Quota and auth discipline: on a Claude limit or agy "Individual quota reached", stop calls to that vendor until the reset, no retries, no second account; cap parallel agy calls (a user was suspended on 1 Dec after a burst of local ACP sessions; reinstatement is one-time); never `--bare`; auth smoke test after upgrades.
+- P1.10 **Partial-done (`2026-12-07`):** `VendorQuotaGuard` cooldown circuit-breaker and per-loop `agy_concurrency_slot(max_parallel=2)` cap shipped in `harnesses/quota_guard.py` and wired into `claude_code.py`/`antigravity.py`; never pass `--bare`; remaining: auth smoke test after upgrades.
+- **Quick Win 16 — Done (`2026-12-07`):** Claude `--resume` not-found fallback — `CLAUDE_CONVERSATION_NOT_FOUND = "No conversation found with session ID:"` in `claude_code.py`, one-shot retry without `--resume` returning `resumed_fresh=True` on `HarnessInvocationResult`, and notice in `HarnessChatDriver.run_turn`.
 
-**Phase 2: workspace foundation.** Atlas checkpoints (temp-index snapshots under `refs/atlas/...`, or a shadow `GIT_DIR` for non-git folders) so `/rewind` restores files; make the per-session workspace persistent at its current stable path; create it with `cp -c -R`; replace the hash passes with a modification-time and size manifest; exclude reference folders such as `.t3code_ref/`. Risks: sync bugs; pruning snapshot refs.
+**Phase 2: workspace foundation.** Atlas checkpoints (temp-index snapshots under `refs/atlas/...`, or a shadow `GIT_DIR` for non-git folders) so `/rewind` restores files; make the per-session workspace persistent at its current stable path; create it with `cp -c -R`; replace both unpruned `root.rglob("*")` walks (`harnesses/base.py:293`, `verify.py:113`) with shared `os.walk` pruning + a `(size, mtime_ns)` manifest; exclude reference folders such as `.t3code_ref/`. Risks: sync bugs; pruning snapshot refs.
 
-**Phase 3: in-process Atlas MCP** (amendment 3), wired into today's `-p` turns with `--mcp-config` and optionally `--permission-prompt-tool` for ask mode. Gives harness chat commands and tests before the SDK. Risks: MCP wait per spawn while on `-p`; open localhost port without the token.
+**Phase 3: in-process Atlas MCP (partial overlap with `fcc07c3`).** Live Claude approvals (`approval_bridge.py` + `approval_mcp.py`, `--permission-prompt-tool mcp__atlas__approve`) shipped in `fcc07c3`. Remaining: host an in-process Streamable HTTP MCP server on `127.0.0.1` with a per-session bearer token exposing `search_qdrant`, `search_brain`, `read_brain_note`, and (for Claude) `consult_supervisors`, wired into `-p` turns via `--mcp-config`. Risks: MCP wait per spawn while on `-p`; open localhost port without token.
 
-**Phase 4: Claude live session.** `ClaudeSDKClient` with amendment 4's options, `include_partial_messages`, `interrupt()` plus drain on Esc, `RateLimitEvent` in the status line, the Phase 3 handlers as SDK MCP tools, idle release, reconnect with `resume`. Risks: `--restricted` parity, SDK churn, buffer and hang failures, the `--bare` flip.
+**Phase 4: Claude live session.** Either `ClaudeSDKClient` (with amendment 4's options) OR SDK-free long-lived `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool` (per §12 Decision #1): `include_partial_messages`, `interrupt()` plus drain on Esc, `RateLimitEvent` in the status line / `/usage`, Phase 3 handlers as MCP tools, idle release, reconnect with `resume`. Risks: `--restricted` parity, SDK churn (if SDK chosen), buffer and hang failures, the `--bare` flip.
 
-**Phase 5: agy ACP chat driver.** Reuse `harnesses/acp.py`; `agy acp --sandbox` (+ `--process-per-session` for HTTP MCP); one session per Atlas session with `session/resume`; `session/request_permission` to Atlas's approval rail; `session/cancel` on Esc; mode and model IDs from `session/new`; floor 1.5.15. Lowest terms risk. Phases 4 and 5 can swap if piloting on the smaller change is preferred.
+**Phase 5: agy ACP chat driver.** Reuse `harnesses/acp.py` (currently `resolve_harness_model` at `tui/models.py:113-156` rejects `acp:<preset>`, and `acp.py:1002-1004` auto-answers `session/request_permission`); `agy acp --sandbox` (+ `--process-per-session` for HTTP MCP); one session per Atlas session with `session/resume`; `session/request_permission` to Atlas's approval rail; `session/cancel` on Esc; mode and model IDs from `session/new`; floor 1.5.15. Lowest terms risk. Phases 4 and 5 can swap if piloting on the smaller change is preferred.
 
-**Phase 6: opt-in snapshot worktrees and usage.** Worktree mode from 6.5; usage display from `RateLimitEvent` and quota errors; `CLAUDE_CONFIG_DIR` per account.
+**Phase 6: opt-in snapshot worktrees, usage & account profiles.** Worktree mode from 6.5; usage display from `RateLimitEvent`, `agy usage --json`, and quota errors (`/usage`); `CLAUDE_CONFIG_DIR` per account.
 
 ### 6.8 Open questions that need the Mac
 | Question | Test | Gates |
@@ -280,3 +290,119 @@ Full report with sources: "Driving claude and agy from Atlas" (2026-12-05), in t
 - Live sessions: same unmodified binary; plan sign-ins documented for the SDK, product builders told to use API keys (Atlas has no users, so neutral; `cli_path` to the owner's install keeps "unmodified Claude Code binary" literally true). `agy acp` is permitted by name ("wrapping it with a third-party user interface (e.g., via agent client protocol)") and is the lowest-risk agy mode.
 - Parallel supervisor JSON calls: not prohibited by Anthropic (shared limits); closest of all Atlas's calls to Google's undefined "raw model proxy" clause.
 - Never read OAuth tokens or call quota endpoints directly (both vendors prohibit it).
+
+---
+
+## 7. Borrowed Engineering Patterns: `pingdotgg/t3code` & `xai-org/grok-build` (Code-Verified 2026-12-07)
+
+Both repositories were inspected directly on 2026-12-07 alongside Atlas's `HEAD` (`fcc07c3`). We borrow concrete reliability, speed, TUI polish, and packaging mechanisms while keeping Lungisi/Atlas's core design intact.
+
+| Dimension | `pingdotgg/t3code` | `xai-org/grok-build` | Borrow for Atlas |
+| :--- | :--- | :--- | :--- |
+| **Harness & State** | Pure decision + transactional outbox (`Orchestrator.ts` → `EventSink.ts` → `EffectWorker.ts`); `ProviderRuntimeRecoveryService.ts`; `ProviderCommitBatch.ts` snapshot coalescing; `LiveStreamBudget.ts` | Actor `SessionActor` (`xai-grok-shell`); preflight + two-pass + error-recovery compaction (`compaction.rs`); per-attempt `DoomLoopSignalCollector` (`doom_loop.rs`, `doom_loop_recovery.rs`) | Separate pure state/event decisions from post-commit side effects; coalesce rapid deltas before persisting/rendering; cap stream buffers; add per-attempt doom-loop clean turn replay (drop partial tool-calling turns whole). |
+| **Speed & Latency** | `NodeModule.enableCompileCache`; `clonefile(2)` + 3-checkout cache (`worktreeCheckoutCache.ts`, `CheckoutCloner.ts`); `checkpointCaptureIndex.ts` scratch Git indexes + `restatIndex`; `IdleCompaction.ts` (2 min before cache TTL) | `OnceLock` HTTP clients + credential-free TLS prewarm (`prewarm.rs`); zstd JSON body compression `>=64 KiB` offloaded `>=1 MiB` (`request_compression.rs`); `git worktree add --no-checkout` + CoW/pre-warmed pools (`xai-fast-worktree`) | Prewarm API/Qdrant HTTP/TLS clients at startup; trigger auto-compaction `2 min` before prompt-cache TTL expires; use APFS `cp -c -R` / `clonefile` + scratch Git checkpoint index (`restat` instead of full re-hash); compress large JSON payloads if calling HTTP endpoints directly. |
+| **Reliability & Safety** | `processRunner.ts` (uninterruptible `onSpawn`, `SIGTERM → 1s → SIGKILL`, `8 MiB` stream cap); `os-jank.ts` (`PATH` hydration preserving `__MISE_DIFF` / `FNM_MULTISHELL_*`) | `xai-crash-handler` (`sigaction` termios restore + `0600` reports pruned to 5); `terminal_restore.rs` (Kitty keyboard pop + DA1 teardown fence); `reader_thread.rs` (`250ms` bounded join); `xai-sqlite-journal` (no WAL on NFS + single `BUSY_RETRY_BUDGET`); `xai-grok-sandbox` profiles | Escalate subprocess teardown (`SIGINT → 5s → SIGTERM(pgid) → SIGKILL`) + pid registry; hydrate login-shell `PATH` without breaking `mise`/`fnm`; run signal/panic-safe terminal restore with DA1 fence & bounded `/quit` joins; check FS type before SQLite WAL if introduced; keep Seatbelt + `PolicyRail` + optional Linux `bwrap`/`landlock`. |
+| **TUI & Visual Polish** | WASM Markdown islands (`wordsHast.ts`); Ghostty VT headers | `sticky.rs` pinned prompt headers; `anchor_on_fold`; `terminal` transparent theme (zero bg fills, ANSI bright-black idle borders, reverse-video selection); `Truecolor → 256 → 16` quantization; 5s OS light/dark + `COLORFGBG`/OSC 11; OSC 12/112 cursor tint; debounced resize; background highlight/Mermaid workers; `event_loop_stall.rs` | Reuse `record_expandable()` (`Ctrl+O`) for compact `+N/-M` edit/diff blocks; add `terminal` transparent theme + capability quantization + optional OS light/dark sync; debounce resize redraws; move heavy syntax highlighting off the render tick; add `/usage` bars & turn footer cache-hit %. |
+| **Binary & Install UX** | `scripts/install.sh` (TTY `stderr` progress, `1s/2s/4s` bounded retry avoiding `curl --retry` unbounded `Retry-After`, exit `44` on `404`, SHA-256); Node SEA + `npm-launcher/t3.mjs` sharing `~/.t3/runtime/versions/<ver>` (`5s` grace inside `launchd` `ExitTimeOut`) | `curl -fsSL https://x.ai/cli/install.sh \| bash` + `install.ps1`; `xai-grok-update` (blocking/background updates, version-cache freshness, download GC) | Ship `scripts/install.sh` + shared versioned runtime `~/.atlas/runtime/versions/<ver>` + SHA-256 verification + TTY-only `stderr` progress + bounded retry + `atlas update` / `atlas uninstall` ([BINARY_DISTRIBUTION_DESIGN.md](BINARY_DISTRIBUTION_DESIGN.md)). |
+
+### Explicitly Skipped (Preserving Lungisi / Atlas Core Design)
+- **Skip from `t3code`:** Electron desktop app, iOS/Android mobile apps, Cloudflare/T3 Connect remote relay server, Node/TypeScript Effect monorepo.
+- **Skip from `grok-build`:** Rust rewrite, Tokio actor engine, mandatory fullscreen alt-screen default (keep Atlas's scrollback-native TUI default; any fullscreen modal remains strictly opt-in), E2B cloud containers, Rhai scripting, voice/video generation.
+- **Keep Atlas invariants intact:** terminal-first, local-first hybrid (`<=14B` Gemma 4 on LM Studio → Ollama, `<15` tools) + Claude Code + `agy` + opt-in OpenRouter (`fallback: router`), plain async Python + strict Pydantic v2 (ADR 0001, zero agent frameworks, zero code-RAG), parallel `/supervise` + blind merge, `PLAN.md → review → revise → build`, Qdrant/Obsidian brain, and honest cost telemetry.
+
+---
+
+## 8. Expanded Improvements: Fast, More Reliable, Look Better (Verified on `HEAD` `fcc07c3`)
+
+### 8.1 Fast (Reproduced Local Benchmarks on `.venv`)
+Measured directly on 2026-12-07 (before → after Phase 1):
+- `atlas --help` (subprocess): **1,847.8 ms → 36.0 ms** (**51× faster**)
+- `import atlas.cli`: **1,042.9 ms → 34.5 ms** (**30× faster**; `litellm` no longer imported eagerly)
+- `harnesses/base.py` `snapshot_file_hashes(Path("."))` (485 files): **890.2 ms → 70.9 ms** (**12.5× faster**)
+- `verify.py` `_iter_source_files(Path("."))` (487 files): **677.6 ms → 3.2 ms** (**211× faster**)
+
+**Actionable Speed Track:**
+1. **Done (`2026-12-07`):** Lazy-import `litellm` via PEP 562 `__getattr__` (`router.py`, `telemetry.py`, `tui/drivers.py`) and lazy subcommand imports in `cli.py` + `~/.atlas/.env` and `~/.atlas/config.yaml` resolution.
+2. **Done (`2026-12-07`):** Replaced unpruned `root.rglob("*")` walks with pruned `os.walk` AND added `WorkspaceHashManifest` (`(size, mtime_ns, sha256)`) in `workspace_checkpoints.py`.
+3. **Partial-done (`2026-12-07`):** Shipped macOS APFS `clonefile(2)` CoW cloning (`clone_file_fast`), temp-index Git checkpoints (`WorkspaceCheckpointStore`), and detached snapshot worktrees (`create_session_worktree`) in `workspace_checkpoints.py` + `handoff.py`; opt-in chat worktree wiring remains.
+4. **Partial-done (`2026-12-07`):** Cached `--version` + `DISABLE_AUTOUPDATER=1` + non-PATH `resolve_cli_binary` fallback shipped.
+5. **Done (`2026-12-07`):** Real incremental streaming (`stream-json` for Claude & `agy`, `stream=True` in `LiteLLMTransport`, live tool/subagent rows).
+6. **Done (`2026-12-07`):** Parallel read-tool batching in chat (`PARALLEL_SAFE_CHAT_TOOLS` in `DispatchToolExecutor` + `drivers.py`, closing ADR 0002 A6).
+7. **Done (`2026-12-07`):** Auto-knowledge latency guard: `embed_query_gemini` LRU/TTL cache, `3.0s` auto-context timeout cap, and 60s Qdrant-down circuit-breaker cooldown (`knowledge.py`).
+8. **Startup HTTP client reuse & TLS prewarm + cache-aware idle compaction:** Reuse `httpx.AsyncClient` and prewarm configured API/Qdrant origins credential-free (`grok-build` `prewarm.rs`); trigger auto-compaction `2 min` before Claude's prompt-cache TTL expires (`t3code` `IdleCompaction.ts`).
+
+### 8.2 More Reliable
+1. **Orphan-proof process groups & pid reaper** (folded Quick Win 18 / P1.3: `harnesses/process_group.py`).
+2. **True read-only `agy` supervisors:** Replace `--mode plan` + `--disable-slash-commands` (`supervisors.py:305-314`, `antigravity.py:734`) with a read-only `--settings` deny-list file.
+3. **Role call `--no-session-persistence`:** Add to `ClaudeCodeAdapter.run_structured` (`claude_code.py:574-585`, P1.6).
+4. **Claude `--resume` not-found fallback** (folded Quick Win 16).
+5. **Fix cumulative `modelUsage` ledger double-counting** once Phase 0 3-turn Mac test confirms envelope semantics (§6.2).
+6. **File-restoring `/rewind --files` (`Done 2026-12-07`):** `WorkspaceCheckpointStore` captures temp-index Git checkpoints (`refs/atlas/sessions/<id>/turn-<n>` or shadow `GIT_DIR` for non-git folders) pre-turn, and `/rewind <n> --files` restores workspace files cleanly (default `/rewind [n]` keeps conversation-only behavior).
+7. **Vendor quota circuit-breaker + parallel `agy` cap (`Done 2026-12-07`):** `VendorQuotaGuard` + `agy_concurrency_slot(max_parallel=2)` in `harnesses/quota_guard.py`.
+8. **Signal/panic-safe terminal restore & bounded `/quit`:** Shared teardown restoring `termios`, popping Kitty keyboard flags once, fencing with DA1, and bounding stdin/stdout reader joins to `~250ms` (`grok-build`).
+9. **Shell env hydration + doom-loop clean replay:** Preserve `__MISE_DIFF` / `FNM_MULTISHELL_*` when hydrating login-shell `PATH` (`t3code` `os-jank.ts`); drop incomplete/looping tool turns whole on doom-loop retry (`grok-build` `doom_loop_recovery.rs`).
+10. **Wire `acp:<preset>` chat routing & live permissions (`Done 2026-12-07`):** `acp:<preset>` resolution in `tui/models.py`, `HarnessChatDriver` routing via `ACPAdapter.from_config` (per-turn process with `session/resume` fallback to `session/new`, rather than one long-lived process across turns), `on_event` tool/subagent forwarding, and `session/request_permission` routed to Atlas's `ApprovalHandler` UI in `acp.py`.
+11. **Prune uncalled post-pipeline dead code (Candidate 6 — `Done 2026-12-07`):** Deleted `engine/orchestrator.py`, `AntigravitySDKAdapter` + `_local_openai_proxy`, `net_guard.py`, `Claude outputs/mini_harness.py`, and the `harnesses` extra in `pyproject.toml` (keeping `LocalOpenAIAdapter` and its `check_auth()` for `atlas doctor`).
+12. **Extracted live backlog from [HARNESS_UPGRADE_BUILD_PLAN.md](HARNESS_UPGRADE_BUILD_PLAN.md):**
+    - *Paused C4 skills metadata:* `SkillMetadata.paths` / `requires`, `.agents/{skills,plugins}.json` and `plugin.json` discovery, `PathTriggerMatcher`, and `scripts/` / `references/` listing (aligned with `ROADMAP.md:38` portable skills repo).
+    - *Selective Wave 5 (P2):* `mcp_config.json` MCP client for Gemma/local models (subject to `check_local_tool_budget`), bidirectional `atlas acp` server mode so editors (Zed, JetBrains) can host Atlas, and optional persistent shell/tmux execution.
+
+### 8.3 Look Better (Visual & UX Polish)
+1. **Compact `+N/-M` diffstat + expandable edit blocks:** Replace blunt 12k Rich diff panels (`renderer.py:644-663`) with a per-file `+N/-M` summary, per-file accept/skip on multi-file approvals, and collapsed inline edit blocks wired into existing `renderer.record_expandable()` / `Ctrl+O` (`renderer.py:665-680`).
+2. **Live streamed tool & subagent rows:** Render `● Read …`, `● Edit … (+N -M)`, and nested subagent progress during Claude / `agy` turns instead of a static spinner until exit.
+3. **Interactive elicitation (`AskUserQuestion` / ACP forms):** Route structured questions into `select_option()` / `select_multiple_options()`.
+4. **Theme-consistent pickers:** Replace hardcoded `"bold ansigreen"` / `"ansibrightblack"` in `tui/pickers.py:120-127` with `TUITheme` tokens so `lungisi-light` and custom themes match.
+5. **Interactive arrow-key picker for `atlas -r`:** Replace raw `input("Select session number...")` in `tui/app.py:3254-3265` with the fuzzy arrow-key picker used by `/resume`.
+6. **`terminal` transparent theme & color quantization (`grok-build`):** Add a `terminal` theme (zero background fills so terminal transparency/images show through, ANSI bright-black borders, reverse-video selection), `Truecolor → 256 → 16` quantization, and optional OS light/dark polling (`auto`).
+7. **Debounced resize, background highlight, footer & `/usage` bars:** Debounce terminal resize redraws; offload heavy syntax highlighting; show elapsed time + cache-hit % + honest cost in turn footers; add `/usage` 5-hour/weekly progress bars and `[queued]` steer toolbar badge.
+8. **Headless `-p` machine output:** Add `atlas -p --output-format text|json|stream-json` for scripting/CI.
+
+---
+
+## 9. Codebase Architecture Deepening Candidates (`improve-codebase-architecture`)
+
+Largest files in `src/atlas/` today: `tui/app.py` (3,414 L; `AtlasInteractiveSession` = 2,757 L, 68 methods), `harnesses/antigravity.py` (1,512 L), `harnesses/acp.py` (1,383 L), `tui/ergonomics.py` (1,282 L), `tui/drivers.py` (1,198 L), `tui/tools.py` (1,140 L), `harnesses/local_openai.py` (1,078 L), `knowledge.py` (1,034 L), `router.py` (1,020 L), `tui/supervisors.py` (1,016 L), `local_bootstrap.py` (949 L), `harnesses/claude_code.py` (920 L).
+
+| # | Deepening Candidate | Strength | Dependency Category | Modules & Files Involved | ADR Notes |
+| :-: | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Workspace Sandbox & Checkpoint Module (`Done 2026-12-07`)** | `Strong` | `local-substitutable` | `workspace_checkpoints.py`, `tui/handoff.py`, `tui/ergonomics.py`, `tui/app.py`, `harnesses/base.py`, `verify.py` | APFS `clonefile(2)`, `WorkspaceHashManifest`, temp-index Git checkpoints (`/rewind --files`), and detached snapshot worktrees. |
+| 2 | **Harness Process & Session Runtime Module** | `Strong` | `local-substitutable` | `harnesses/claude_code.py`, `harnesses/antigravity.py`, `harnesses/acp.py`, `harnesses/approval_bridge.py`, `tui/drivers.py` | Unifies binary caching, process-group teardown, pid reaping, and NDJSON streaming. |
+| 3 | **Decompose `AtlasInteractiveSession` & Extract UI/Slash Helpers (`Done 2026-12-07`)** | `Strong` | `in-process` | `tui/app.py`, `tui/ui_helpers.py`, `tui/slash_handlers.py`, `tui/terminal_restore.py` | Extracted composer toolbar/prompt/status helpers (`ui_helpers.py`), utility/skill-gen/worktree slash handlers (`slash_handlers.py`), and `TerminalGuard` (`terminal_restore.py`), keeping full re-exports on `tui/app.py`. |
+| 4 | **Parallel Chat Read Batching / `ToolRegistry` (`Partial-done 2026-12-07`)** | `Worth exploring` | `local-substitutable` | `tui/tools.py`, `tui/drivers.py`, `harnesses/local_openai.py`, `engine/tools.py`, `engine/loop.py` | Closed unclosed **ADR 0002 A6** via `PARALLEL_SAFE_CHAT_TOOLS` in `DispatchToolExecutor`; full `WorkspaceToolkit` schema merge still optional. |
+| 5 | **Split Pure Config Module from Cloud `ModelRouter` (`Done 2026-12-07`)** | `Strong` | `in-process` + `mock` | `config_loader.py`, `router.py`, `cli.py` | Extracted pure stdlib+YAML `config_loader.py` (zero `litellm`/`httpx` imports), deep-merge for `~/.atlas/config.yaml`, and re-exports on `router.py`. |
+| 6 | **Prune Post-Pipeline Dead Modules (`Done 2026-12-07`)** | `Strong` | `in-process` | `engine/orchestrator.py` (deleted), `AntigravitySDKAdapter` (removed), `net_guard.py` (deleted), `Claude outputs/mini_harness.py` (deleted) | Intersects **ADR 0002 C5 & D1** (superseded by 2026-12-03 pipeline removal; `LocalOpenAIAdapter` retained). |
+
+**Top recommendation:** Grill **Candidate 5 + Candidate 1** first (highest measured speed/reliability leverage, zero speculative abstractions, unblocks both `curl -fsSL` packaged config resolution and file-restoring `/rewind`). Per `improve-codebase-architecture`, concrete interfaces wait until the owner picks a candidate from the HTML architecture report.
+
+---
+
+## 10. Standalone Binary Distribution (`curl -fsSL https://... | sh`)
+
+Detailed design, 8 verified packaging blockers in `src/atlas/`, installer spec, `atlas update`/`uninstall`, and GitHub Releases workflow live in [docs/BINARY_DISTRIBUTION_DESIGN.md](BINARY_DISTRIBUTION_DESIGN.md). Summary:
+- **8 verified blockers to fix first:** (1) package `defaults/{harness,models}.yaml` via `importlib.resources` (`pyproject.toml:40-41`, `router.py:26`); (2) include `~/.atlas/config.yaml` in `resolve_chat_config()` (`router.py:304-320`); (3) keep personal Mac paths/symlinks out of packaged defaults (`config/harness.yaml`, `skill_gen/resolve.py:52`); (4) add `atlas _approval-mcp` for frozen `sys.executable` (`approval_bridge.py:90-91`); (5) discover project Python instead of Atlas's `sys.executable` in `verify.py:85,306,314,320`; (6) fix `parents[3]` repo-root guard in `skill_gen/{preview,install}.py`; (7) load `~/.atlas/.env` before cwd `.env` (`cli.py:102`); (8) optional `lungisi` CLI entrypoint (`pyproject.toml:35`).
+- **Rollout:** Phase 1 `scripts/install.sh` + `uv`-managed isolated Python 3.12 runtime under `~/.atlas/runtime/versions/<version>/venv` (`~80–120 ms` warm startup after lazy `litellm`, zero macOS Gatekeeper signing friction); optional Phase 2 `PyApp` native single-file binary wrapper.
+
+---
+
+## 11. Unified Phased Execution Roadmap
+
+- **Phase 0 — Doc Consolidation, HTML Architecture Report & Opt-in Mac Probes:** Consolidate `docs/HARNESS_*.md` + `docs/BINARY_DISTRIBUTION_DESIGN.md` (done 2026-12-07), grill chosen deepening candidate(s) from the HTML architecture report, and run opt-in Mac probes (3-turn Claude `--resume` ledger test, `agy --version` / `agy acp` conformance, `agy` read-only `--settings` test).
+- **Phase 1 — Instant Speed & Reliability Wins (`Done 2026-12-07`, except P1.7/P1.8/P1.9/P1.10):** Lazy-import `litellm` + CLI subcommands + `~/.atlas/config.yaml` & `~/.atlas/.env`; pruned `os.walk` in `snapshot_file_hashes` & `_iter_source_files`; version cache + `DISABLE_AUTOUPDATER=1`; shared `process_group.py` (`SIGINT → SIGTERM(pg) → SIGKILL` + pid reaper at TUI startup & `atlas doctor --reap`); Claude `--resume` fallback + `--no-session-persistence` on `run_structured`; read-only `agy` `_READ_ONLY_SETTINGS` deny-list + exit-code-3 error. (Ledger delta fix remains gated on Phase 0 Mac probe.)
+- **Phase 2 — Live Streaming, ACP Chat, In-Process MCP & Visual Polish (`Done 2026-12-07`):** Shipped incremental streaming + live tool/subagent/`init`/`api_retry`/`rate_limit` event rows across Claude (`stream-json --verbose --include-partial-messages`), `agy` (`stream-json`), and `LiteLLMTransport(stream=True)`; localhost bearer-token HTTP MCP server (`mcp_http.py`) exposing `search_qdrant`, `search_brain`, `read_brain_note`, and (for Claude, with per-call approval and telemetry) `consult_supervisors`; `acp:<preset>` chat routing (per-turn ACP spawn + `session/resume` fallback) + live `session/request_permission` UI; `+N/-M` diffstat (`summarize_unified_diff`) + `Ctrl+O` expandable long diffs (`max_inline_lines=80`); theme-aware `pickers.py`; fuzzy arrow-key `atlas -r` picker; `/usage` quota progress bars (`tui/usage.py`) + cache-hit % in `/tokens`; and `atlas -p --output-format text|json|stream-json`. *(Follow-on UX polish: persistent single-process ACP chat loop, persistent multi-turn Claude stdin loop with `[queued]` steer, AskUserQuestion elicitation picker, and terminal theme quantization can layer onto Phase 3.)*
+- **Phase 3 — Workspace Checkpoints & Codebase Deepening (`Done 2026-12-07`):** Shipped Candidate 6 dead-code pruning, Candidate 1 (`workspace_checkpoints.py` APFS `clonefile(2)`, `WorkspaceHashManifest`, temp-index Git checkpoints for git & non-git repos, `/rewind <n> --files`, detached snapshot worktrees + `diff_session_worktree` / `apply_session_worktree` / `prune_old_worktrees`, opt-in `--worktree` + `/worktree`), Candidate 5 (`config_loader.py` pure YAML config split), Candidate 3 (`tui/ui_helpers.py`, `tui/slash_handlers.py`, `tui/terminal_restore.py`), Candidate 4 parallel chat read batching (`PARALLEL_SAFE_CHAT_TOOLS` / ADR 0002 A6), `knowledge.py` embedding cache + 3s timeout cap + 60s Qdrant circuit-breaker, `quota_guard.py` (`VendorQuotaGuard` + `agy_concurrency_slot`), `resolve_cli_binary` fallback ladder, and `HARNESS_MIN_VERSIONS` floor warnings in `atlas doctor`. *(Opt-in live Mac probes remain interactive-only per `AGENTS.md`.)*
+  - *Review fixes (round 4, 2026-12-07):* `atlas --worktree` alone now starts chat (was help + exit 2); `.env` from the checkout and `~/.atlas/.env` only, never the folder Atlas runs in; checkpoints keyed by assistant replies (`_checkpoint_index`) so `/rewind --files` after an earlier rewind restores the current branch, and capped at 20 refs per session; `/worktree apply` uses plain `git apply` (works on unstaged and untracked files, leaves the staging area alone) and moves the base forward; `prune_old_worktrees` skips the running session and unapplied work and unregisters from the owning repo; quota cooldowns follow `api_error_status` and no longer match `429` inside IDs; one approval prompt at a time.
+- **Phase 4 — Standalone `curl -fsSL` Binary Distribution (`Done 2026-12-07`, Approach A):** Fixed all 8 packaging blockers (`atlas.defaults/*.yaml`, `lungisi` entrypoint, `atlas _approval-mcp`, `_discover_target_python`, `detect_atlas_install_root`, `~/.atlas/config.yaml`, `~/.atlas/.env`); shipped `scripts/install.sh`, `src/atlas/installer.py` (`atlas update` / `atlas uninstall`), and `.github/workflows/release.yml` defaulting to `professorshabs/agentic_workflow`.
+
+---
+
+## 12. Owner Decisions (2026-12-07)
+
+Locked in on 2026-12-07:
+1. **Claude live-session path:** **Stay SDK-free** (`claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool` + existing `approval_bridge.py` / `approval_mcp.py`).
+2. **Dead pipeline modules (Candidate 6):** **Delete uncalled pipeline code** (`engine/orchestrator.py`, `AntigravitySDKAdapter` + `_local_openai_proxy`, `net_guard.py`, `LocalOpenAIAdapter.run_workspace_task`, `Claude outputs/mini_harness.py`), keeping `LocalOpenAIAdapter.check_auth()` for `atlas doctor`.
+3. **Binary distribution & branding:** **Ship `scripts/install.sh` + `uv`-managed isolated runtime**, exposing both `atlas` and `lungisi` commands, with default release repository confirmed as `professorshabs/agentic_workflow`.
+4. **Execution start:** **Phase 1 speed & reliability wins done (`2026-12-07`)** (with Candidate 5 partial: lazy `litellm` imports + partial `~/.atlas/config.yaml` deep-merge over defaults, full router config split deferred; Candidate 1 workspace checkpoint module not started beyond pruned `os.walk` scans).
+
+Still open before Phases 2–4:
+5. **Quick Win 18 optional pipe watchdog:** Whether to keep Approach B (`process_group` + pid registry, shipped in Phase 1) or add Approach C (`/bin/sh` pipe watchdog).
+6. **Opt-in live Mac probes:** Permission to run `ATLAS_AGY_CONTRACT=1`, `ATLAS_ACP_CONTRACT=1`, and the 3-turn Claude `--resume` ledger probe.

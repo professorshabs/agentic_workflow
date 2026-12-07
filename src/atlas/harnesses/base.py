@@ -184,6 +184,7 @@ class HarnessInvocationResult(StrictModel):
     api_cost_usd: float | None = None
     usage_reported: bool = False
     exit_code: int = 0
+    resumed_fresh: bool = False
 
 
 def scoped_subprocess_env(
@@ -290,25 +291,39 @@ def snapshot_file_hashes(
         return {}
     root = app_dir.resolve()
     hashes: dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if not include_ignored and any(part in _WORKSPACE_IGNORED_DIRS for part in rel.parts):
-            continue
-        if path.name == ".gitkeep" and not include_ignored:
-            continue
-        if path.is_symlink():
-            target = path.resolve()
-            if root not in target.parents and not skip_escaping_symlinks:
-                raise ValueError(f"Symlink escapes workspace directory: {path}")
-            continue
-        if not path.is_file():
-            continue
-        rel_str = (
-            rel.as_posix()
-            if include_ignored
-            else _validate_relative_app_path(rel.as_posix())
-        )
-        hashes[rel_str] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if not include_ignored and dname in _WORKSPACE_IGNORED_DIRS:
+                continue
+            full_dir = cur_dir / dname
+            if full_dir.is_symlink():
+                target = full_dir.resolve()
+                if root not in target.parents and not skip_escaping_symlinks:
+                    raise ValueError(f"Symlink escapes workspace directory: {full_dir}")
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if not include_ignored and (fname == ".gitkeep" or fname in _WORKSPACE_IGNORED_DIRS):
+                continue
+            path = cur_dir / fname
+            if path.is_symlink():
+                target = path.resolve()
+                if root not in target.parents and not skip_escaping_symlinks:
+                    raise ValueError(f"Symlink escapes workspace directory: {path}")
+                continue
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            rel_str = (
+                rel.as_posix()
+                if include_ignored
+                else _validate_relative_app_path(rel.as_posix())
+            )
+            hashes[rel_str] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
 
 

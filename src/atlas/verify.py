@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -110,13 +111,14 @@ def _iter_source_files(app_dir: Path) -> list[Path]:
         return []
     root = app_dir.resolve()
     files: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(root)
-        if any(part in _IGNORED_DIRS for part in rel.parts):
-            continue
-        files.append(path)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+        for fname in sorted(filenames):
+            if fname in _IGNORED_DIRS:
+                continue
+            full = Path(dirpath) / fname
+            if full.is_file():
+                files.append(full)
     return files
 
 
@@ -295,15 +297,47 @@ async def _run_python_checks(
     return checks
 
 
+def _discover_target_python(app_dir: Path) -> str:
+    """Prefer the target project's virtualenv Python; avoid Atlas's isolated runtime."""
+    rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+    proj_venv = app_dir / ".venv" / rel
+    if proj_venv.is_file() and os.access(proj_venv, os.X_OK):
+        return str(proj_venv)
+    in_atlas_runtime = ".atlas/runtime/" in sys.executable.replace("\\", "/")
+    if not getattr(sys, "frozen", False) and not in_atlas_runtime:
+        return sys.executable
+    return shutil.which("python3") or shutil.which("python") or sys.executable
+
+
+def _python_has_pytest(python_exe: str) -> bool:
+    """Check whether `python_exe` itself can import `pytest`."""
+    try:
+        if Path(python_exe).resolve() == Path(sys.executable).resolve():
+            return importlib.util.find_spec("pytest") is not None
+    except OSError:
+        pass
+    try:
+        probe = subprocess.run(
+            [python_exe, "-c", "import pytest"],
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 async def _verify_python(
     app_dir: Path, timeout: float, lint_exclude: list[str] | None = None
 ) -> list[CheckResult]:
     env = _python_env(app_dir)
-    pytest_available = importlib.util.find_spec("pytest") is not None
+    target_python = _discover_target_python(app_dir)
+    pytest_available = _python_has_pytest(target_python)
     needs_isolated_install = _has_external_python_deps(app_dir) or not pytest_available
 
     if not needs_isolated_install:
-        return await _run_python_checks(app_dir, sys.executable, timeout, env, lint_exclude)
+        return await _run_python_checks(app_dir, target_python, timeout, env, lint_exclude)
 
     with tempfile.TemporaryDirectory(prefix="atlas-verify-") as tmpdir:
         venv_dir = Path(tmpdir) / "venv"
@@ -311,13 +345,13 @@ async def _verify_python(
         if uv_exe:
             venv_res = await _run_subprocess(
                 "python-venv",
-                [uv_exe, "venv", "--python", sys.executable, str(venv_dir)],
+                [uv_exe, "venv", "--python", target_python, str(venv_dir)],
                 app_dir,
                 timeout,
             )
         else:
             venv_res = await _run_subprocess(
-                "python-venv", [sys.executable, "-m", "venv", str(venv_dir)], app_dir, timeout
+                "python-venv", [target_python, "-m", "venv", str(venv_dir)], app_dir, timeout
             )
         if not venv_res.passed:
             return [venv_res]

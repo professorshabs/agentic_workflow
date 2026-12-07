@@ -25,6 +25,7 @@ from atlas.harnesses.base import (
     snapshot_file_hashes,
 )
 from atlas.schemas import StrictModel
+from atlas.workspace_checkpoints import clone_file_fast
 
 from .models import resolve_harness_model
 
@@ -88,7 +89,7 @@ def _copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) -
                 or _is_sensitive_snapshot_path(rel_dir / fname)
             ):
                 continue
-            shutil.copy2(sfile, dst / rel_dir / fname)
+            clone_file_fast(sfile, dst / rel_dir / fname)
 
 
 def compute_workspace_diff(

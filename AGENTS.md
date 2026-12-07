@@ -6,8 +6,9 @@
 > instructions in your prompt.
 
 Atlas is a terminal coding agent: it works in any folder through the model harnesses (local
-Gemma 4, Claude Code, `agy`, OpenRouter on request), with read-only supervisors and a
-plan -> review -> build flow for new projects. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
+Gemma 4, Claude Code, `agy`, OpenRouter on request), with supervisors (read-only for guidance
+and plan review; each in its own copy under `/supervise`) and a plan -> review -> build flow
+for new projects. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
 The spec-to-app pipeline was removed on 2026-12-03; older plans in `docs/` are history.
 
 ## Standing rules from the owner
@@ -66,8 +67,12 @@ Install the hooks once per clone: `pre-commit install --hook-type pre-commit --h
 - **Tests never call the real harnesses.** Stub `consult_supervisors_parallel`, the chat
   drivers, `run_scratch_handoff` and `discover_available_harness_models` (it runs
   `agy models`); see `tests/test_plan_review_build.py`.
-- **Real CLI contract tests are opt-in** and never use the owner's login:
-  `ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude`
-  (mock Anthropic API, throwaway HOME). `ATLAS_AGY_CONTRACT=1 … -k real_agy` uses the real
-  `agy` login and a few tokens.
+- **Real CLI and live tests are opt-in:**
+  - `ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude`: the
+    installed `claude` against a mock Anthropic API in a throwaway HOME (never the owner's login).
+  - `ATLAS_AGY_CONTRACT=1 … -k real_agy` (model: `ATLAS_AGY_CONTRACT_MODEL`, default
+    `gemini-4-neon-medium`), `ATLAS_ACP_CONTRACT=1 pytest tests/test_acp_adapter.py` and
+    `ATLAS_LIVE_HARNESS_TESTS=1 pytest tests/test_skill_gen_m2.py`: the owner's real `agy` /
+    `claude` login and a few tokens: ask the owner before running them.
+  - `ATLAS_SEATBELT_CONTRACT=1`: the macOS Seatbelt sandbox, no tokens.
 - Commit messages follow the existing style: `feat: …`, `fix: …`, `refactor: …`, `docs: …`.

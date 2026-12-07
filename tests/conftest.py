@@ -10,6 +10,7 @@ starts with provider credentials removed (tests that need one set a fake value).
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -32,3 +33,23 @@ def _no_real_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith(_CREDENTIAL_PREFIXES) or any(m in key for m in _CREDENTIAL_MARKERS):
             monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_checkout_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`atlas.cli.main()` must never load the developer's real `.env` (real keys) in a test."""
+    import atlas.cli
+
+    monkeypatch.setattr(atlas.cli, "_checkout_dotenv_path", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pid_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep test PID tracking, caches, and binary fallback isolated from host state."""
+    from atlas.harnesses.quota_guard import DEFAULT_QUOTA_GUARD
+    from atlas.knowledge import clear_knowledge_caches
+
+    monkeypatch.setenv("ATLAS_PID_REGISTRY", str(tmp_path / "harness-pids.jsonl"))
+    monkeypatch.setenv("ATLAS_DISABLE_BINARY_FALLBACK", "1")
+    DEFAULT_QUOTA_GUARD.clear()
+    clear_knowledge_caches()

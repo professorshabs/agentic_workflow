@@ -24,7 +24,7 @@ ALIAS_DEFAULT_ARGS: dict[str, tuple[str, ...]] = {"undo": ("1",)}
 KNOWN_COMMANDS: frozenset[str] = frozenset(
     {
         "model", "supervise", "supervisors", "handoff", "qdrant", "brain", "permissions",
-        "local", "tokens", "compact", "clear", "resume", "history", "verify", "doctor",
+        "local", "tokens", "usage", "compact", "clear", "resume", "history", "verify", "doctor",
         "generate-skill", "help", "exit",
         # Wave 4 (ADR 0002 D3/D4/B9/C7)
         "plan", "context", "rewind", "fork", "grill-me", "goal", "learn", "btw", "diff",
@@ -33,6 +33,8 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "edit-prompt", "multiline", "expand", "copy", "export", "theme", "jobs", "stream",
         # Phase 2 access (docs/SUPERVISE_SESSION_DESIGN.md)
         "add-dir",
+        # Phase 3 isolated chat worktree
+        "worktree",
     }
 )
 

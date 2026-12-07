@@ -1,38 +1,20 @@
-"""Google Antigravity CLI (`agy`) and Python SDK (`LocalOpenAIAgentConfig`) adapters."""
+"""Google Antigravity CLI (`agy`) adapter."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import http.server
-import importlib
-import importlib.metadata
-import importlib.util
 import json
 import logging
 import os
 import re
 import shutil
-import socketserver
 import tempfile
-import threading
 import time
-import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from atlas.local_models import LocalModelCandidate
-from atlas.net_guard import (
-    MAX_PROXY_BODY_BYTES,
-    RequestBodyTooLargeError,
-    is_local_client_request,
-    raw_request_target,
-)
 from atlas.schemas import AuthMode, CostSource, WorkspaceBuildResult
-from atlas.verify import credential_free_env
 
 from .base import (
     AuthStatus,
@@ -47,8 +29,17 @@ from .base import (
     scoped_subprocess_env,
     snapshot_file_hashes,
     snapshot_git_status,
-    workspace_signature,
 )
+from .process_group import (
+    cached_binary_version,
+    default_pid_registry_path,
+    forget_pid,
+    resolve_cli_binary,
+    run_streaming_lines,
+    spawn_in_group,
+    stop_group,
+)
+from .quota_guard import DEFAULT_QUOTA_GUARD, agy_concurrency_slot
 
 _AUTH_ERROR_MARKERS = (
     "auth",
@@ -105,25 +96,22 @@ _NO_TOOLS_SETTINGS: dict[str, Any] = {
         ]
     },
 }
-
-
-@contextlib.contextmanager
-def _credentials_hidden_from_children() -> Iterator[None]:
-    """Hide credentials from processes the Antigravity SDK starts.
-
-    The SDK launches its local harness with a copy of ``os.environ`` (its ``env`` option can
-    only add variables), and the local model's ``run_command`` tool runs inside that harness.
-    Without this, every key Atlas loaded from `.env` (OpenRouter, Anthropic, Gemini, GitHub)
-    would be readable by the model and could end up in the generated app.
-    """
-    keep = credential_free_env()
-    hidden = {key: value for key, value in os.environ.items() if key not in keep}
-    for key in hidden:
-        os.environ.pop(key, None)
-    try:
-        yield
-    finally:
-        os.environ.update(hidden)
+_READ_ONLY_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        ]
+    },
+}
 
 
 def _antigravity_env(auth: str | None = None) -> dict[str, str]:
@@ -154,33 +142,53 @@ async def _run_agy(
     timeout_seconds: float,
     cwd: Path | None = None,
 ) -> tuple[int, str, str]:
+    registry = default_pid_registry_path()
+    is_probe = any(flag in args for flag in ("--version", "--help", "models"))
+    if not is_probe:
+        cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("agy")
+        if cooldown_reason:
+            raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        async with agy_concurrency_slot():
+            proc = await spawn_in_group(
+                *args,
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                registry_path=registry,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout_seconds
+                )
+            except TimeoutError:
+                await stop_group(
+                    proc,
+                    interrupt_grace=1.0,
+                    term_grace=1.0,
+                    prefer_sigint=True,
+                    registry_path=registry,
+                )
+                raise HarnessError(
+                    f"Antigravity CLI timed out after {timeout_seconds:.0f}s."
+                ) from None
+            except asyncio.CancelledError:
+                await stop_group(
+                    proc,
+                    interrupt_grace=5.0,
+                    term_grace=1.0,
+                    prefer_sigint=True,
+                    registry_path=registry,
+                )
+                raise
+            finally:
+                pid = getattr(proc, "pid", None)
+                if proc.returncode is not None and isinstance(pid, int):
+                    forget_pid(registry, pid)
     except OSError as exc:
-        # Missing/non-executable binary, or E2BIG: `agy -p` takes the prompt as one argv
-        # entry, which Linux caps at 128 KiB. Raising HarnessError lets `fallback: router`
-        # take over instead of crashing the stage.
         raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise HarnessError(
-            f"Antigravity CLI timed out after {timeout_seconds:.0f}s."
-        ) from None
-    except asyncio.CancelledError:
-        # A cancelled run (Esc / Ctrl+C in chat) must not leave `agy` editing files.
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        raise
     return (
         proc.returncode or 0,
         stdout_b.decode("utf-8", errors="replace"),
@@ -321,6 +329,12 @@ def _agy_failure(
             "Run `agy` to sign in or set `GEMINI_API_KEY`.",
             usage=usage,
         )
+    if rc == 3:
+        return HarnessError(
+            f"Antigravity CLI timed out for role '{role}' (exit=3): {msg}",
+            usage=usage,
+        )
+    DEFAULT_QUOTA_GUARD.record_quota_error("agy", msg)
     return HarnessError(
         f"Antigravity CLI {action} for role '{role}' (exit={rc}): {msg}", usage=usage
     )
@@ -460,7 +474,63 @@ async def _agy_optional_args(
     return out
 
 
-_STREAM_TEXT_TYPES = frozenset({"assistant", "message", "text", "delta", "content_block_delta"})
+_STREAM_TEXT_TYPES = frozenset(
+    {"assistant", "message", "text", "delta", "content_block_delta", "step_update"}
+)
+
+
+def _extract_agy_stream_delta(line: str) -> str:
+    raw = line.strip()
+    if not raw.startswith("{"):
+        return ""
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    if isinstance(obj.get("text_delta"), str):
+        return str(obj["text_delta"])
+    if str(obj.get("type") or "").lower() in _STREAM_TEXT_TYPES:
+        return _stream_event_text(obj)
+    return ""
+
+
+def _extract_agy_stream_event(line: str) -> dict[str, Any] | None:
+    """Extract normalized init/tool/subagent event from an `agy stream-json` NDJSON line."""
+    raw = line.strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    etype = str(obj.get("type") or "").lower()
+    if etype == "init":
+        return {"type": "init", "model": str(obj.get("model") or "")}
+    if etype == "step_update":
+        sub = obj.get("subagent_info")
+        if sub:
+            summary = (
+                str(sub.get("name") or sub.get("task") or sub.get("status") or "subagent")
+                if isinstance(sub, dict)
+                else str(sub)
+            )
+            return {"type": "subagent", "tool_name": "Subagent", "summary": summary[:120]}
+        tool_name = str(obj.get("tool_name") or "").strip()
+        if tool_name:
+            info = obj.get("tool_info")
+            summary = ""
+            if isinstance(info, dict):
+                summary = next(
+                    (str(v) for v in info.values() if isinstance(v, str) and v.strip()), ""
+                )
+            elif isinstance(info, str):
+                summary = info.strip()
+            return {"type": "tool_use", "tool_name": tool_name, "summary": summary[:120]}
+    return None
 _STREAM_RESULT_TYPES = frozenset({"result", "final", "done", "complete"})
 
 
@@ -578,18 +648,21 @@ class AntigravityCLIAdapter(HarnessAdapter):
     provider = "antigravity"
 
     def _find_binary(self) -> str | None:
-        return shutil.which("agy")
+        return resolve_cli_binary("agy", which_fn=shutil.which)
 
     async def _version(self, binary: str) -> str | None:
-        try:
-            rc, out, _ = await _run_agy(
-                [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
-            )
-            if rc == 0 and out.strip():
-                return out.strip().splitlines()[0]
-        except Exception:
-            pass
-        return None
+        async def _probe() -> str | None:
+            try:
+                rc, out, _ = await _run_agy(
+                    [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
+                )
+                if rc == 0 and out.strip():
+                    return out.strip().splitlines()[0]
+            except Exception:
+                pass
+            return None
+
+        return await cached_binary_version(binary, _probe)
 
     async def list_models(
         self, *, auth: str | None = None, timeout_seconds: float = 10.0
@@ -718,6 +791,10 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 lockdown_path = Path(tmpdir) / "no_tools_settings.json"
                 lockdown_path.write_text(json.dumps(_NO_TOOLS_SETTINGS), encoding="utf-8")
                 effective_settings = lockdown_path
+            elif effective_settings is None and not allow_changes and cwd is not None:
+                ro_path = Path(tmpdir) / "read_only_settings.json"
+                ro_path.write_text(json.dumps(_READ_ONLY_SETTINGS), encoding="utf-8")
+                effective_settings = ro_path
             optional = await _agy_optional_args(
                 binary, env, effort=effort, add_dirs=add_dirs, settings_path=effective_settings
             )
@@ -787,6 +864,8 @@ class AntigravityCLIAdapter(HarnessAdapter):
         settings_path: Path | None = None,
         stream_json: bool = False,
         skipped: list[str] | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `agy -p`, preserving `--conversation`.
 
@@ -822,9 +901,40 @@ class AntigravityCLIAdapter(HarnessAdapter):
             f"{max(1, int(timeout_seconds))}s",
         ]
         started = time.monotonic()
-        rc, out, err = await _run_agy(
-            args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
-        )
+        if use_stream and (on_text_delta is not None or on_event is not None):
+            cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("agy")
+            if cooldown_reason:
+                raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
+
+            def _on_agy_line(line: str) -> None:
+                if on_text_delta is not None:
+                    chunk = _extract_agy_stream_delta(line)
+                    if chunk:
+                        on_text_delta(chunk)
+                if on_event is not None:
+                    ev = _extract_agy_stream_event(line)
+                    if ev is not None:
+                        on_event(ev)
+
+            try:
+                async with agy_concurrency_slot():
+                    rc, out, err = await run_streaming_lines(
+                        args,
+                        env=env,
+                        cwd=cwd.resolve(),
+                        timeout_seconds=timeout_seconds + 15.0,
+                        on_stdout_line=_on_agy_line,
+                    )
+            except OSError as exc:
+                raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
+            except TimeoutError:
+                raise HarnessError(
+                    f"Antigravity CLI timed out after {timeout_seconds + 15.0:.0f}s."
+                ) from None
+        else:
+            rc, out, err = await _run_agy(
+                args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
+            )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
         if skipped is not None:
             skipped.extend(agy_skipped_actions(err))
@@ -937,576 +1047,5 @@ class AntigravityCLIAdapter(HarnessAdapter):
             elapsed_ms=elapsed_ms,
             exit_code=rc,
             **meta,
-        )
-        return build_result, invocation
-
-
-async def _wait_for_stall(app_dir: Path, stall_seconds: float, poll_seconds: float) -> float:
-    """Return (seconds idle) once no file in `app_dir` has changed for `stall_seconds`."""
-    last = workspace_signature(app_dir)
-    last_change = time.monotonic()
-    while True:
-        await asyncio.sleep(poll_seconds)
-        current = workspace_signature(app_dir)
-        now = time.monotonic()
-        if current != last:
-            last, last_change = current, now
-        elif now - last_change >= stall_seconds:
-            return now - last_change
-
-
-async def _cancel_quietly(task: asyncio.Future[Any], grace_seconds: float = 10.0) -> None:
-    if task.done():
-        return
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await asyncio.wait_for(task, timeout=grace_seconds)
-
-
-logger = logging.getLogger("atlas.harnesses.antigravity")
-
-
-def _is_command_outside_workspace(
-    resolved_app_dir: Path,
-    args: Any,
-    *,
-    require_sandbox: bool = False,
-) -> bool:
-    """Return True when a `run_command` invocation sets a `Cwd` outside `resolved_app_dir`."""
-    if not isinstance(args, dict):
-        return True
-    if require_sandbox and args.get("BypassSandbox"):
-        return True
-    raw_cwd = args.get("Cwd")
-    if raw_cwd is None:
-        return False
-    if not isinstance(raw_cwd, str) or not raw_cwd.strip():
-        return True
-    cwd_path = Path(raw_cwd)
-    try:
-        resolved_cwd = (
-            cwd_path.resolve()
-            if cwd_path.is_absolute()
-            else (resolved_app_dir / cwd_path).resolve()
-        )
-    except OSError:
-        return True
-    return resolved_cwd != resolved_app_dir and resolved_app_dir not in resolved_cwd.parents
-
-
-_HOP_BY_HOP_REQ_HEADERS = frozenset(
-    {"host", "content-length", "transfer-encoding", "connection", "accept-encoding"}
-)
-_HOP_BY_HOP_RESP_HEADERS = frozenset(
-    {"transfer-encoding", "content-length", "connection", "keep-alive", "content-encoding"}
-)
-
-
-def _rewrite_chat_completion_body(
-    raw_body: bytes,
-    *,
-    reasoning_effort: str | None,
-    max_completion_tokens: int | None,
-) -> bytes:
-    """Shape an OpenAI `/chat/completions` JSON payload for a local model server."""
-    if not raw_body:
-        return raw_body
-    try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return raw_body
-    if not isinstance(payload, dict):
-        return raw_body
-
-    if reasoning_effort is not None:
-        payload["reasoning_effort"] = reasoning_effort
-    if max_completion_tokens is not None:
-        existing_mct = payload.get("max_completion_tokens")
-        if (
-            isinstance(existing_mct, (int, float))
-            and not isinstance(existing_mct, bool)
-            and int(existing_mct) > 0
-        ):
-            payload["max_completion_tokens"] = min(int(existing_mct), max_completion_tokens)
-        else:
-            payload["max_completion_tokens"] = max_completion_tokens
-        existing_mt = payload.get("max_tokens")
-        if (
-            isinstance(existing_mt, (int, float))
-            and not isinstance(existing_mt, bool)
-            and int(existing_mt) > 0
-        ):
-            payload["max_tokens"] = min(int(existing_mt), max_completion_tokens)
-
-    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-
-def _read_request_body(
-    handler: http.server.BaseHTTPRequestHandler,
-    *,
-    max_bytes: int = MAX_PROXY_BODY_BYTES,
-) -> bytes:
-    """Read a request body from `Content-Length` or `Transfer-Encoding: chunked`.
-
-    Raises `RequestBodyTooLargeError` as soon as the body would exceed `max_bytes`,
-    without reading the rest, so a hostile client cannot make the proxy buffer gigabytes.
-    """
-    transfer_encoding = str(handler.headers.get("Transfer-Encoding") or "").lower()
-    if "chunked" in transfer_encoding:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            size_line = handler.rfile.readline(1024)
-            if not size_line:
-                break
-            size_token = size_line.split(b";", 1)[0].strip()
-            if not size_token:
-                continue
-            try:
-                chunk_size = int(size_token, 16)
-            except ValueError:
-                break
-            if chunk_size == 0:
-                while True:
-                    trailer = handler.rfile.readline(8192)
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
-                break
-            if chunk_size < 0 or total + chunk_size > max_bytes:
-                raise RequestBodyTooLargeError(max_bytes, received=total + max(chunk_size, 0))
-            chunks.append(handler.rfile.read(chunk_size))
-            total += chunk_size
-            handler.rfile.readline(1024)
-        return b"".join(chunks)
-
-    raw_length = handler.headers.get("Content-Length")
-    if not raw_length:
-        return b""
-    try:
-        length = max(0, int(raw_length))
-    except ValueError:
-        return b""
-    if length > max_bytes:
-        raise RequestBodyTooLargeError(max_bytes, received=length)
-    return handler.rfile.read(length) if length else b""
-
-
-class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-
-@contextlib.contextmanager
-def _local_openai_proxy(
-    upstream_base_url: str,
-    *,
-    reasoning_effort: str | None = None,
-    max_completion_tokens: int | None = None,
-) -> Iterator[str]:
-    """Run a loopback proxy shaping `/chat/completions` payloads, or pass through unchanged."""
-    if reasoning_effort is None and max_completion_tokens is None:
-        yield upstream_base_url
-        return
-
-    parts = urllib.parse.urlsplit(upstream_base_url)
-    upstream_origin = f"{parts.scheme}://{parts.netloc}"
-    upstream_prefix = parts.path.rstrip("/")
-    client = httpx.Client(timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0))
-
-    class _ProxyHandler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-        def _reject(self, status: int, message: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(message)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(message)
-            self.close_connection = True
-
-        def _forward(self, method: str) -> None:
-            address: Any = self.server.server_address
-            port = int(address[1])
-            if not is_local_client_request(
-                headers=self.headers,
-                port=port,
-                client_host=str(self.client_address[0]) if self.client_address else None,
-                request_target=raw_request_target(self.requestline, self.path),
-            ):
-                self._reject(403, b"Forbidden")
-                return
-            try:
-                raw_body = _read_request_body(self) if method in ("POST", "PUT") else b""
-            except RequestBodyTooLargeError:
-                self._reject(413, b"Request body too large")
-                return
-            path_only = urllib.parse.urlsplit(self.path).path.rstrip("/")
-            if method == "POST" and path_only.endswith("/chat/completions"):
-                raw_body = _rewrite_chat_completion_body(
-                    raw_body,
-                    reasoning_effort=reasoning_effort,
-                    max_completion_tokens=max_completion_tokens,
-                )
-
-            fwd_headers = {
-                k: v
-                for k, v in self.headers.items()
-                if k.lower() not in _HOP_BY_HOP_REQ_HEADERS
-            }
-            fwd_headers["accept-encoding"] = "identity"
-            target_url = f"{upstream_origin}{self.path}"
-
-            try:
-                with client.stream(
-                    method, target_url, headers=fwd_headers, content=raw_body or None
-                ) as resp:
-                    self.send_response(resp.status_code)
-                    for hk, hv in resp.headers.items():
-                        if hk.lower() in _HOP_BY_HOP_RESP_HEADERS:
-                            continue
-                        self.send_header(hk, hv)
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    for chunk in resp.iter_bytes():
-                        if not chunk:
-                            continue
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError, httpx.HTTPError):
-                return
-
-        def do_GET(self) -> None:
-            self._forward("GET")
-
-        def do_POST(self) -> None:
-            self._forward("POST")
-
-        def do_PUT(self) -> None:
-            self._forward("PUT")
-
-        def do_DELETE(self) -> None:
-            self._forward("DELETE")
-
-        def do_HEAD(self) -> None:
-            self._forward("HEAD")
-
-        def do_OPTIONS(self) -> None:
-            self._forward("OPTIONS")
-
-    server = _ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        port = server.server_address[1]
-        yield f"http://127.0.0.1:{port}{upstream_prefix}"
-    finally:
-        client.close()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
-
-
-class AntigravitySDKAdapter:
-    """Google Antigravity Python SDK adapter for local Ollama / LM Studio execution."""
-
-    harness = "antigravity_sdk"
-
-    def package_version(self) -> str | None:
-        try:
-            # find_spec raises (rather than returning None) when the parent
-            # ``google`` namespace package itself is not installed.
-            if importlib.util.find_spec("google.antigravity") is None:
-                return None
-        except (ImportError, ValueError):
-            return None
-        try:
-            return importlib.metadata.version("google-antigravity")
-        except importlib.metadata.PackageNotFoundError:
-            return None
-
-    async def check_auth(self) -> AuthStatus:
-        version = self.package_version()
-        if version is None:
-            return AuthStatus(
-                provider=self.harness,
-                available=False,
-                authenticated=False,
-                auth_mode="local",
-                details="`google-antigravity` Python SDK is not installed.",
-                login_hint="Install optional harness support with `pip install -e '.[harnesses]'`.",
-            )
-        return AuthStatus(
-            provider=self.harness,
-            available=True,
-            authenticated=True,
-            auth_mode="local",
-            version=version,
-            details=f"google-antigravity SDK {version} ready for local model endpoints.",
-        )
-
-    async def run_workspace_task(
-        self,
-        *,
-        candidate: LocalModelCandidate,
-        prompt_text: str,
-        app_dir: Path,
-        timeout_seconds: float = 600.0,
-        sandbox: bool = True,
-        allow_shell: bool = False,
-        skill_dirs: list[Path] | None = None,
-        stall_seconds: float | None = None,
-        stall_poll_seconds: float = 10.0,
-        reasoning_effort: str | None = None,
-        max_completion_tokens: int | None = None,
-    ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
-        """Run the local agent in `app_dir`.
-
-        Gives up after `timeout_seconds` overall, or earlier when `stall_seconds` is set and
-        no file in the workspace changes for that long (a small model stuck in a loop), so
-        the caller can hand the build to a stronger model quickly.
-
-        The agent gets file tools only unless `allow_shell` is set. Its run records (the SDK's
-        SQLite trajectory) are deleted when it changes files, and kept, with their folder
-        logged, when it fails or writes nothing, so the attempt can be examined afterwards.
-        """
-        records_dir = tempfile.mkdtemp(prefix="atlas-sdk-")
-        keep_records = True
-        try:
-            build, call = await self._run_workspace_task(
-                candidate=candidate,
-                prompt_text=prompt_text,
-                app_dir=app_dir,
-                timeout_seconds=timeout_seconds,
-                sandbox=sandbox,
-                allow_shell=allow_shell,
-                skill_dirs=skill_dirs,
-                stall_seconds=stall_seconds,
-                stall_poll_seconds=stall_poll_seconds,
-                records_dir=records_dir,
-                reasoning_effort=reasoning_effort,
-                max_completion_tokens=max_completion_tokens,
-            )
-            keep_records = not (build.created_files or build.modified_files or build.deleted_files)
-            return build, call
-        finally:
-            records = Path(records_dir)
-            if keep_records and records.is_dir() and any(records.iterdir()):
-                logger.warning(
-                    "[build] Kept the local agent's records of this attempt in %s "
-                    "(SQLite trajectory; delete the folder when done).",
-                    records_dir,
-                )
-            else:
-                shutil.rmtree(records_dir, ignore_errors=True)
-
-    async def _run_workspace_task(
-        self,
-        *,
-        candidate: LocalModelCandidate,
-        prompt_text: str,
-        app_dir: Path,
-        timeout_seconds: float,
-        sandbox: bool,
-        allow_shell: bool,
-        skill_dirs: list[Path] | None,
-        stall_seconds: float | None,
-        stall_poll_seconds: float,
-        records_dir: str,
-        reasoning_effort: str | None = None,
-        max_completion_tokens: int | None = None,
-    ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
-        version = self.package_version()
-        if version is None:
-            raise HarnessUnavailableError(
-                "`google-antigravity` SDK is not installed. Run `pip install -e '.[harnesses]'`."
-            )
-
-        sdk = importlib.import_module("google.antigravity")
-        hooks = importlib.import_module("google.antigravity.hooks")
-        Agent = sdk.Agent
-        LocalOpenAIAgentConfig = sdk.LocalOpenAIAgentConfig
-
-        app_dir.mkdir(parents=True, exist_ok=True)
-        resolved_app_dir = app_dir.resolve()
-        before_hashes = snapshot_file_hashes(resolved_app_dir)
-        before_git = snapshot_git_status(resolved_app_dir)
-
-        # No `policy.auto()`: with a local model it sends a "policy guardian" prompt to that
-        # same model before every shell command (minutes each), and it does not allow file
-        # tools, so they fail closed. `workspace_only` + `allow_all` allows file tools inside
-        # the product folder only. Shell commands are off unless `allow_shell` is set.
-        workspace_rules = hooks.policy.workspace_only([str(resolved_app_dir)])
-        if allow_shell:
-            require_sandbox = bool(sandbox)
-            deny_reason = (
-                f"Commands must run sandboxed with Cwd inside '{resolved_app_dir}'."
-                if require_sandbox
-                else f"Commands must execute with Cwd inside '{resolved_app_dir}'."
-            )
-            shell_rule = hooks.policy.deny(
-                "run_command",
-                when=lambda args: _is_command_outside_workspace(
-                    resolved_app_dir, args, require_sandbox=require_sandbox
-                ),
-                name="workspace_cwd",
-                reason=deny_reason,
-            )
-        else:
-            shell_rule = hooks.policy.deny(
-                "run_command",
-                name="no_shell",
-                reason=(
-                    "Shell commands are turned off for the local builder. Use the file tools; "
-                    "Atlas runs the tests after you finish."
-                ),
-            )
-        policies = [*workspace_rules, shell_rule, hooks.policy.allow_all()]
-        config_kwargs: dict[str, Any] = {
-            "model": candidate.name,
-            "base_url": candidate.base_url,
-            "workspaces": [str(resolved_app_dir)],
-            "policies": policies,
-        }
-        if skill_dirs:
-            config_kwargs["skills_paths"] = [str(p.resolve()) for p in skill_dirs]
-        sdk_types = getattr(sdk, "types", None)
-        if (
-            not allow_shell
-            and sdk_types is not None
-            and hasattr(sdk_types, "CapabilitiesConfig")
-            and hasattr(sdk_types, "BuiltinTools")
-        ):
-            # Hide the shell tool so the model never spends a turn on it; `.lightweight()`
-            # keeps its other minimal tools (view, create, edit file).
-            config_kwargs["capabilities"] = sdk_types.CapabilitiesConfig(
-                disabled_tools=[sdk_types.BuiltinTools.RUN_COMMAND]
-            )
-        elif (
-            allow_shell
-            and sdk_types is not None
-            and hasattr(sdk_types, "CapabilitiesConfig")
-            and hasattr(sdk_types, "RunCommandConfig")
-        ):
-            cmd_timeout = min(max(float(timeout_seconds), 5.0), 120.0)
-            config_kwargs["capabilities"] = sdk_types.CapabilitiesConfig(
-                run_command_config=sdk_types.RunCommandConfig(
-                    enable_daemons=False,
-                    timeout_seconds=cmd_timeout,
-                    enable_sandbox=bool(sandbox),
-                )
-            )
-
-        started = time.monotonic()
-        prev_cwd = Path.cwd()
-        response_text = ""
-        usage_meta: Any = None
-        try:
-            os.chdir(resolved_app_dir)
-            with (
-                _credentials_hidden_from_children(),
-                _local_openai_proxy(
-                    candidate.base_url,
-                    reasoning_effort=reasoning_effort,
-                    max_completion_tokens=max_completion_tokens,
-                ) as effective_base_url,
-            ):
-                config_kwargs["base_url"] = effective_base_url
-                config_kwargs["save_dir"] = records_dir
-                cfg = LocalOpenAIAgentConfig(**config_kwargs).lightweight()
-                async with Agent(cfg) as agent:
-
-                    async def _converse() -> tuple[str, Any]:
-                        response = await agent.chat(prompt_text)
-                        text = await response.text()
-                        return text, getattr(response, "usage_metadata", None)
-
-                    chat_task: asyncio.Future[tuple[str, Any]] = asyncio.ensure_future(
-                        _converse()
-                    )
-                    watched: set[asyncio.Future[Any]] = {chat_task}
-                    stall_task: asyncio.Future[float] | None = None
-                    if stall_seconds is not None and stall_seconds > 0:
-                        stall_task = asyncio.ensure_future(
-                            _wait_for_stall(
-                                resolved_app_dir, float(stall_seconds), stall_poll_seconds
-                            )
-                        )
-                        watched.add(stall_task)
-                    try:
-                        done, _ = await asyncio.wait(
-                            watched,
-                            timeout=timeout_seconds,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                    finally:
-                        if stall_task is not None:
-                            await _cancel_quietly(stall_task, grace_seconds=1.0)
-                        if not chat_task.done():
-                            await _cancel_quietly(chat_task)
-                    if chat_task in done:
-                        response_text, usage_meta = chat_task.result()
-                    else:
-                        if stall_task is not None and stall_task in done:
-                            raise HarnessError(
-                                f"Antigravity SDK local build stalled: no file changes for "
-                                f"{float(stall_seconds or 0):.0f}s (model={candidate.name})."
-                            )
-                        raise TimeoutError
-        except TimeoutError:
-            raise HarnessError(
-                f"Antigravity SDK local build timed out after {timeout_seconds:.0f}s "
-                f"(model={candidate.name})."
-            ) from None
-        finally:
-            os.chdir(prev_cwd)
-
-        escaped_paths = find_git_changes_outside_app(resolved_app_dir, before_git)
-        if escaped_paths:
-            raise HarnessError(
-                f"Local builder modified files outside '{app_dir}': {', '.join(escaped_paths)}"
-            )
-
-        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
-        prompt_tokens = int(getattr(usage_meta, "prompt_token_count", None) or 0)
-        completion_tokens = int(getattr(usage_meta, "candidates_token_count", None) or 0)
-        cached_tokens = int(getattr(usage_meta, "cached_content_token_count", None) or 0)
-        reasoning_tokens = int(getattr(usage_meta, "thoughts_token_count", None) or 0)
-        total_tokens = int(
-            getattr(usage_meta, "total_token_count", None) or (prompt_tokens + completion_tokens)
-        )
-        usage_reported = usage_meta is not None and any(
-            getattr(usage_meta, attr, None) is not None
-            for attr in ("prompt_token_count", "candidates_token_count", "total_token_count")
-        )
-
-        used_model = f"{candidate.provider}/{candidate.name}"
-        build_result = capture_workspace_build_result(
-            resolved_app_dir,
-            before_hashes,
-            summary=response_text.strip() or f"Workspace built locally with {used_model}",
-            harness=self.harness,
-            harness_version=version,
-            model=used_model,
-            exit_code=0,
-        )
-        invocation = HarnessInvocationResult(
-            text=response_text.strip() or build_result.summary,
-            used_model=used_model,
-            harness=self.harness,
-            harness_version=version,
-            auth_mode="local",
-            elapsed_ms=elapsed_ms,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            reasoning_tokens=reasoning_tokens,
-            total_tokens=total_tokens,
-            cost_usd=0.0,
-            cost_source="local_free",
-            usage_reported=usage_reported,
-            exit_code=0,
         )
         return build_result, invocation

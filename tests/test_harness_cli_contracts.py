@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from atlas.harnesses import (
     AntigravityCLIAdapter,
@@ -746,189 +745,11 @@ async def test_real_claude_cli_against_mock_api(mock_anthropic, tmp_path):
         )
 
 
-# --- Antigravity SDK (local builder) -------------------------------------------------------
-
-
-def _fake_sdk(monkeypatch: pytest.MonkeyPatch, agent_cls: type) -> None:
-    from types import SimpleNamespace
-
-    from atlas.harnesses.antigravity import AntigravitySDKAdapter
-
-    class FakeConfig:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-
-        def lightweight(self) -> FakeConfig:
-            return self
-
-    modules = {
-        "google.antigravity": SimpleNamespace(Agent=agent_cls, LocalOpenAIAgentConfig=FakeConfig),
-        "google.antigravity.hooks": SimpleNamespace(
-            policy=SimpleNamespace(
-                workspace_only=lambda paths: [],
-                deny=lambda *a, **kw: None,
-                allow_all=lambda: None,
-            )
-        ),
-    }
-    real_import = __import__("importlib").import_module
-    monkeypatch.setattr(
-        "atlas.harnesses.antigravity.importlib.import_module",
-        lambda name: modules.get(name) or real_import(name),
-    )
-    monkeypatch.setattr(AntigravitySDKAdapter, "package_version", lambda self: "0.1.24")
-
-
-@pytest.mark.parametrize("crash", [False, True])
-async def test_sdk_builder_hides_credentials_from_the_local_harness(monkeypatch, tmp_path, crash):
-    from types import SimpleNamespace
-
-    from atlas.harnesses.antigravity import AntigravitySDKAdapter
-    from atlas.local_models import LocalModelCandidate
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret")
-    monkeypatch.setenv("GITHUB_TOKEN", "gh-secret")
-    monkeypatch.setenv("ATLAS_HARMLESS_SETTING", "kept")
-    seen_env: dict[str, str] = {}
-
-    class FakeAgent:
-        def __init__(self, cfg: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> FakeAgent:
-            # The real SDK spawns its harness here with a copy of os.environ.
-            seen_env.update(os.environ)
-            return self
-
-        async def __aexit__(self, *exc: Any) -> bool:
-            return False
-
-        async def chat(self, prompt_text: str) -> Any:
-            if crash:
-                raise RuntimeError("model server went away")
-
-            class Response:
-                usage_metadata = SimpleNamespace(
-                    prompt_token_count=10, candidates_token_count=5, total_token_count=15
-                )
-
-                async def text(self) -> str:
-                    return "done"
-
-            return Response()
-
-    _fake_sdk(monkeypatch, FakeAgent)
-    candidate = LocalModelCandidate(
-        provider="ollama", name="gemma4:12b", base_url="http://localhost:11434/v1"
-    )
-    run = AntigravitySDKAdapter().run_workspace_task(
-        candidate=candidate, prompt_text="Build.", app_dir=tmp_path / "app"
-    )
-    if crash:
-        with pytest.raises(RuntimeError, match="went away"):
-            await run
-    else:
-        _, call = await run
-        assert call.total_tokens == 15 and call.cost_source == "local_free"
-
-    assert "OPENROUTER_API_KEY" not in seen_env
-    assert "ANTHROPIC_API_KEY" not in seen_env and "GITHUB_TOKEN" not in seen_env
-    assert seen_env["ATLAS_HARMLESS_SETTING"] == "kept"
-    # ...and Atlas gets them back afterwards, even when the build crashed.
-    assert os.environ["OPENROUTER_API_KEY"] == "or-secret"
-    assert os.environ["GITHUB_TOKEN"] == "gh-secret"
-
-
-def test_installed_antigravity_sdk_matches_what_the_adapter_calls():
-    """Checks the alpha SDK's API surface (no model call). Runs when the SDK is installed."""
-    import importlib
-    import inspect
-
-    sdk = pytest.importorskip("google.antigravity")
-    policy = importlib.import_module("google.antigravity.hooks").policy
-    sdk_types = importlib.import_module("google.antigravity.types")
-
-    assert "workspaces" in inspect.signature(policy.workspace_only).parameters
-    assert callable(policy.allow_all)
-    assert callable(policy.deny)
-    fields = set(sdk.LocalOpenAIAgentConfig.model_fields)
-    assert {"model", "base_url", "workspaces", "policies", "skills_paths", "save_dir"} <= fields
-    assert callable(sdk.LocalOpenAIAgentConfig.lightweight)
-    lightweight_tools = {t.name for t in sdk.BuiltinTools.minimal()}
-    assert {"RUN_COMMAND", "VIEW_FILE", "CREATE_FILE", "EDIT_FILE"} <= lightweight_tools
-    rules = [
-        *policy.workspace_only(["/tmp/ws"]),
-        policy.deny("run_command", when=lambda args: False, name="workspace_cwd"),
-        policy.allow_all(),
-    ]
-    if hasattr(policy, "_to_policy_config_proto"):
-        proto, dyn = policy._to_policy_config_proto(rules)
-        assert proto.auto_config.enabled is False
-        assert proto.workspace_containment != 2  # WORKSPACE_CONTAINMENT_DISABLED
-        assert len(dyn) == 1
-    else:
-        policy.enforce(rules)
-    cfg = sdk.LocalOpenAIAgentConfig(
-        model="gemma4:12b",
-        base_url="http://localhost:11434/v1",
-        workspaces=["/tmp/ws"],
-        policies=rules,
-        capabilities=sdk_types.CapabilitiesConfig(
-            run_command_config=sdk_types.RunCommandConfig(
-                enable_daemons=False,
-                timeout_seconds=60.0,
-                enable_sandbox=True,
-            )
-        ),
-    ).lightweight()
-    assert cfg.capabilities.run_command_config.enable_sandbox is True
-    assert {t.name for t in cfg.capabilities.enabled_tools} == {
-        "RUN_COMMAND",
-        "VIEW_FILE",
-        "CREATE_FILE",
-        "EDIT_FILE",
-    }
-    # Default local builder: file tools only, shell denied by a static rule.
-    no_shell = [
-        *policy.workspace_only(["/tmp/ws"]),
-        policy.deny("run_command", name="no_shell"),
-        policy.allow_all(),
-    ]
-    if hasattr(policy, "_to_policy_config_proto"):
-        proto, dyn = policy._to_policy_config_proto(no_shell)
-        assert proto.auto_config.enabled is False and dyn == {}
-    file_only = sdk.LocalOpenAIAgentConfig(
-        model="gemma4:12b",
-        base_url="http://localhost:11434/v1",
-        workspaces=["/tmp/ws"],
-        policies=no_shell,
-        capabilities=sdk_types.CapabilitiesConfig(
-            disabled_tools=[sdk_types.BuiltinTools.RUN_COMMAND]
-        ),
-    ).lightweight()
-    assert {t.name for t in file_only.capabilities.enabled_tools} == {
-        "VIEW_FILE",
-        "CREATE_FILE",
-        "EDIT_FILE",
-    }
-    assert hasattr(sdk.Agent, "__aenter__") and callable(sdk.Agent.chat)
-    assert inspect.iscoroutinefunction(sdk_types.ChatResponse.text)
-    assert isinstance(inspect.getattr_static(sdk_types.ChatResponse, "usage_metadata"), property)
-    assert {
-        "prompt_token_count",
-        "candidates_token_count",
-        "cached_content_token_count",
-        "thoughts_token_count",
-        "total_token_count",
-    } <= set(sdk.UsageMetadata.model_fields)
-
-
 # --- `atlas doctor` end to end over the shipped hybrid profile -----------------------------
 
 
 async def test_doctor_checks_every_harness_in_the_hybrid_profile(monkeypatch, tmp_path):
-    from atlas.harnesses import AntigravitySDKAdapter, AuthStatus, run_doctor
+    from atlas.harnesses import AuthStatus, LocalOpenAIAdapter, run_doctor
     from atlas.local_models import LocalModelCandidate, LocalResolutionResult
 
     repo = Path(__file__).resolve().parents[1]
@@ -942,9 +763,10 @@ async def test_doctor_checks_every_harness_in_the_hybrid_profile(monkeypatch, tm
     monkeypatch.setenv("GEMINI_API_KEY", "from-dotenv")  # must not flip agy to API billing
     monkeypatch.setenv("ANTHROPIC_API_KEY", "from-dotenv")  # must not flip claude either
 
-    async def sdk_ready(self):
-        return AuthStatus(provider="antigravity_sdk", available=True, authenticated=True,
-                          auth_mode="local", version="0.1.24", details="ready")
+    async def local_auth_ready(self):
+        return AuthStatus(
+            provider="local_openai", available=True, authenticated=True, auth_mode="local"
+        )
 
     seen: dict[str, Any] = {}
 
@@ -954,7 +776,7 @@ async def test_doctor_checks_every_harness_in_the_hybrid_profile(monkeypatch, tm
                                    base_url="http://localhost:11434/v1")
         return LocalResolutionResult(selected=cand, candidates=[cand], reason="ok")
 
-    monkeypatch.setattr(AntigravitySDKAdapter, "check_auth", sdk_ready)
+    monkeypatch.setattr(LocalOpenAIAdapter, "check_auth", local_auth_ready)
     monkeypatch.setattr("atlas.harnesses.resolve_local_model", local_ready)
 
     report = await run_doctor(ModelRouter(repo / "config" / "harness.yaml"))
@@ -982,16 +804,13 @@ async def test_doctor_checks_every_harness_in_the_hybrid_profile(monkeypatch, tm
     assert report["healthy"] is True and seen["require_tool_smoke_check"] is True
 
 
-async def test_doctor_reports_signed_out_harness_and_missing_sdk(monkeypatch, tmp_path):
+async def test_doctor_reports_signed_out_harness_and_missing_local_daemon(monkeypatch, tmp_path):
     from atlas.harnesses import get_harness_adapter, run_doctor
 
     repo = Path(__file__).resolve().parents[1]
     agy, _ = _fake_agy(tmp_path, models_rc=1)
     _use_binary(monkeypatch, "antigravity", agy)
     _use_binary(monkeypatch, "claude_code", None)
-    monkeypatch.setattr(
-        "atlas.harnesses.AntigravitySDKAdapter.package_version", lambda self: None
-    )
 
     async def nothing_running(**kwargs):
         from atlas.local_models import LocalResolutionResult
@@ -1001,19 +820,13 @@ async def test_doctor_reports_signed_out_harness_and_missing_sdk(monkeypatch, tm
     monkeypatch.setattr("atlas.harnesses.resolve_local_model", nothing_running)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
 
-    cfg_data = yaml.safe_load((repo / "config" / "harness.yaml").read_text(encoding="utf-8"))
-    cfg_data["backends"]["builder"]["local_harness"] = "antigravity_sdk"
-    sdk_cfg = tmp_path / "sdk_harness.yaml"
-    sdk_cfg.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
-
-    report = await run_doctor(ModelRouter(sdk_cfg))
+    report = await run_doctor(ModelRouter(repo / "config" / "harness.yaml"))
 
     by_provider = {c["provider"]: c for c in report["checks"]}
     assert report["healthy"] is False
     assert by_provider["antigravity"]["authenticated"] is False
     assert by_provider["claude_code"]["available"] is False
     assert "npm install -g @anthropic-ai/claude-code" in by_provider["claude_code"]["login_hint"]
-    assert by_provider["antigravity_sdk"]["available"] is False
     assert by_provider["local_model_daemon"]["ready"] is False
     with pytest.raises(ValueError, match="Unsupported harness provider"):
         get_harness_adapter("codex")

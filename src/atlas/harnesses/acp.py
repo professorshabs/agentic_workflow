@@ -51,10 +51,13 @@ from .acp_contracts import (
     initialize_params,
     negotiate,
     parse_line,
+    permission_request_summary,
     permission_response,
     text_prompt,
     update_text,
+    update_tool_event,
 )
+from .approval_bridge import ApprovalHandler, ApprovalRequest
 from .base import (
     AuthStatus,
     HarnessAdapter,
@@ -66,6 +69,12 @@ from .base import (
     scoped_subprocess_env,
     snapshot_file_hashes,
     snapshot_git_status,
+)
+from .process_group import (
+    default_pid_registry_path,
+    forget_pid,
+    spawn_in_group,
+    stop_group,
 )
 
 logger = logging.getLogger("atlas.harnesses.acp")
@@ -792,6 +801,9 @@ class ACPClient:
         allow_network: bool = False,
         preset_name: str = "",
         on_text: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        approver: ApprovalHandler | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
     ) -> None:
         if not isinstance(allow_network, bool):
             raise ValueError("ACPClient allow_network must be true or false")
@@ -803,6 +815,9 @@ class ACPClient:
         self.allow_network = allow_network
         self.preset_name = preset_name
         self.on_text = on_text
+        self.on_event = on_event
+        self.approver = approver
+        self.mcp_servers: list[dict[str, Any]] = list(mcp_servers) if mcp_servers else []
         self.proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
@@ -814,8 +829,11 @@ class ACPClient:
         self.text_parts: list[str] = []
         self.writes: list[str] = []
         self.permission_requests = 0
+        self.waiting_seconds = 0.0
+        self.last_session_id: str | None = None
         self.capabilities: ACPCapabilities | None = None
         self._write_lock = asyncio.Lock()
+        self._approval_lock = asyncio.Lock()
 
     async def __aenter__(self) -> ACPClient:
         exe = self.command[0]
@@ -850,16 +868,17 @@ class ACPClient:
                 )
             self._sandbox_temp_dir = temp_dir
             self.sandboxed = True
+        registry = default_pid_registry_path()
         try:
-            self.proc = await asyncio.create_subprocess_exec(
+            self.proc = await spawn_in_group(
                 *spawn_argv,
-                cwd=str(self.cwd),
+                cwd=self.cwd,
                 env=spawn_env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
                 limit=16 * 1024 * 1024,
+                registry_path=registry,
             )
         except OSError as exc:
             if self._sandbox_temp_dir is not None:
@@ -878,6 +897,7 @@ class ACPClient:
     async def close(self) -> None:
         try:
             proc = self.proc
+            registry = default_pid_registry_path()
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(Exception):
                     if proc.stdin is not None:
@@ -885,13 +905,20 @@ class ACPClient:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=1.0)
                 except TimeoutError:
-                    self._kill_group(signal.SIGTERM)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    except TimeoutError:
-                        self._kill_group(signal.SIGKILL)
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
+                    await stop_group(
+                        proc,
+                        term_grace=3.0,
+                        prefer_sigint=False,
+                        registry_path=registry,
+                    )
+                else:
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int):
+                        forget_pid(registry, pid)
+            elif proc is not None:
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int):
+                    forget_pid(registry, pid)
             for task in (self._reader, self._stderr_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -982,6 +1009,10 @@ class ACPClient:
                     self.text_parts.append(text)
                     if self.on_text is not None:
                         self.on_text(text)
+                if self.on_event is not None:
+                    ev = update_tool_event(params)
+                    if ev is not None:
+                        self.on_event(ev)
         for fut in self._pending.values():
             if not fut.done():
                 tail = self.stderr_tail.strip()[-400:]
@@ -1001,6 +1032,21 @@ class ACPClient:
     async def _handle(self, method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             self.permission_requests += 1
+            if self.approver is not None:
+                tool_name, raw_input = permission_request_summary(params)
+                req = ApprovalRequest(tool_name=tool_name, input=raw_input)
+                async with self._approval_lock:
+                    started = time.monotonic()
+                    try:
+                        decision = await self.approver(req)
+                        allowed = bool(decision.allow)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        allowed = False
+                    finally:
+                        self.waiting_seconds += time.monotonic() - started
+                return permission_response(params.get("options"), allow=allowed)
             return permission_response(params.get("options"), allow=self.allow_writes)
         if method == "fs/read_text_file":
             path = Path(str(params.get("path") or ""))
@@ -1036,27 +1082,53 @@ class ACPClient:
         self.capabilities = negotiate(result)
         return self.capabilities
 
-    async def prompt(self, text: str, *, model: str | None, timeout: float) -> str:
-        session = await self.request(
-            "session/new", {"cwd": str(self.cwd), "mcpServers": []}, timeout=60.0
-        )
-        session_id = str((session or {}).get("sessionId") or "")
-        if not session_id:
+    async def prompt(
+        self,
+        text: str,
+        *,
+        model: str | None,
+        timeout: float,
+        session_id: str | None = None,
+    ) -> str:
+        active_sid = ""
+        if session_id:
+            try:
+                resumed = await self.request(
+                    "session/resume",
+                    {
+                        "sessionId": session_id,
+                        "cwd": str(self.cwd),
+                        "mcpServers": self.mcp_servers,
+                    },
+                    timeout=30.0,
+                )
+                active_sid = str((resumed or {}).get("sessionId") or session_id)
+            except (ACPProtocolError, TimeoutError):
+                active_sid = ""
+        if not active_sid:
+            session = await self.request(
+                "session/new",
+                {"cwd": str(self.cwd), "mcpServers": self.mcp_servers},
+                timeout=60.0,
+            )
+            active_sid = str((session or {}).get("sessionId") or "")
+        if not active_sid:
             raise HarnessError("ACP agent returned no sessionId.")
+        self.last_session_id = active_sid
         if model:
             with contextlib.suppress(ACPProtocolError, TimeoutError):
                 await self.request(
-                    "session/set_model", {"sessionId": session_id, "modelId": model}, timeout=10.0
+                    "session/set_model", {"sessionId": active_sid, "modelId": model}, timeout=10.0
                 )
         try:
             await self.request(
                 "session/prompt",
-                {"sessionId": session_id, "prompt": text_prompt(text)},
+                {"sessionId": active_sid, "prompt": text_prompt(text)},
                 timeout=timeout,
             )
         except (TimeoutError, asyncio.CancelledError):
             with contextlib.suppress(Exception):
-                await self.notify("session/cancel", {"sessionId": session_id})
+                await self.notify("session/cancel", {"sessionId": active_sid})
             raise
         return "".join(self.text_parts)
 
@@ -1094,6 +1166,7 @@ class ACPAdapter(HarnessAdapter):
         self.preset = preset
         self._env = env
         self.allow_network = allow_network
+        self.last_session_id: str | None = None
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any] | None) -> ACPAdapter:
@@ -1132,6 +1205,10 @@ class ACPAdapter(HarnessAdapter):
         allow_writes: bool,
         sandbox: bool = True,
         on_text: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        approver: ApprovalHandler | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
         after: Callable[[ACPClient], Awaitable[None]] | None = None,
     ) -> tuple[str, ACPClient, float]:
         started = time.monotonic()
@@ -1144,13 +1221,19 @@ class ACPAdapter(HarnessAdapter):
             allow_network=self.allow_network,
             preset_name=self.preset or "",
             on_text=on_text,
+            on_event=on_event,
+            approver=approver,
+            mcp_servers=mcp_servers,
         )
         async with client:
             out = ""
             failure: BaseException | None = None
             try:
                 await client.initialize(timeout=min(60.0, timeout_seconds))
-                out = await client.prompt(text, model=model, timeout=timeout_seconds)
+                out = await client.prompt(
+                    text, model=model, timeout=timeout_seconds, session_id=session_id
+                )
+                self.last_session_id = client.last_session_id or session_id
             except TimeoutError as exc:
                 failure = HarnessError(
                     f"ACP agent {self.name} timed out after {timeout_seconds:.0f}s."
@@ -1340,6 +1423,11 @@ class ACPAdapter(HarnessAdapter):
         auth: str | None = None,
         max_budget_usd: float | None = None,
         effort: str | None = None,
+        approver: ApprovalHandler | None = None,
+        on_text: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
     ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
         del skill_dirs, max_budget_usd, effort
         app_dir.mkdir(parents=True, exist_ok=True)
@@ -1347,8 +1435,18 @@ class ACPAdapter(HarnessAdapter):
         before = snapshot_file_hashes(root)
         before_git = snapshot_git_status(root)
         out, client, elapsed = await self._run(
-            text=prompt_text, cwd=root, model=model, timeout_seconds=timeout_seconds,
-            auth=auth, allow_writes=True, sandbox=sandbox,
+            text=prompt_text,
+            cwd=root,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            auth=auth,
+            allow_writes=True,
+            sandbox=sandbox,
+            on_text=on_text,
+            on_event=on_event,
+            approver=approver,
+            mcp_servers=mcp_servers,
+            session_id=session_id,
         )
         escaped = find_git_changes_outside_app(root, before_git)
         if escaped:

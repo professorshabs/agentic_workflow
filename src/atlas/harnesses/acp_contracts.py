@@ -158,6 +158,69 @@ def permission_response(options: Any, *, allow: bool) -> dict[str, Any]:
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def update_tool_event(params: Any) -> dict[str, Any] | None:
+    """Extract normalized tool/subagent event from an ACP `session/update` notification."""
+    if not isinstance(params, dict):
+        return None
+    update = params.get("update")
+    if not isinstance(update, dict):
+        return None
+    kind = str(update.get("sessionUpdate") or update.get("type") or "").strip()
+    if kind in ("tool_call", "tool_call_update"):
+        tool_name = str(
+            update.get("title") or update.get("kind") or update.get("toolCallId") or "tool"
+        ).strip()
+        status = str(update.get("status") or "").strip()
+        raw_in = update.get("rawInput")
+        summary = ""
+        if isinstance(raw_in, dict) and raw_in:
+            summary = next(
+                (str(v) for v in raw_in.values() if isinstance(v, str) and v.strip()), ""
+            )
+        elif isinstance(raw_in, str):
+            summary = raw_in.strip()
+        if not summary:
+            summary = status
+        return {
+            "type": "tool_use",
+            "tool_name": tool_name or "tool",
+            "summary": summary[:120],
+            "status": status,
+        }
+    if kind in ("subagent", "subagent_start", "subagent_update"):
+        title = str(update.get("title") or update.get("name") or update.get("status") or "subagent")
+        status = str(update.get("status") or "").strip()
+        return {
+            "type": "subagent",
+            "tool_name": "Subagent",
+            "summary": title[:120],
+            "status": status,
+        }
+    return None
+
+
+def permission_request_summary(params: Any) -> tuple[str, dict[str, Any]]:
+    """Extract `(tool_name, input_dict)` from an ACP `session/request_permission` request."""
+    if not isinstance(params, dict):
+        return "acp_tool", {}
+    raw_tc = params.get("toolCall")
+    tool_call: dict[str, Any] = raw_tc if isinstance(raw_tc, dict) else {}
+    tool_name = str(
+        tool_call.get("title")
+        or tool_call.get("kind")
+        or params.get("toolName")
+        or "acp_tool"
+    ).strip()
+    raw_input = tool_call.get("rawInput")
+    if raw_input is None:
+        raw_input = params.get("input")
+    if isinstance(raw_input, dict):
+        return tool_name, raw_input
+    if raw_input is not None:
+        return tool_name, {"input": raw_input}
+    return tool_name, {}
+
+
 def text_prompt(text: str) -> list[dict[str, Any]]:
     return [{"type": "text", "text": text}]
 
@@ -174,7 +237,9 @@ __all__ = [
     "initialize_params",
     "negotiate",
     "parse_line",
+    "permission_request_summary",
     "permission_response",
     "text_prompt",
     "update_text",
+    "update_tool_event",
 ]

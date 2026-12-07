@@ -1,6 +1,8 @@
 # Atlas Harness Engineering Upgrade Build Plan
 
 > **Partly history (2026-12-03).** The inner engine, ACP, sandbox and chat ergonomics described here are still in use (`src/atlas/engine/`, `src/atlas/tui/`); the parts about `atlas run/build`, the workflow UI and pipeline roles describe code that was removed.
+>
+> **Consolidated (2026-12-07):** Waves 0–4 are kept here as the implementation record (linked from [ADR 0002](decisions/0002-harness-engineering-upgrades.md)). All remaining live backlog items — paused C4 skills metadata, unclosed ADR 0002 A6 parallel read batching in chat drivers, and selective Wave 5 items (`mcp_config.json` MCP client, `atlas acp` server, optional persistent shell/tmux) — have been extracted into the canonical roadmap at [docs/HARNESS_FULL_POWER_PLAN.md](HARNESS_FULL_POWER_PLAN.md).
 
 > **Status:** Signed off with the six recommended defaults (§6) · Waves 0–4 done & verified on macOS (skills parts paused), Wave 5 deferred · see Implementation status · 2026-12-02
 > **Governing ADR:** [`docs/decisions/0002-harness-engineering-upgrades.md`](decisions/0002-harness-engineering-upgrades.md) (33 items: `A1–A11`, `B1–B9`, `C1–C9`, `D1–D4`)

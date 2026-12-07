@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import io
 import json
 import os
 import shlex
@@ -16,19 +17,15 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import get_app, in_terminal, run_in_terminal
+from prompt_toolkit.application import in_terminal, run_in_terminal
 from prompt_toolkit.filters import Condition, has_completions
-from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.styles import Style
 from rich.console import Console
 
 from atlas.engine.agent_tools import AgentToolState
@@ -51,6 +48,7 @@ from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_act
 from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.harnesses.approval_bridge import ApprovalHandler
+from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
     KnowledgeConfig,
     auto_knowledge_block,
@@ -66,21 +64,43 @@ from atlas.knowledge import (
     wrap_untrusted_knowledge,
 )
 from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_local_brain
-from atlas.local_models import LocalModelCandidate
-from atlas.router import ModelRouter, TokenBudgetExceededError, resolve_chat_config
+from atlas.router import ModelRouter, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
 from atlas.skill_gen import (
-    build_preview,
-    format_activation_yaml,
-    format_preview,
-    install_skill,
-    load_skill_gen_config,
-    resolve_source,
-    run_skill_gen_pipeline,
-    source_display_path,
+    build_preview as build_preview,
+)
+from atlas.skill_gen import (
+    format_activation_yaml as format_activation_yaml,
+)
+from atlas.skill_gen import (
+    format_preview as format_preview,
+)
+from atlas.skill_gen import (
+    install_skill as install_skill,
+)
+from atlas.skill_gen import (
+    load_skill_gen_config as load_skill_gen_config,
+)
+from atlas.skill_gen import (
+    resolve_source as resolve_source,
+)
+from atlas.skill_gen import (
+    run_skill_gen_pipeline as run_skill_gen_pipeline,
+)
+from atlas.skill_gen import (
+    source_display_path as source_display_path,
 )
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
 from atlas.verify import credential_free_env, verify_app
+from atlas.workspace_checkpoints import (
+    WorkspaceCheckpointStore,
+    advance_session_worktree_base,
+    apply_session_worktree,
+    create_session_worktree,
+    diff_session_worktree,
+    prune_old_worktrees,
+    remove_session_worktree,
+)
 
 from .background import (
     BackgroundJob,
@@ -89,7 +109,7 @@ from .background import (
     run_status_line_command,
     signal_process_group,
 )
-from .branding import BrandIdentity, TUITheme, load_branding
+from .branding import BrandIdentity, load_branding
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
     DriverTurnResult,
@@ -114,9 +134,9 @@ from .slash import (
     classify_skill_intent,
     parse_user_input,
 )
+from .slash_handlers import handle_generate_skill_command, handle_utility_slash_command
 from .streaming import LiveMarkdownStreamer
 from .supervisors import (
-    ConsolidatedGuidance,
     ReviewedAnswer,
     SupervisorEdit,
     apply_supervisor_edits,
@@ -127,6 +147,7 @@ from .supervisors import (
     format_supervisors_label,
     review_answer_parallel,
 )
+from .terminal_restore import TerminalGuard
 from .tool_blocks import describe_tool_call, describe_tool_start
 from .tools import (
     WorkspaceToolkit,
@@ -134,340 +155,31 @@ from .tools import (
     command_from_preview,
     make_harness_approver,
 )
-
-
-def _extractive_history_summary(older: list[dict[str, Any]], *, max_chars: int = 1500) -> str:
-    """Fallback deterministic summary when no local LLM is available to summarize `/compact`."""
-    lines: list[str] = []
-    for msg in older:
-        role = str(msg.get("role") or "user")
-        content = " ".join(str(msg.get("content") or "").split())
-        if not content:
-            continue
-        snippet = content[:180] + ("..." if len(content) > 180 else "")
-        prefix = "User" if role == "user" else ("Assistant" if role == "assistant" else "Note")
-        lines.append(f"- {prefix}: {snippet}")
-    text = "\n".join(lines)
-    if len(text) > max_chars:
-        return text[: max_chars - 16].rstrip() + "\n... [truncated]"
-    return text or "- Prior discussion compacted."
-
-
-def _driver_display(driver: str, candidate: LocalModelCandidate | None) -> str:
-    if driver == "gemma":
-        if candidate is not None:
-            prov = "LM Studio" if candidate.provider == "lm_studio" else "Ollama"
-            return f"Gemma 4 / {prov} ({candidate.name})"
-        return "Gemma 4 (local unavailable)"
-    return driver
-
-
-def _read_git_branch(workspace: Path) -> str | None:
-    """Read current git branch or short HEAD SHA from `.git/HEAD` without spawning subprocesses."""
-    cur = workspace.resolve()
-    git_dir: Path | None = None
-    for parent in (cur, *cur.parents):
-        cand = parent / ".git"
-        if cand.is_dir():
-            git_dir = cand
-            break
-        if cand.is_file():
-            try:
-                line = cand.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                break
-            if line.lower().startswith("gitdir:"):
-                target = Path(line.split(":", 1)[1].strip())
-                git_dir = target if target.is_absolute() else (parent / target).resolve()
-            break
-    if git_dir is None:
-        return None
-    head_file = git_dir / "HEAD"
-    if not head_file.is_file():
-        return None
-    try:
-        head = head_file.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    if head.startswith("ref:"):
-        ref = head.split(":", 1)[1].strip()
-        if ref.startswith("refs/heads/"):
-            return ref[len("refs/heads/") :]
-        return ref.rsplit("/", 1)[-1]
-    return head[:8] if head else None
-
-
-def format_bottom_toolbar(
-    *,
-    permissions: str,
-    plan_next: bool,
-    driver: str,
-    ctx_pct: int | None,
-    branch: str | None,
-    stashed: bool,
-    bg_count: int,
-    multiline: bool,
-    width: int = 100,
-    use_unicode: bool = True,
-    transient_hint: str | None = None,
-    status_line_override: str | None = None,
-) -> str:
-    """Render a compact, single-line composer toolbar fitting `width`.
-
-    A transient hint (mode changed, draft stashed) replaces the line briefly. A user status
-    line is appended after Atlas's own badges, never instead of them, so the mode, the
-    stash and running jobs stay visible.
-    """
-    if transient_hint:
-        return f"  {transient_hint}"[: max(width - 2, 20)]
-    extra = ""
-    if status_line_override:
-        extra = "".join(
-            ch for ch in " ".join(status_line_override.splitlines()) if ch.isprintable()
-        ).strip()
-    sep = " · " if use_unicode else " | "
-    mode_lbl = "plan (next)" if plan_next else permissions
-    parts: list[str] = [mode_lbl, driver]
-    if ctx_pct is not None:
-        parts.append(f"{ctx_pct}% ctx")
-    if branch and width >= 72:
-        parts.append(branch)
-    if stashed:
-        parts.append("Stashed")
-    if bg_count > 0:
-        parts.append(f"bg: {bg_count}")
-    if multiline and width >= 72:
-        parts.append("multiline")
-    parts.append("? shortcuts" if width >= 72 else "?")
-    line = "  " + sep.join(parts)
-    if extra and len(line) + len(sep) + 8 <= width:
-        room = width - len(line) - len(sep)
-        return line + sep + (extra if len(extra) <= room else extra[: room - 1] + "…")
-    if len(line) <= width:
-        return line
-    # Drop optional badges from the middle if still wider than narrow terminals.
-    compact = "  " + sep.join(
-        p
-        for p in (
-            mode_lbl,
-            driver,
-            "Stashed" if stashed else None,
-            f"bg:{bg_count}" if bg_count else None,
-            "?",
-        )
-        if p
-    )
-    return compact[: max(width, 20)]
-
-
-# What the prompt returns when Ctrl+P opens the command palette.
-_PALETTE_SENTINEL = "\x00atlas-palette\x00"
-_HINT_SECONDS = 3.0
-
-
-def build_command_palette_options() -> list[PickerOption]:
-    """Return slash commands and quick actions for the `Ctrl+P` command palette."""
-    actions = [
-        PickerOption(
-            "__action:cycle_mode__",
-            "Cycle mode (Shift+Tab)",
-            "ask -> plan -> auto-edit -> read-only",
-        ),
-        PickerOption("__action:toggle_multiline__", "Toggle multiline composer", "/multiline"),
-        PickerOption("__action:toggle_stash__", "Stash / pop draft", "Ctrl+S"),
-        PickerOption("__action:expand_last__", "Expand last detail", "Ctrl+O"),
-        PickerOption("__action:copy_last__", "Copy last reply to clipboard", "/copy"),
-    ]
-    cmds = [PickerOption(cmd, cmd, desc) for cmd, desc in SLASH_COMMANDS]
-    return [*actions, *cmds]
-
-
-def build_prompt_spec(
-    brand: BrandIdentity,
-    *,
-    interactive_color: bool,
-    plan_next: bool = False,
-    multiline: bool = False,
-    theme: TUITheme | None = None,
-) -> tuple[Any, Style | None]:
-    """Return `(message, style)` for the `prompt_toolkit` REPL prompt.
-
-    In colour the input line is just `❯ ` between two borders: the divider printed above
-    it and the first line of the bottom toolbar below it; the toolbar also shows the mode
-    (plan, multiline). Plain terminals have no toolbar, so the mode stays on the line.
-    """
-    if interactive_color:
-        warn_color = theme.accent_warn if theme is not None else brand.accent_warn
-        prompt_color = theme.accent_prompt if theme is not None else brand.accent_prompt
-        prompt_style = f"bold {warn_color if plan_next else prompt_color}"
-        msg = FormattedText([("class:prompt", "❯ ")])
-        style = Style.from_dict(
-            {
-                "prompt": prompt_style,
-                "bottom-toolbar": "noreverse ansibrightblack bg:default",
-            }
-        )
-        return msg, style
-    tags = [name for name, on in (("plan", plan_next), ("ml", multiline)) if on]
-    tag_prefix = f"({', '.join(tags)}) " if tags else ""
-    return f"{tag_prefix}> ", None
-
-
-class CompactPromptSession(PromptSession[str]):
-    """A `PromptSession` that keeps the bottom toolbar (and its border) right under the input.
-
-    Two prompt_toolkit defaults pushed the toolbar down, leaving blank lines between it and
-    the input: the input window reserves `reserve_space_for_menu` lines whenever
-    completion-while-typing is on, even with no menu open, and it stretches to fill every
-    row down to the bottom of the terminal. Here the input keeps its own height, and grows
-    only while a completion menu is open (the menu is drawn inside it).
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        menu_closed = Condition(lambda: self.default_buffer.complete_state is None)
-        for window in self.layout.find_all_windows():
-            content = getattr(window, "content", None)
-            if getattr(content, "buffer", None) is self.default_buffer:
-                window.dont_extend_height = menu_closed
-
-    def _get_default_buffer_control_height(self) -> Dimension:
-        if (
-            self.completer is not None
-            and self.reserve_space_for_menu
-            and self.default_buffer.complete_state is not None
-            and not get_app().is_done
-        ):
-            return Dimension(min=self.reserve_space_for_menu)
-        return Dimension()
-
-
-class _WorkingStatus:
-    """Safely coordinates Rich working spinner around notices, activity rows, and prompts."""
-
-    def __init__(self, renderer: TUIRenderer) -> None:
-        self.renderer = renderer
-        self._status: Any = None
-        self._label = "Thinking..."
-        self._enabled = (
-            sys.stdin.isatty()
-            and sys.stdout.isatty()
-            and not renderer._is_plain()
-            and bool(renderer.console.is_terminal)
-        )
-
-    def start(self, label: str = "Thinking...") -> None:
-        self._label = label
-        if not self._enabled or self._status is not None:
-            return
-        self._status = self.renderer.console.status(
-            f"[dim]{label}[/]",
-            spinner="dots",
-            spinner_style=self.renderer.brand.accent_prompt,
-        )
-        self._status.start()
-
-    def update(self, label: str) -> None:
-        self._label = label
-        if self._status is not None:
-            with contextlib.suppress(Exception):
-                self._status.update(f"[dim]{label}[/]")
-
-    def stop(self) -> None:
-        if self._status is not None:
-            with contextlib.suppress(Exception):
-                self._status.stop()
-            self._status = None
-
-    @contextlib.contextmanager
-    def paused(self) -> Iterator[None]:
-        was_running = self._status is not None
-        if was_running:
-            self.stop()
-        try:
-            yield
-        finally:
-            if was_running:
-                self.start(self._label)
-
-
-async def _confirm_in_terminal(message: str) -> bool:
-    """Yes/no question before the chat loop starts; no terminal means no."""
-    if not sys.stdin.isatty():
-        return False
-    try:
-        answer: str = await PromptSession().prompt_async(f"{message} [y/N]: ")
-    except (KeyboardInterrupt, EOFError):
-        return False
-    return answer.strip().lower() in ("y", "yes")
-
-
-def _guidance_calls(guidance: ConsolidatedGuidance, prices: dict[str, Any]) -> list[dict[str, Any]]:
-    """Ledger entries for every supervisor / consolidator call behind `guidance`."""
-    calls = [
-        invocation_to_call_dict("chat_supervisor", rep.usage, prices)
-        for rep in guidance.individual_reports
-        if rep.usage is not None
-    ]
-    if guidance.arbiter_usage is not None:
-        calls.append(invocation_to_call_dict("chat_consolidator", guidance.arbiter_usage, prices))
-    return calls
-
-
-def _review_calls(reviewed: ReviewedAnswer, prices: dict[str, Any]) -> list[dict[str, Any]]:
-    """Ledger entries for every supervisor / merge call behind a `/supervise` answer."""
-    calls = [
-        invocation_to_call_dict("chat_supervisor", rep.usage, prices)
-        for rep in reviewed.reviewers
-        if rep.usage is not None
-    ]
-    if reviewed.arbiter_usage is not None:
-        calls.append(invocation_to_call_dict("chat_consolidator", reviewed.arbiter_usage, prices))
-    return calls
-
-
-# The user turn `/supervise` records before the better answer. Earlier ones are skipped when
-# looking for the question, so a second `/supervise` still sees the original question.
-REVIEW_PROMPT_PREFIX = "Supervisor review ("
-
-
-def _split_models(raw: str) -> list[str]:
-    return [m.strip() for m in raw.split(",") if m.strip()]
-
-
-def _validate_session_workspace(meta: SessionMetadata, workspace: Path) -> None:
-    """Prevent a resumed transcript from being attached to a different project."""
-    stored = Path(meta.cwd).expanduser().resolve()
-    current = workspace.expanduser().resolve()
-    if stored != current:
-        raise ValueError(
-            f"Session {meta.session_id} belongs to '{stored}', but the current folder is "
-            f"'{current}'. Change to the saved folder and resume again."
-        )
-
-
-# Folders `/add-dir` never adds: credentials and Claude's / agy's / Atlas's own data.
-_PROTECTED_DIR_NAMES = frozenset(
-    {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".claude", ".gemini", ".atlas",
-     ".password-store", "Keychains"}
+from .ui_helpers import (
+    _HINT_SECONDS,
+    _PALETTE_SENTINEL,
+    REVIEW_PROMPT_PREFIX,
+    CompactPromptSession,
+    _added_dir_problem,
+    _confirm_in_terminal,
+    _driver_display,
+    _extractive_history_summary,
+    _read_git_branch,
+    _review_calls,
+    _split_models,
+    _validate_session_workspace,
+    _WorkingStatus,
+    build_command_palette_options,
+    build_prompt_spec,
+    format_bottom_toolbar,
 )
-
-
-def _added_dir_problem(path: Path, workspace: Path) -> str:
-    """Why `path` can't be added with `/add-dir` ("" when it can)."""
-    if not path.is_dir():
-        return f"{path} is not a folder."
-    home = Path.home().resolve()
-    if path == Path(path.anchor) or path == home:
-        return f"Adding {path} would expose too much; add a project folder instead."
-    if any(part in _PROTECTED_DIR_NAMES for part in path.parts):
-        return f"{path} holds credentials or app data; Atlas never adds it."
-    ws = workspace.resolve()
-    if path == ws or ws in path.parents:
-        return f"{path} is already inside the project folder."
-    if path in ws.parents:
-        return f"{path} contains the project folder; start atlas there instead."
-    return ""
+from .ui_helpers import (
+    _PROTECTED_DIR_NAMES as _PROTECTED_DIR_NAMES,
+)
+from .ui_helpers import (
+    _guidance_calls as _guidance_calls,
+)
+from .usage import QuotaWindow, fetch_agy_usage
 
 
 class AtlasInteractiveSession:
@@ -483,11 +195,20 @@ class AtlasInteractiveSession:
         brand: BrandIdentity,
         renderer: TUIRenderer,
         bootstrap_result: BootstrapResult | None = None,
+        use_worktree: bool = False,
     ) -> None:
-        self.workspace = workspace.resolve()
+        self._real_workspace = workspace.resolve()
+        self.workspace = self._real_workspace
+        self._worktree_dir: Path | None = None
+        self._worktree_base_commit: str | None = None
         self.router = router
         self.store = store
         self.meta = meta
+        self.checkpoints = WorkspaceCheckpointStore(
+            workspace=self.workspace,
+            session_id=self.meta.session_id,
+            session_dir=self.store.session_dir(self.meta.session_id),
+        )
         self.brand = brand
         self.renderer = renderer
         self.bootstrap_result = bootstrap_result
@@ -553,6 +274,13 @@ class AtlasInteractiveSession:
         self._terminating = False
         self._git_branch: str | None = _read_git_branch(self.workspace)
         self._status_line_text: str | None = None
+        self._rate_limits: dict[str, QuotaWindow] = {}
+        self._mcp_servers: dict[bool, AtlasHTTPMCPServer] = {}
+        self._mcp_supervisor_calls_this_turn = 0
+        # One approval prompt at a time: parallel tool calls (e.g. two sensitive-file reads)
+        # and harness approvals would otherwise draw two pickers over each other.
+        self._approval_lock = asyncio.Lock()
+        self._stream_json_emit: Callable[[dict[str, Any]], None] | None = None
         self._stream_markdown = bool((router.chat_config() or {}).get("stream_markdown", False))
         # `!commands` are the user's own; Seatbelt (workspace-only writes, no credential
         # reads, network allowed) is opt-in because it breaks `git push`, global installs...
@@ -561,6 +289,105 @@ class AtlasInteractiveSession:
         if isinstance(start_theme, str) and start_theme.strip():
             with contextlib.suppress(ValueError):
                 self.renderer.apply_theme(start_theme)
+        if use_worktree:
+            try:
+                wt = self.enable_worktree()
+                self.renderer.render_notice(f"Worktree active: {wt}", style="cyan")
+            except RuntimeError as exc:
+                self.renderer.render_notice(
+                    f"Worktree skipped ({exc}); using {self.workspace}", style="yellow"
+                )
+        with contextlib.suppress(Exception):
+            prune_old_worktrees(
+                self.store.root,
+                self._real_workspace,
+                keep_last=15,
+                exclude=[self._worktree_dir] if self._worktree_dir is not None else [],
+            )
+
+    # -- Opt-in chat git worktree helpers ------------------------------------------------
+
+    def enable_worktree(self) -> Path:
+        """Create and switch the session into an isolated git worktree."""
+        if self._worktree_dir is not None and self._worktree_dir.is_dir():
+            return self._worktree_dir
+        wt_target = self.store.session_dir(self.meta.session_id) / "worktree"
+        wt_path, base_commit = create_session_worktree(
+            self._real_workspace,
+            wt_target,
+            session_id=self.meta.session_id,
+        )
+        self._worktree_dir = wt_path
+        self._worktree_base_commit = base_commit
+        self.workspace = wt_path
+        self.checkpoints = WorkspaceCheckpointStore(
+            workspace=self.workspace,
+            session_id=self.meta.session_id,
+            session_dir=self.store.session_dir(self.meta.session_id),
+        )
+        return wt_path
+
+    def worktree_diff(self) -> str:
+        """Return unified diff of changes inside the active worktree against its base."""
+        if self._worktree_dir is None or not self._worktree_base_commit:
+            return ""
+        return diff_session_worktree(self._worktree_dir, self._worktree_base_commit)
+
+    def apply_worktree(self) -> tuple[bool, str]:
+        """Apply uncommitted changes from the session worktree back to `_real_workspace`."""
+        if self._worktree_dir is None or not self._worktree_base_commit:
+            return False, "No active worktree."
+        ok, msg = apply_session_worktree(
+            self._real_workspace,
+            self._worktree_dir,
+            self._worktree_base_commit,
+        )
+        if ok:
+            new_base = advance_session_worktree_base(
+                self._worktree_dir,
+                self.meta.session_id,
+                parent_commit=self._worktree_base_commit,
+            )
+            if new_base:
+                self._worktree_base_commit = new_base
+        return ok, msg
+
+    def disable_worktree(self, *, remove: bool = True) -> None:
+        """Switch session back to `_real_workspace` and optionally remove the worktree."""
+        wt = self._worktree_dir
+        self._worktree_dir = None
+        self._worktree_base_commit = None
+        self.workspace = self._real_workspace
+        self.checkpoints = WorkspaceCheckpointStore(
+            workspace=self.workspace,
+            session_id=self.meta.session_id,
+            session_dir=self.store.session_dir(self.meta.session_id),
+        )
+        if remove and wt is not None:
+            remove_session_worktree(self._real_workspace, wt, session_id=self.meta.session_id)
+
+    def _checkpoint_index(self) -> int:
+        """Checkpoint key: assistant replies so far, the count `/rewind --files` restores to.
+
+        Not `meta.turn_count`, which `/rewind` never lowers: after a rewind it would point
+        the next restore at a checkpoint from the abandoned branch.
+        """
+        return sum(1 for m in self.history if m.get("role") == "assistant")
+
+    def _capture_checkpoint(self) -> None:
+        """Snapshot the workspace before a turn so `/rewind <n> --files` can restore it."""
+        self.checkpoints.capture(self._checkpoint_index())
+
+    def _cleanup_worktree_on_exit(self) -> None:
+        if self._worktree_dir is None:
+            return
+        if self.worktree_diff().strip():
+            self.renderer.render_notice(
+                f"Worktree has unapplied changes; preserved at {self._worktree_dir}",
+                style="yellow",
+            )
+        else:
+            self.disable_worktree(remove=True)
 
     # -- Tier 1 composer & mode helpers --------------------------------------------------
 
@@ -719,6 +546,7 @@ class AtlasInteractiveSession:
             use_unicode=self.renderer._use_unicode(),
             transient_hint=hint,
             status_line_override=self._status_line_text,
+            worktree=self._worktree_dir is not None,
         )
         # The border under the input line (the divider printed before the prompt is above).
         border = ("─" if self.renderer._use_unicode() else "-") * max(width, 10)
@@ -1196,6 +1024,10 @@ class AtlasInteractiveSession:
         self.renderer.render_notice(msg, style="cyan")
 
     async def _approval_cb(self, action: str, title: str, preview: str) -> str:
+        async with self._approval_lock:
+            return await self._approval_prompt(action, title, preview)
+
+    async def _approval_prompt(self, action: str, title: str, preview: str) -> str:
         is_edit = action in ("write_file", "edit_file")
         is_command = action == "run_command"
         is_web = action == "web_fetch"
@@ -1399,6 +1231,78 @@ class AtlasInteractiveSession:
             extra_roots=self.meta.extra_dirs,
         )
 
+    _MAX_MCP_SUPERVISOR_CALLS_PER_TURN = 2
+
+    async def _consult_supervisors_for_mcp(self, question: str, focus: str) -> str:
+        sups = [
+            m
+            for m in self._active_supervisors()
+            if (spec := resolve_harness_model(m)) is not None and spec[0] == "claude_code"
+        ]
+        if not sups:
+            return (
+                "No Claude Code supervisors are configured "
+                "(non-Claude supervisors are not invoked from Claude MCP)."
+            )
+        if self._mcp_supervisor_calls_this_turn >= self._MAX_MCP_SUPERVISOR_CALLS_PER_TURN:
+            return "Supervisor consultation limit reached for this turn."
+        if self._headless_pipe:
+            return "Supervisor consultation requires interactive approval."
+        sup_label = ", ".join(format_model_display(m) for m in sups)
+        topic = (focus or question).strip().replace("\n", " ")[:80]
+        if not await self._confirm_yes_no(f"Consult supervisor(s) ({sup_label}) on: {topic}?"):
+            return "Supervisor consultation declined by user."
+        self._mcp_supervisor_calls_this_turn += 1
+        default_merger = self.meta.auto_supervise_merger or self._default_review_merger()
+        merger_spec = resolve_harness_model(default_merger)
+        merger = (
+            default_merger
+            if merger_spec is not None and merger_spec[0] == "claude_code"
+            else sups[0]
+        )
+        reviewed = await review_answer_parallel(
+            question=question,
+            answer="",
+            answered_by=self.meta.driver,
+            workspace=self.workspace,
+            focus=focus,
+            supervisors=sups,
+            merger=merger,
+            extra_dirs=[Path(d) for d in self.meta.extra_dirs],
+            access="read-only",
+            allow_agy_merge_fallback=False,
+        )
+        if reviewed is None:
+            return "Supervisors could not complete the consultation."
+        for notice in reviewed.notices:
+            self.renderer.render_notice(notice)
+        self._record_calls(_review_calls(reviewed, self.router.pricing()))
+        return self.secret_registry.mask_text(reviewed.better_answer)
+
+    async def _ensure_mcp_server(
+        self, *, allow_supervisors: bool
+    ) -> AtlasHTTPMCPServer | None:
+        existing = self._mcp_servers.get(allow_supervisors)
+        if existing is not None and existing.port:
+            return existing
+        try:
+            srv = build_atlas_mcp_server(
+                knowledge_cfg=self.knowledge_cfg,
+                consult_supervisors_fn=(
+                    self._consult_supervisors_for_mcp if allow_supervisors else None
+                ),
+            )
+            await srv.start()
+            self._mcp_servers[allow_supervisors] = srv
+            return srv
+        except OSError:
+            return None
+
+    async def _close_mcp_server(self) -> None:
+        for srv in list(self._mcp_servers.values()):
+            await srv.close()
+        self._mcp_servers.clear()
+
     def _harness_approver_factory(self, model: str) -> Callable[[Path], ApprovalHandler]:
         """Live approvals for a harness's commands and web pages, run in its copy `ws`."""
 
@@ -1470,190 +1374,11 @@ class AtlasInteractiveSession:
             builder_backend=self.meta.driver,
             session_id=self.meta.session_id,
         )
-        append_ledger(self.workspace / DEFAULT_LEDGER, entry)
+        append_ledger(self._real_workspace / DEFAULT_LEDGER, entry)
         self.session_calls.clear()
 
     async def _handle_generate_skill(self, raw_arg: str) -> None:
-        tokens = shlex.split(raw_arg) if raw_arg.strip() else []
-        dry_run = False
-        yes = False
-        name_override: str | None = None
-        out_dir: Path | None = None
-        pages: str | None = None
-        sections: str | None = None
-        from_run: Path | None = None
-        source_tokens: list[str] = []
-
-        idx = 0
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok == "--dry-run":
-                dry_run = True
-            elif tok in ("--yes", "-y"):
-                yes = True
-            elif tok in (
-                "--name",
-                "--slug",
-                "--out",
-                "--output",
-                "--pages",
-                "--sections",
-                "--from-run",
-            ):
-                if idx + 1 >= len(tokens):
-                    self.renderer.render_error(f"Option `{tok}` requires a value.")
-                    return
-                val = tokens[idx + 1]
-                idx += 1
-                if tok in ("--name", "--slug"):
-                    name_override = val
-                elif tok in ("--out", "--output"):
-                    out_dir = Path(val)
-                elif tok == "--pages":
-                    pages = val
-                elif tok == "--sections":
-                    sections = val
-                elif tok == "--from-run":
-                    from_run = Path(val)
-            elif any(
-                tok.startswith(f"{flag}=")
-                for flag in (
-                    "--name",
-                    "--slug",
-                    "--out",
-                    "--output",
-                    "--pages",
-                    "--sections",
-                    "--from-run",
-                )
-            ):
-                flag, val = tok.split("=", 1)
-                if flag in ("--name", "--slug"):
-                    name_override = val
-                elif flag in ("--out", "--output"):
-                    out_dir = Path(val)
-                elif flag == "--pages":
-                    pages = val
-                elif flag == "--sections":
-                    sections = val
-                elif flag == "--from-run":
-                    from_run = Path(val)
-            elif tok.startswith("-"):
-                self.renderer.render_error(f"Unknown option `{tok}` for /generate-skill.")
-                return
-            else:
-                source_tokens.append(tok)
-            idx += 1
-
-        if pages is not None and sections is not None:
-            self.renderer.render_error("Pass either `--pages` or `--sections`, not both.")
-            return
-
-        source_arg = " ".join(source_tokens).strip()
-        if not source_arg:
-            self.renderer.render_error(
-                "Usage: /generate-skill <pdf|folder|short-name> "
-                "[--dry-run] [--name SLUG] [--out DIR] [--pages 1-20 | --sections 1,3] "
-                "[--from-run DIR] [--yes]"
-            )
-            return
-
-        try:
-            preview_report = await asyncio.to_thread(
-                build_preview,
-                source_arg,
-                router_cfg=self.router.cfg,
-                config_path=self.router.path,
-                skills_cfg=self.router.skills_config(),
-                name_override=name_override,
-                out_dir=out_dir,
-                pages=pages,
-                sections=sections,
-                from_run=from_run,
-            )
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            self.renderer.render_error(str(exc))
-            return
-
-        self.renderer.render_markdown(f"```text\n{format_preview(preview_report)}\n```")
-        if preview_report.blocking_errors:
-            for err_msg in preview_report.blocking_errors:
-                self.renderer.render_error(err_msg)
-            return
-        if dry_run:
-            return
-        if not yes and not await self._confirm_yes_no(
-            f"Generate skill '{preview_report.suggested_slug}'?"
-        ):
-            self.renderer.render_notice("Cancelled.")
-            return
-
-        started_at = datetime.now(UTC).isoformat()
-        self._working.start(f"Generating skill '{preview_report.suggested_slug}'...")
-        try:
-            result = await run_skill_gen_pipeline(
-                preview_report,
-                router=self.router,
-                from_run=from_run,
-                on_progress=lambda msg: self._working.update(msg),
-            )
-            sg_cfg, _ = load_skill_gen_config(self.router.cfg)
-            src_res = resolve_source(source_arg, sg_cfg.library_dirs)
-            src_resolved = src_res.path or Path(source_arg)
-            installed_dir, val_report = install_skill(
-                result,
-                destination=Path(preview_report.destination),
-                skills_cfg=self.router.skills_config(),
-                source_path=src_resolved,
-                skill_gen_cfg=sg_cfg,
-            )
-        except (TokenBudgetExceededError, FileNotFoundError, ValueError, RuntimeError) as exc:
-            self.renderer.render_error(str(exc))
-            return
-        finally:
-            self._working.stop()
-
-        for warn in val_report.warnings:
-            self.renderer.render_notice(
-                f"WARN [{warn.code}] {warn.path}: {warn.message}", style="yellow"
-            )
-
-        usage_obj = TokenUsageSummary.model_validate(
-            result.usage_summary or summarize_usage([])
-        )
-        entry = ledger_entry(
-            run_id=Path(result.run_dir).name,
-            mode="generate-skill",
-            spec_path=source_display_path(src_resolved.resolve(), src_res.library_root),
-            status="installed" if val_report.passed else "validation_failed",
-            summary=usage_obj,
-            created_at=started_at,
-            completed_at=datetime.now(UTC).isoformat(),
-        )
-        append_ledger(self.workspace / DEFAULT_LEDGER, entry)
-
-        if not val_report.passed:
-            for val_err in val_report.errors:
-                self.renderer.render_error(
-                    f"ERROR [{val_err.code}] {val_err.path}: {val_err.message}"
-                )
-            return
-
-        chat_skills = list((self.router.skills_config().get("by_role") or {}).get("chat") or [])
-        self.renderer.render_notice(
-            f"Installed skill: {installed_dir} "
-            f"(run: {result.run_dir}; chunks: {result.resumed_chunks} resumed, "
-            f"{result.new_chunks} distilled; billed=${result.spend.billed_cost_usd:.4f}, "
-            f"api_eq=${result.spend.api_equivalent_cost_usd:.4f})",
-            style="green",
-        )
-        yaml_snippet = format_activation_yaml(
-            preview_report.suggested_slug, existing_chat_skills=chat_skills
-        )
-        self.renderer.render_markdown(
-            "Add these lines to `config/harness.yaml` to enable in chat:\n\n"
-            f"```yaml\n{yaml_snippet}\n```"
-        )
+        await handle_generate_skill_command(self, raw_arg)
 
     # -- Search first (Qdrant / Obsidian) ----------------------------------------------------
 
@@ -2102,6 +1827,13 @@ class AtlasInteractiveSession:
         if name == "tokens":
             self.renderer.render_tokens(self.meta)
             return "continue"
+        if name == "usage":
+            agy_windows = await fetch_agy_usage()
+            seen: dict[str, QuotaWindow] = {**self._rate_limits}
+            for win in agy_windows:
+                seen[f"{win.provider}:{win.label}"] = win
+            self.renderer.render_usage(self.meta, windows=list(seen.values()))
+            return "continue"
         if name == "clear":
             self._flush_chat_ledger()
             self.history.clear()
@@ -2111,6 +1843,11 @@ class AtlasInteractiveSession:
                 driver=self.meta.driver,
                 permissions=self.meta.permissions,
                 config_path=str(self.router.path),
+            )
+            self.checkpoints = WorkspaceCheckpointStore(
+                workspace=self.workspace,
+                session_id=self.meta.session_id,
+                session_dir=self.store.session_dir(self.meta.session_id),
             )
             self.renderer.render_notice(f"Started new session {self.meta.session_id}", style="cyan")
             self.renderer.render_resume_hint(self.meta.session_id)
@@ -2379,38 +2116,9 @@ class AtlasInteractiveSession:
                     style="cyan",
                 )
             return "continue"
-        if name == "theme":
-            theme_opts = [
-                PickerOption(
-                    "lungisi-dark",
-                    "lungisi-dark",
-                    "Lungisi green & gold dark theme (default)",
-                ),
-                PickerOption(
-                    "lungisi-light",
-                    "lungisi-light",
-                    "High-contrast light terminal theme",
-                ),
-                PickerOption("terminal", "terminal", "Native 16-color terminal ANSI theme"),
-                PickerOption("auto", "auto", "Follow OS light/dark appearance"),
-            ]
-            target_theme: str | None = args[0] if args else None
-            if target_theme is None:
-                picked = await self._pick_option(
-                    f"Select Theme (current: {self.renderer.theme_name})", theme_opts
-                )
-                if picked is None:
-                    return "continue"
-                target_theme = picked.value
-            try:
-                applied = self.renderer.apply_theme(target_theme)
-            except ValueError as exc:
-                self.renderer.render_error(str(exc))
-                return "continue"
-            self.renderer.render_notice(
-                f"Theme set to '{applied.name}' (code={applied.code_theme}).", style="green"
-            )
-            return "continue"
+        util_action = await handle_utility_slash_command(self, name, args, raw_arg)
+        if util_action is not None:
+            return util_action
         if name == "qdrant":
             if not args or "--collections" in args:
                 try:
@@ -2527,110 +2235,6 @@ class AtlasInteractiveSession:
             self.renderer.render_markdown(md)
             self.pending_knowledge_context.append(md)
             return "continue"
-        if name == "multiline":
-            arg = args[0].lower() if args else ""
-            if arg == "on":
-                self._multiline_mode = True
-            elif arg == "off":
-                self._multiline_mode = False
-            else:
-                self._multiline_mode = not self._multiline_mode
-            if self._multiline_mode:
-                state_lbl = "on (Enter inserts newline; Alt+Enter sends)"
-            else:
-                state_lbl = "off"
-            self.renderer.render_notice(f"Multiline mode is {state_lbl}.", style="cyan")
-            return "continue"
-        if name == "jobs":
-            sub = args[0].lower() if args else "list"
-            if sub == "list":
-                jobs = self.bg_tasks.list_jobs()
-                if not jobs:
-                    self.renderer.render_notice("No background !command jobs.")
-                    return "continue"
-                for job in jobs:
-                    code_str = f" exit={job.exit_code}" if job.exit_code is not None else ""
-                    self.renderer.render_notice(
-                        f"#{job.job_id} [{job.status}{code_str}] {job.command}",
-                        style="cyan" if job.status == "running" else "green",
-                    )
-                return "continue"
-            if sub in ("show", "kill") and len(args) >= 2 and args[1].lstrip("#").isdigit():
-                jid = int(args[1].lstrip("#"))
-                found_job = self.bg_tasks.get(jid)
-                if found_job is None:
-                    self.renderer.render_error(f"No background job #{jid}.")
-                    return "continue"
-                if sub == "kill":
-                    await self.bg_tasks.kill(jid)
-                    self.renderer.render_notice(
-                        f"Killed job #{jid} ({found_job.command}).", style="yellow"
-                    )
-                    return "continue"
-                detail = "\n".join(found_job.output_lines) or "(no output captured)"
-                self.renderer.render_shell_result(
-                    f"Job #{jid} ({found_job.status}): {found_job.command}",
-                    detail,
-                    exit_code=found_job.exit_code,
-                )
-                return "continue"
-            self.renderer.render_error("Usage: /jobs [list | show <id> | kill <id>]")
-            return "continue"
-        if name == "stream":
-            arg = args[0].lower() if args else "status"
-            if arg == "on":
-                self._stream_markdown = True
-                self.renderer.render_notice("Progressive Markdown streaming is ON.", style="cyan")
-                if not self._interactive or self.renderer._is_plain():
-                    self.renderer.render_notice(
-                        "It only applies in an interactive terminal without --plain; "
-                        "replies here stay buffered."
-                    )
-                elif is_harness_model(self.meta.driver):
-                    self.renderer.render_notice(
-                        f"{self.meta.driver} replies arrive whole from its harness, so they "
-                        "aren't streamed; Gemma and OpenRouter models are."
-                    )
-            elif arg == "off":
-                self._stream_markdown = False
-                self.renderer.render_notice(
-                    "Progressive Markdown streaming is OFF (buffered).", style="cyan"
-                )
-            else:
-                lbl = "ON (progressive)" if self._stream_markdown else "OFF (buffered)"
-                self.renderer.render_notice(
-                    f"Markdown streaming is {lbl}. Toggle with `/stream on` or `/stream off`."
-                )
-            return "continue"
-        if name == "expand":
-            if args:
-                raw_idx = args[0].lstrip("#").strip()
-                if not raw_idx.isdigit():
-                    self.renderer.render_error("Usage: /expand [n]")
-                    return "continue"
-                self.renderer.show_expanded(int(raw_idx))
-                return "continue"
-            items = self.renderer.list_expandable()
-            if not items:
-                self.renderer.render_notice("Nothing to expand yet.")
-                return "continue"
-            picked = await self._pick_option(
-                "Expand Stored Detail",
-                [PickerOption(str(i), f"#{i} · {title}") for i, title in reversed(items)],
-            )
-            if picked is not None:
-                self.renderer.show_expanded(int(picked.value))
-            return "continue"
-        if name == "edit-prompt":
-            # Off the event loop (jobs keep draining), with the key watcher off (the editor
-            # owns the keyboard: its Esc must not cancel anything).
-            with self._quiet_screen():
-                edited = await asyncio.to_thread(self.edit_draft_in_editor, raw_arg)
-            if not edited.strip():
-                self.renderer.render_notice("Empty prompt; nothing sent.")
-                return "continue"
-            self.renderer.render_user_prompt(edited)
-            return await self.dispatch_user_input(edited)
 
         self.renderer.render_error(f"Unknown command '/{name}'. Type /help for commands.")
         return "continue"
@@ -2794,6 +2398,8 @@ class AtlasInteractiveSession:
 
         chat_cfg = self.router.chat_config()
         pending_knowledge = self._take_pending_knowledge_context()
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(self._capture_checkpoint)
         # Everything from Qdrant / Obsidian the chat model gets this turn, for `/supervise`.
         turn_knowledge: list[str] = [pending_knowledge] if pending_knowledge else []
         review_note = self._take_review_note()
@@ -2819,7 +2425,6 @@ class AtlasInteractiveSession:
             self._stream_markdown
             and self._interactive
             and not self.renderer._is_plain()
-            and not is_harness_model(drv)
         )
         streamer = (
             LiveMarkdownStreamer(
@@ -2835,9 +2440,40 @@ class AtlasInteractiveSession:
             if not chunk:
                 return
             streamed_chunks.append(chunk)
+            if self._stream_json_emit is not None:
+                self._stream_json_emit({"type": "delta", "text": chunk})
             if streamer is not None:
                 self._working.stop()
                 streamer.feed(chunk)
+
+        def _on_harness_event(ev: dict[str, Any]) -> None:
+            etype = str(ev.get("type") or "")
+            if self._stream_json_emit is not None:
+                self._stream_json_emit({"type": "event", **ev})
+            if etype == "rate_limit":
+                win_name = str(ev.get("window") or "session")
+                pct = float(ev.get("pct") or 0.0)
+                self._rate_limits[f"claude:{win_name}"] = QuotaWindow(
+                    provider="claude",
+                    label=win_name,
+                    pct=pct,
+                    resets_at=str(ev.get("resets_at") or ""),
+                )
+                return
+            if etype == "api_retry":
+                err = str(ev.get("error") or "API retry")
+                _notify_during_stream(
+                    f"Claude API retry (attempt {ev.get('attempt', 1)}): {err}",
+                    style="yellow",
+                )
+                return
+            if etype in ("tool_use", "subagent"):
+                if streamer is not None:
+                    streamer.break_block()
+                with self._working.paused():
+                    self.renderer.render_harness_event_row(ev)
+                tname = str(ev.get("tool_name") or etype)
+                _spin(f"Working · {tname}…")
 
         def _spin(label: str) -> None:
             # The spinner and a streaming live region can't share the screen: commit the
@@ -2968,7 +2604,19 @@ class AtlasInteractiveSession:
             ctx_parts.extend(knowledge_parts)
             if ctx_parts:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
+            self._mcp_supervisor_calls_this_turn = 0
             hdrv = HarnessChatDriver(driver_name=drv, router=self.router)
+            harness_extra_kw: dict[str, Any] = {"on_event": _on_harness_event}
+            if hdrv.provider == "claude_code":
+                mcp_srv = await self._ensure_mcp_server(allow_supervisors=True)
+                if mcp_srv is not None:
+                    harness_extra_kw["claude_mcp_servers"] = {
+                        mcp_srv.server_name: mcp_srv.claude_mcp_entry()
+                    }
+            elif hdrv.provider == "acp":
+                mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
+                if mcp_srv is not None:
+                    harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
             self._working.start(f"Running {drv}...")
             safe_drv = drv.replace("/", "_").replace(":", "_")
             try:
@@ -2992,6 +2640,9 @@ class AtlasInteractiveSession:
                         auto_run_commands=self.meta.auto_run_commands,
                         allow_web=self.meta.allow_web,
                     ),
+                    on_text_delta=_on_delta,
+                    recent_history=self.history,
+                    **harness_extra_kw,
                 )
             finally:
                 self._working.stop()
@@ -3151,82 +2802,89 @@ class AtlasInteractiveSession:
         set_active_secret_registry(self.secret_registry)
         self._install_terminate_handlers(asyncio.current_task())
 
-        try:
-            while True:
-                while self._pending_bg_notices:
-                    self.renderer.render_notice(self._pending_bg_notices.pop(0), style="cyan")
-                self._git_branch = _read_git_branch(self.workspace)
-                if self._status_line_cmd:
-                    self._status_line_text = await run_status_line_command(
-                        self._status_line_cmd,
-                        {
-                            "session_id": self.meta.session_id,
-                            "workspace": str(self.workspace),
-                            "driver": self.meta.driver,
-                            "permissions": self.meta.permissions,
-                            "ctx_pct": self._context_used_pct(),
-                            "git_branch": self._git_branch,
-                            "bg_jobs": self.bg_tasks.running_count(),
-                        },
+        with TerminalGuard():
+            try:
+                while True:
+                    while self._pending_bg_notices:
+                        self.renderer.render_notice(
+                            self._pending_bg_notices.pop(0), style="cyan"
+                        )
+                    self._git_branch = _read_git_branch(self.workspace)
+                    if self._status_line_cmd:
+                        self._status_line_text = await run_status_line_command(
+                            self._status_line_cmd,
+                            {
+                                "session_id": self.meta.session_id,
+                                "workspace": str(self.workspace),
+                                "driver": self.meta.driver,
+                                "permissions": self.meta.permissions,
+                                "ctx_pct": self._context_used_pct(),
+                                "git_branch": self._git_branch,
+                                "bg_jobs": self.bg_tasks.running_count(),
+                            },
+                        )
+                    interactive_color = self._interactive and not self.renderer._is_plain()
+                    prompt_msg, prompt_style = build_prompt_spec(
+                        self.brand,
+                        interactive_color=interactive_color,
+                        plan_next=self._plan_next_turn,
+                        multiline=self._multiline_mode,
+                        theme=self.renderer.theme,
                     )
-                interactive_color = self._interactive and not self.renderer._is_plain()
-                prompt_msg, prompt_style = build_prompt_spec(
-                    self.brand,
-                    interactive_color=interactive_color,
-                    plan_next=self._plan_next_turn,
-                    multiline=self._multiline_mode,
-                    theme=self.renderer.theme,
-                )
-                prompt_session.style = prompt_style
-                typed_ahead = self.watcher.take_typed_ahead()
-                palette_draft, self._palette_draft = self._palette_draft, ""
-                initial_default = (
-                    palette_draft or typed_ahead or self.consume_auto_restore_draft()
-                )
-                self._ctx_pct_cache = self._context_used_pct()
-                if interactive_color:
-                    self.renderer.render_prompt_divider()
-                try:
-                    raw = await prompt_session.prompt_async(prompt_msg, default=initial_default)
-                except EOFError:
-                    break
-                except KeyboardInterrupt:
-                    continue
-                if interactive_color and raw.strip() and raw != _PALETTE_SENTINEL:
-                    # The toolbar (with the live border) is gone once Enter is pressed;
-                    # close the sent message with the same border.
-                    self.renderer.render_prompt_divider()
-                if raw == _PALETTE_SENTINEL:
-                    action = await self.open_command_palette()
-                    if action == "exit":
+                    prompt_session.style = prompt_style
+                    typed_ahead = self.watcher.take_typed_ahead()
+                    palette_draft, self._palette_draft = self._palette_draft, ""
+                    initial_default = (
+                        palette_draft or typed_ahead or self.consume_auto_restore_draft()
+                    )
+                    self._ctx_pct_cache = self._context_used_pct()
+                    if interactive_color:
+                        self.renderer.render_prompt_divider()
+                    try:
+                        raw = await prompt_session.prompt_async(
+                            prompt_msg, default=initial_default
+                        )
+                    except EOFError:
                         break
-                    continue
-                try:
-                    action = await self.dispatch_user_input(raw)
-                    if action == "exit":
-                        break
-                except Exception as exc:
-                    self.renderer.render_error(str(exc))
-        except asyncio.CancelledError:
-            if not self._terminating:
-                raise
-            # SIGTERM / SIGHUP: leave through the normal cleanup below.
-            task = asyncio.current_task()
-            if task is not None:
-                task.uncancel()
-        finally:
-            self._remove_terminate_handlers()
-            await self.bg_tasks.shutdown_all()
-            set_active_secret_registry(prev_secrets)
-            self._working.stop()
-            self.watcher.stop()
-            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
-            self._flush_chat_ledger()
-            if self.store.history_enabled:
-                self.renderer.render_resume_hint(self.meta.session_id)
-            else:
-                self.store.disable_history(self.meta.session_id)
+                    except KeyboardInterrupt:
+                        continue
+                    if interactive_color and raw.strip() and raw != _PALETTE_SENTINEL:
+                        # The toolbar (with the live border) is gone once Enter is pressed;
+                        # close the sent message with the same border.
+                        self.renderer.render_prompt_divider()
+                    if raw == _PALETTE_SENTINEL:
+                        action = await self.open_command_palette()
+                        if action == "exit":
+                            break
+                        continue
+                    try:
+                        action = await self.dispatch_user_input(raw)
+                        if action == "exit":
+                            break
+                    except Exception as exc:
+                        self.renderer.render_error(str(exc))
+            except asyncio.CancelledError:
+                if not self._terminating:
+                    raise
+                # SIGTERM / SIGHUP: leave through the normal cleanup below.
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+            finally:
+                self._remove_terminate_handlers()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.bg_tasks.shutdown_all(), timeout=1.0)
+                set_active_secret_registry(prev_secrets)
+                self._working.stop()
+                self.watcher.stop()
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
+                self._flush_chat_ledger()
+                self._cleanup_worktree_on_exit()
+                if self.store.history_enabled:
+                    self.renderer.render_resume_hint(self.meta.session_id)
+                else:
+                    self.store.disable_history(self.meta.session_id)
 
 
 async def _prepare_session(
@@ -3255,14 +2913,25 @@ async def _prepare_session(
         sessions = store.list_sessions(cwd=workspace)
         if not sessions:
             raise FileNotFoundError(f"No saved Atlas sessions found for {workspace}.")
-        for idx, s in enumerate(sessions[:15], 1):
-            renderer.console.print(
-                f"  {idx}. {s.session_id} · {s.driver} · {s.title or Path(s.cwd).name}"
+        opts = [
+            PickerOption(
+                value=s.session_id,
+                label=f"{s.session_id} · {s.driver}",
+                description=s.title or Path(s.cwd).name,
             )
-        pick = input("Select session number (or Enter to cancel): ").strip()
-        if not pick.isdigit() or not (1 <= int(pick) <= min(15, len(sessions))):
+            for s in sessions[:30]
+        ]
+        chosen = await select_option(
+            "Resume session",
+            opts,
+            console=renderer.console,
+            allow_filter=True,
+            allow_hotkeys=True,
+            theme=renderer.theme,
+        )
+        if chosen is None:
             raise SystemExit(0)
-        meta, entries = store.load_session(sessions[int(pick) - 1].session_id)
+        meta, entries = store.load_session(chosen.value)
     elif resume_id is not None:
         meta, entries = store.load_session(resume_id)
     else:
@@ -3303,8 +2972,15 @@ def run_tui(
     continue_last: bool = False,
     no_local_start: bool = False,
     session_root: Path | None = None,
+    use_worktree: bool = False,
 ) -> int:
     """Launch the interactive Atlas CLI session."""
+    try:
+        from atlas.harnesses.process_group import reap_stale_pids
+
+        reap_stale_pids()
+    except Exception:
+        pass
     ws = (workspace or Path.cwd()).resolve()
     brand = load_branding(ws)
     renderer = TUIRenderer(brand, Console())
@@ -3321,6 +2997,7 @@ def run_tui(
             renderer=renderer,
             store=store,
         )
+        effective_wt = use_worktree or bool((router.chat_config() or {}).get("worktree", False))
         sups = (
             list(meta.supervisors)
             if meta.supervisors is not None
@@ -3347,10 +3024,15 @@ def run_tui(
             brand=brand,
             renderer=renderer,
             bootstrap_result=boot,
+            use_worktree=effective_wt,
         )
         if entries:
             sess._hydrate_history(entries)
-        await sess.repl()
+        try:
+            await sess.repl()
+        finally:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
         return 0
 
     return asyncio.run(_go())
@@ -3366,12 +3048,18 @@ def run_headless_prompt(
     continue_last: bool = False,
     no_local_start: bool = False,
     session_root: Path | None = None,
+    output_format: str = "text",
+    use_worktree: bool = False,
 ) -> int:
     """Execute one prompt non-interactively (`atlas -p "..."`) and print the response."""
     ws = (workspace or Path.cwd()).resolve()
     brand = load_branding(ws)
     piped = not sys.stdout.isatty()
-    renderer = TUIRenderer(brand, Console(no_color=piped))
+    is_json = output_format == "json"
+    is_stream_json = output_format == "stream-json"
+    structured = is_json or is_stream_json
+    console = Console(file=io.StringIO(), no_color=True) if structured else Console(no_color=piped)
+    renderer = TUIRenderer(brand, console)
     store = SessionStore(root=session_root)
 
     async def _go() -> int:
@@ -3385,6 +3073,7 @@ def run_headless_prompt(
             renderer=renderer,
             store=store,
         )
+        effective_wt = use_worktree or bool((router.chat_config() or {}).get("worktree", False))
         sess = AtlasInteractiveSession(
             workspace=ws,
             router=router,
@@ -3393,8 +3082,22 @@ def run_headless_prompt(
             brand=brand,
             renderer=renderer,
             bootstrap_result=boot,
+            use_worktree=effective_wt,
         )
-        sess._headless_pipe = piped
+        sess._headless_pipe = piped or structured
+        if is_stream_json:
+
+            def _emit_ndjson(obj: dict[str, Any]) -> None:
+                print(json.dumps(obj), flush=True)
+
+            sess._stream_json_emit = _emit_ndjson
+            _emit_ndjson(
+                {
+                    "type": "init",
+                    "session_id": sess.meta.session_id,
+                    "driver": sess.meta.driver,
+                }
+            )
         if entries:
             sess._hydrate_history(entries)
         prev_secrets = active_secret_registry()
@@ -3402,9 +3105,35 @@ def run_headless_prompt(
         try:
             await sess.handle_chat_turn(prompt_text)
         finally:
-            await sess.bg_tasks.shutdown_all()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess.bg_tasks.shutdown_all(), timeout=1.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
             set_active_secret_registry(prev_secrets)
             sess._flush_chat_ledger()
+            sess._cleanup_worktree_on_exit()
+        if structured:
+            reply_text = ""
+            if sess.history and sess.history[-1].get("role") == "assistant":
+                reply_text = str(sess.history[-1].get("content") or "")
+            payload = {
+                "session_id": sess.meta.session_id,
+                "driver": sess.meta.driver,
+                "text": reply_text,
+                "tokens": {
+                    "prompt_tokens": sess.meta.prompt_tokens,
+                    "completion_tokens": sess.meta.completion_tokens,
+                    "cached_tokens": sess.meta.cached_tokens,
+                    "reasoning_tokens": sess.meta.reasoning_tokens,
+                    "total_tokens": sess.meta.total_tokens,
+                    "cost_usd": sess.meta.cost_usd,
+                    "api_cost_usd": sess.meta.api_cost_usd,
+                },
+            }
+            if is_stream_json:
+                print(json.dumps({"type": "result", **payload}), flush=True)
+            else:
+                print(json.dumps(payload))
         return 0
 
     return asyncio.run(_go())

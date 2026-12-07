@@ -9,9 +9,26 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import litellm
-
 from atlas.schemas import ModelCallRecord, TokenUsageSummary, UsageBucket
+
+
+def _load_litellm() -> Any:
+    import litellm as _litellm
+
+    _litellm.suppress_debug_info = True
+    globals()["litellm"] = _litellm
+    return _litellm
+
+
+def _get_litellm() -> Any:
+    mod = globals().get("litellm")
+    return mod if mod is not None else _load_litellm()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "litellm":
+        return _load_litellm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -85,7 +102,7 @@ def extract_usage_metrics(response: Any) -> dict[str, Any]:
         cost_source = "reported"
     else:
         try:
-            computed = litellm.completion_cost(completion_response=response)
+            computed = _get_litellm().completion_cost(completion_response=response)
             parsed_cost = _as_float(computed)
             if parsed_cost is not None:
                 cost_usd = round(parsed_cost, 6)
@@ -125,7 +142,7 @@ def _price_names(model: str) -> list[str]:
 
 def _litellm_price(names: list[str]) -> dict[str, float] | None:
     try:
-        table = litellm.model_cost
+        table = _get_litellm().model_cost
     except Exception:  # pragma: no cover - defensive: LiteLLM without a price map
         return None
     for name in names:

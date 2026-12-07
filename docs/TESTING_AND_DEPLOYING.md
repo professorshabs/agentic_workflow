@@ -75,7 +75,9 @@ Live checks (these use your subscriptions):
 ```bash
 atlas doctor --conformance                                    # five probes per harness
 ATLAS_AGY_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_agy
-ATLAS_SEATBELT_CONTRACT=1 pytest -p no:cacheprovider -q       # macOS sandbox contract
+ATLAS_SEATBELT_CONTRACT=1 pytest -p no:cacheprovider -q       # macOS sandbox contract (no tokens)
+ATLAS_ACP_CONTRACT=1 pytest tests/test_acp_adapter.py -q      # live ACP adapters (agy / claude login)
+ATLAS_LIVE_HARNESS_TESTS=1 pytest tests/test_skill_gen_m2.py -q   # agy tool lock-down for the skill generator
 agy models                                                    # the models /supervisors will offer
 ```
 
@@ -173,6 +175,34 @@ The bare names `neon`, `carbon` and `hydrogen` mean the Medium level.
 `--config PATH` always wins. Without it:
 - `atlas`/`chat`, `doctor`, `qdrant`, `brain` and `generate-skill` use `$ATLAS_CONFIG`, then `config/harness.yaml` in the current folder, then `config/models.yaml`, then the packaged `harness.yaml`.
 - `validate-config` and `detect-local` use `$ATLAS_CONFIG`, then `config/models.yaml` in the current folder, then the packaged default.
+
+### The `chat:` settings
+
+The `chat:` block of `config/harness.yaml`, with the shipped values. `atlas validate-config` checks it.
+
+| Key | Shipped value | What it does |
+| :--- | :--- | :--- |
+| `driver` | `gemma` | Chat model at start; `--model` and `/model` override it. |
+| `permissions` | `ask` | `ask`, `auto-edit` or `read-only` (see [Approving edits and commands](#approving-edits-and-commands)). |
+| `local_bootstrap.enabled`, `.order` | `true`, `[lm_studio, ollama]` | Start one local server on launch: LM Studio first, Ollama only if it fails, never both. |
+| `local_bootstrap.lm_studio_context`, `.lm_studio_ttl_seconds` | `49152`, `1800` | Gemma's context in LM Studio; unload after 30 minutes idle. |
+| `local_bootstrap.ollama_context`, `.ollama_keep_alive` | `64000`, `15m` | The same for Ollama. |
+| `supervisors` | `[sonnet, neon-medium]` | The supervisor panel: any Claude Code and `agy` models, asked in parallel. `/supervisors` changes it for the session. |
+| `plan_review` | `true` | `/plan`: supervisors review `PLAN.md`, then one revision. |
+| `consolidator` | `always_neon` | Who merges escalation guidance and plan reviews: Neon Medium every time, or `on_conflict` (only when the answers differ). Sonnet merges if Neon fails. |
+| `review_merger` | `sonnet` | Who merges `/supervise` reviews (any Claude Code or `agy` model; `--merge-by` per call). |
+| `supervise_access` | `full` | `full`: each `/supervise` supervisor edits, runs approved commands and reads approved pages in its own copy, and you get its diff. `read-only`: supervisors only read the real folder. |
+| `guidance_max_tokens` | `2000` | Cap on the merged supervisor guidance (Gemma's escalation and `consult_supervisors`, the `/plan` review). |
+| `handoff` | `[sonnet, neon-medium]` | Hand-off models, in order. |
+| `openrouter_fallback` | `ask` | `ask`: offer OpenRouter when both harnesses fail; `never`: don't. |
+| `agent_tools` | `true` | The live step checklist and focus line (`update_steps`, `update_focus`). |
+| `stream_markdown` | `false` | Progressive Markdown streaming (`/stream on` for the session). |
+| `theme` | `lungisi-dark` | `lungisi-dark`, `lungisi-light`, `terminal` or `auto` (`/theme`). |
+| `shell_sandbox` | `false` | `true` runs your `!commands` under Seatbelt (writes only in the folder). |
+| `escalation.tool_error_streak`, `.repeat_failure` | `3`, `2` | Gemma escalates after this many tool errors in a row (your declines don't count), or the same failing command this many times. |
+| `escalation.idle_seconds`, `.request_timeout_seconds` | `120`, `600` | Gemma escalates after this long without new tokens, or this long for one request. |
+
+Your own `~/.atlas/config.yaml` (never a project's) can set `chat.status_line_command`, a command whose output Atlas shows in the status line; `ATLAS_STATUS_LINE_CMD` does the same. Environment settings are listed in `.env.example`.
 
 ### Exit codes
 
@@ -390,7 +420,8 @@ atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 | `/clear` | Start a new session (new UUID). The old one stays saved. | `/clear` |
 | `/resume [ID]` | Switch to another saved session for this folder. No ID opens a picker. | `/resume 3f2a9c1e` |
 | `/fork [NAME]` | Copy this conversation into a new session and switch to it. | `/fork try-sqlite` |
-| `/rewind [N \| EVENT_ID]` | Step the conversation back N turns (or to an event). No argument opens a picker. Files are not reverted; check them with `/diff`. | `/rewind 2` |
+| `/rewind [N \| EVENT_ID] [--files]` | Step the conversation back N turns (or to an event). No argument opens a picker. Files are kept unless you add `--files`, which restores the folder from the checkpoint taken before those turns (the last 20 per session; `.env` and other credential files are never touched). | `/rewind 2 --files` |
+| `/worktree [status \| on \| diff \| apply \| off]` | Move the session into a git worktree of this repository, seeded with your uncommitted and untracked files (`atlas --worktree` starts in one). `diff` shows the changes, `apply` copies them to your folder with `git apply` (all or nothing; the staging area is left alone), `off` returns to your folder. A worktree with changes not yet applied is kept on exit and never pruned. | `/worktree apply` |
 | `/undo` | Same as `/rewind 1`. | `/undo` |
 | `/compact` | Summarise older messages (keeps the last 4) to free context. | `/compact` |
 | `/context` | Estimated tokens for each part of the prompt against the context window. | `/context` |

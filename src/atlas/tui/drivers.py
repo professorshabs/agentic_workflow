@@ -13,8 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import litellm
-
 from atlas.engine.capabilities import resolve_model_capabilities
 from atlas.engine.condenser import (
     AutoCondenserMiddleware,
@@ -30,7 +28,13 @@ from atlas.engine.delegation import (
     SwitchLLMTool,
 )
 from atlas.engine.hooks import HookDispatcher
-from atlas.engine.loop import DispatchToolExecutor, GuardedToolExecutor, LoopEngine, TurnActivity
+from atlas.engine.loop import (
+    PARALLEL_SAFE_CHAT_TOOLS,
+    DispatchToolExecutor,
+    GuardedToolExecutor,
+    LoopEngine,
+    TurnActivity,
+)
 from atlas.engine.middleware import (
     ActOnStopMiddleware,
     StuckDetector,
@@ -43,6 +47,7 @@ from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_act
 from atlas.engine.tools import check_local_tool_budget
 from atlas.engine.transport import LiteLLMTransport, TransportResponse
 from atlas.harnesses import (
+    ACPAdapter,
     AntigravityCLIAdapter,
     ClaudeCodeAdapter,
     HarnessError,
@@ -71,6 +76,26 @@ from .supervisors import (
     format_supervisors_label,
 )
 from .tools import WorkspaceToolkit, chat_tool_schemas
+
+
+def _load_litellm() -> Any:
+    import litellm as _litellm
+
+    _litellm.suppress_debug_info = True
+    globals()["litellm"] = _litellm
+    return _litellm
+
+
+def _get_litellm() -> Any:
+    mod = globals().get("litellm")
+    return mod if mod is not None else _load_litellm()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "litellm":
+        return _load_litellm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 NotifyFn = Callable[[str], None]
 TextDeltaFn = Callable[[str], None]
@@ -304,7 +329,7 @@ def _guarded(
         return await toolkit.dispatch(name, args_raw)
 
     return GuardedToolExecutor(
-        DispatchToolExecutor(dispatch),
+        DispatchToolExecutor(dispatch, parallel_safe_tools=PARALLEL_SAFE_CHAT_TOOLS),
         workspace_root=toolkit.workspace,
         policy=NeverConfirm(),
         hooks=hooks or None,
@@ -786,6 +811,43 @@ def _folders_label(labels: list[str]) -> str:
     return " and ".join(names)
 
 
+def _format_recent_transcript_summary(
+    history: Sequence[dict[str, Any]] | None,
+    *,
+    max_messages: int = 6,
+    max_chars: int = 2400,
+) -> str | None:
+    """Compact summary of recent user/assistant turns when starting a fresh fallback session."""
+    if not history:
+        return None
+    turns: list[str] = []
+    for msg in history:
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        raw_content = msg.get("content")
+        text = (
+            raw_content
+            if isinstance(raw_content, str)
+            else json.dumps(raw_content, ensure_ascii=False)
+        ).strip()
+        if not text:
+            continue
+        if len(text) > 500:
+            text = text[:497].rstrip() + "..."
+        turns.append(f"{role.upper()}: {text}")
+    if not turns:
+        return None
+    selected = turns[-max_messages:]
+    body = "\n".join(selected)
+    if len(body) > max_chars:
+        body = body[-max_chars:]
+    return (
+        "PRIOR CONVERSATION SUMMARY (the previous Claude Code session ID could not be "
+        "resumed, so this continues fresh from recent Atlas chat history):\n" + body
+    )
+
+
 class HarnessChatDriver:
     """Direct Claude Code or Antigravity CLI chat driver supporting all harness models."""
 
@@ -833,6 +895,11 @@ class HarnessChatDriver:
         approver_factory: Callable[[Path], ApprovalHandler] | None = None,
         extra_dirs: Sequence[Path] = (),
         agy_settings: dict[str, Any] | None = None,
+        on_text_delta: TextDeltaFn | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        claude_mcp_servers: dict[str, dict[str, Any]] | None = None,
+        acp_mcp_servers: list[dict[str, Any]] | None = None,
+        recent_history: Sequence[dict[str, Any]] | None = None,
     ) -> DriverTurnResult:
         """One chat turn in a fresh copy of the folder; its changes come back as one diff.
 
@@ -946,6 +1013,16 @@ class HarnessChatDriver:
                 approval_kw: dict[str, Any] = (
                     {"approver": approver, "allowed_tools": allowed} if approver else {}
                 )
+                fallback_ctx = (
+                    _format_recent_transcript_summary(recent_history)
+                    if harness_session_id
+                    else None
+                )
+                extra_mcp_kw: dict[str, Any] = {}
+                if claude_mcp_servers:
+                    extra_mcp_kw["extra_mcp_servers"] = claude_mcp_servers
+                if on_event is not None:
+                    extra_mcp_kw["on_event"] = on_event
                 text, next_sid, inv = await self.claude.run_chat_turn(
                     model=self.model,
                     prompt_text=effective_prompt,
@@ -955,9 +1032,35 @@ class HarnessChatDriver:
                     permission_mode=perm,
                     sandbox=True,
                     auth="subscription",
+                    on_text_delta=on_text_delta,
+                    fallback_context=fallback_ctx,
                     **approval_kw,
+                    **extra_mcp_kw,
                     **extra_dir_kw,
                 )
+            elif self.provider == "acp":
+                acp_adapter = ACPAdapter.from_config({"preset": self.model})
+                acp_kw: dict[str, Any] = {}
+                if approver_factory is not None:
+                    acp_kw["approver"] = approver_factory(resolved_session_ws)
+                if on_text_delta is not None:
+                    acp_kw["on_text"] = on_text_delta
+                if on_event is not None:
+                    acp_kw["on_event"] = on_event
+                if acp_mcp_servers:
+                    acp_kw["mcp_servers"] = acp_mcp_servers
+                if harness_session_id:
+                    acp_kw["session_id"] = harness_session_id
+                _build_res, inv = await acp_adapter.run_workspace_task(
+                    role="builder",
+                    model=self.model,
+                    prompt_text=effective_prompt,
+                    app_dir=resolved_session_ws,
+                    sandbox=True,
+                    **acp_kw,
+                )
+                text = inv.text
+                next_sid = getattr(acp_adapter, "last_session_id", None) or harness_session_id
             else:
                 mode = "plan" if permission_mode == "read-only" else "accept-edits"
                 settings_kw: dict[str, Any] = {}
@@ -968,6 +1071,9 @@ class HarnessChatDriver:
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         json.dump(agy_settings, fh)
                     settings_kw["settings_path"] = agy_settings_file
+                agy_event_kw: dict[str, Any] = (
+                    {"on_event": on_event} if on_event is not None else {}
+                )
                 text, next_sid, inv = await self.agy.run_chat_turn(
                     model=self.model,
                     prompt_text=effective_prompt,
@@ -975,12 +1081,18 @@ class HarnessChatDriver:
                     conversation_id=harness_session_id,
                     mode=mode,
                     sandbox=True,
+                    stream_json=(on_text_delta is not None or on_event is not None),
                     skipped=agy_skipped,
+                    on_text_delta=on_text_delta,
+                    **agy_event_kw,
                     **settings_kw,
                     **extra_dir_kw,
                 )
 
             status_text = text.strip()
+            if getattr(inv, "resumed_fresh", False):
+                notice = "Claude couldn't find the previous conversation; started a fresh one."
+                status_text = f"{notice}\n\n{status_text}" if status_text else notice
             diff_text = ""
             if agy_skipped:
                 status_text += (
@@ -1134,8 +1246,9 @@ class OpenRouterChatDriver:
             max_tokens=4096,
             timeout_seconds=120.0,
             # Resolved at call time so tests (and callers) can swap `litellm.acompletion`.
-            completion_fn=lambda **kw: litellm.acompletion(**kw),
+            completion_fn=lambda **kw: _get_litellm().acompletion(**kw),
             secrets=self.secrets,
+            stream=on_text_delta is not None,
         )
         cost_sources: list[str] = []
 
@@ -1155,6 +1268,7 @@ class OpenRouterChatDriver:
             ],
             max_turns=12,
             on_turn=_on_turn,
+            on_text_delta=on_text_delta,
             on_activity=on_activity,
             log_prefix="[chat]",
         )
@@ -1167,7 +1281,7 @@ class OpenRouterChatDriver:
             if self.secrets is not None:
                 set_active_secret_registry(prev_secrets)
         final_text = result.final_text
-        if on_text_delta is not None and final_text:
+        if on_text_delta is not None and final_text and not transport.stream:
             on_text_delta(final_text)
         totals = result.totals
         prompt_t = int(totals.get("prompt_tokens") or 0)

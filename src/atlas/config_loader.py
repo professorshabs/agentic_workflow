@@ -1,0 +1,288 @@
+"""Pure YAML configuration discovery, deep-merge, and schema validation (zero LLM imports)."""
+
+from __future__ import annotations
+
+import importlib.resources
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "models.yaml"
+
+_ALLOWED_LOCAL_PROVIDERS = {"ollama", "lm_studio"}
+_ALLOWED_CHAT_PERMISSIONS = {"ask", "auto-edit", "read-only"}
+_ALLOWED_CHAT_CONSOLIDATORS = {"on_conflict", "always_neon", "always_hydrogen"}
+_ALLOWED_CHAT_OPENROUTER_FALLBACK = {"ask", "never"}
+_CHAT_THEMES = frozenset(
+    {
+        "lungisi-dark",
+        "lungisi-light",
+        "terminal",
+        "auto",
+        "dark",
+        "light",
+        "native",
+        "transparent",
+        "terminal-default",
+        "system",
+    }
+)
+
+
+def _user_config_path() -> Path:
+    return Path.home() / ".atlas" / "config.yaml"
+
+
+def _packaged_default_config(filename: str) -> Path:
+    return Path(str(importlib.resources.files("atlas.defaults").joinpath(filename)))
+
+
+def _deep_merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge `override` over `base` without mutating either mapping."""
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(val, dict):
+            merged[key] = _deep_merge_config(existing, val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _base_default_config_path(*, default_config: Path | None = None) -> Path:
+    """Return the base config used beneath partial `~/.atlas/config.yaml` overlays."""
+    base_def = default_config or DEFAULT_CONFIG
+    pkg_harness = base_def.parent / "harness.yaml"
+    if pkg_harness.is_file():
+        return pkg_harness
+    if base_def.is_file():
+        return base_def
+    packaged_harness = _packaged_default_config("harness.yaml")
+    if packaged_harness.is_file():
+        return packaged_harness
+    return _packaged_default_config("models.yaml")
+
+
+def resolve_default_config(*, default_config: Path | None = None) -> Path:
+    """Resolve config path from ATLAS_CONFIG env var, CWD, repo config, or packaged default."""
+    base_def = default_config or DEFAULT_CONFIG
+    env_path = os.environ.get("ATLAS_CONFIG")
+    if env_path:
+        return Path(env_path)
+    cwd_candidate = Path.cwd() / "config" / "models.yaml"
+    if cwd_candidate.is_file():
+        return cwd_candidate
+    if base_def.is_file():
+        return base_def
+    return _packaged_default_config("models.yaml")
+
+
+def resolve_chat_config(
+    explicit: Path | None = None,
+    *,
+    default_config: Path | None = None,
+) -> Path:
+    """Resolve interactive chat config: explicit -> ATLAS_CONFIG -> cwd -> ~/.atlas -> defaults."""
+    base_def = default_config or DEFAULT_CONFIG
+    if explicit is not None:
+        return Path(explicit)
+    env_path = os.environ.get("ATLAS_CONFIG")
+    if env_path:
+        return Path(env_path)
+    cwd_harness = Path.cwd() / "config" / "harness.yaml"
+    if cwd_harness.is_file():
+        return cwd_harness
+    cwd_models = Path.cwd() / "config" / "models.yaml"
+    if cwd_models.is_file():
+        return cwd_models
+    user_cfg = _user_config_path()
+    if user_cfg.is_file():
+        return user_cfg
+    pkg_harness = base_def.parent / "harness.yaml"
+    if pkg_harness.is_file():
+        return pkg_harness
+    if base_def.is_file():
+        return base_def
+    packaged_harness = _packaged_default_config("harness.yaml")
+    if packaged_harness.is_file():
+        return packaged_harness
+    return _packaged_default_config("models.yaml")
+
+
+def load_config_dict(path: Path, *, default_config: Path | None = None) -> dict[str, Any]:
+    """Load `path` as YAML mapping, merging partial `~/.atlas/config.yaml` over base defaults."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Model config not found: {path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    is_user_cfg = path.resolve() == _user_config_path().resolve()
+    if raw is None and is_user_cfg:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Model config must be a YAML mapping: {path}")
+    if is_user_cfg and ("roles" not in raw or "limits" not in raw):
+        base_path = _base_default_config_path(default_config=default_config)
+        base_raw = yaml.safe_load(base_path.read_text(encoding="utf-8"))
+        if not isinstance(base_raw, dict):
+            raise ValueError(f"Base model config must be a YAML mapping: {base_path}")
+        return _deep_merge_config(base_raw, raw)
+    return raw
+
+
+def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False) -> None:
+    """Validate optional `chat:` configuration block."""
+    if not isinstance(chat, dict):
+        raise ValueError("'chat' must be a mapping")
+    driver = chat.get("driver")
+    if driver is not None and (not isinstance(driver, str) or not driver.strip()):
+        raise ValueError("chat.driver must be a non-empty string")
+    perms = chat.get("permissions")
+    if perms is not None and perms not in _ALLOWED_CHAT_PERMISSIONS:
+        raise ValueError(
+            f"chat.permissions must be one of {sorted(_ALLOWED_CHAT_PERMISSIONS)}"
+        )
+    plan_review = chat.get("plan_review")
+    if plan_review is not None and not isinstance(plan_review, bool):
+        raise ValueError("chat.plan_review must be true or false")
+    merger = chat.get("review_merger")
+    if merger is not None and (not isinstance(merger, str) or not merger.strip()):
+        raise ValueError(
+            "chat.review_merger must be a Claude Code or agy model name (e.g. sonnet)"
+        )
+    access = chat.get("supervise_access")
+    if access is not None and access not in ("full", "read-only"):
+        raise ValueError("chat.supervise_access must be 'full' or 'read-only'")
+    consolidator = chat.get("consolidator")
+    if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
+        raise ValueError(
+            f"chat.consolidator must be one of {sorted(_ALLOWED_CHAT_CONSOLIDATORS)}"
+        )
+    gmax = chat.get("guidance_max_tokens")
+    if gmax is not None and (isinstance(gmax, bool) or not isinstance(gmax, int) or gmax < 200):
+        raise ValueError("chat.guidance_max_tokens must be an integer >= 200")
+    or_fb = chat.get("openrouter_fallback")
+    if or_fb is not None and or_fb not in _ALLOWED_CHAT_OPENROUTER_FALLBACK:
+        raise ValueError(
+            f"chat.openrouter_fallback must be one of {sorted(_ALLOWED_CHAT_OPENROUTER_FALLBACK)}"
+        )
+    if "status_line_command" in chat:
+        if not allow_status_line_command:
+            raise ValueError(
+                "chat.status_line_command is only allowed in ~/.atlas/config.yaml or "
+                "ATLAS_STATUS_LINE_CMD"
+            )
+        slc = chat.get("status_line_command")
+        if slc is not None and (not isinstance(slc, str) or not slc.strip()):
+            raise ValueError("chat.status_line_command must be a non-empty string")
+    for flag in (
+        "agent_tools",
+        "ask_oracle",
+        "switch_llm",
+        "verify_on_stop",
+        "stream_markdown",
+        "shell_sandbox",
+    ):
+        if chat.get(flag) is not None and not isinstance(chat.get(flag), bool):
+            raise ValueError(f"chat.{flag} must be true or false")
+    theme = chat.get("theme")
+    if theme is not None and (
+        not isinstance(theme, str) or theme.strip().lower() not in _CHAT_THEMES
+    ):
+        raise ValueError(f"chat.theme must be one of: {', '.join(sorted(_CHAT_THEMES))}")
+    for list_key in ("supervisors", "handoff"):
+        vals = chat.get(list_key)
+        if vals is not None and (
+            not isinstance(vals, list) or not all(isinstance(v, str) and v.strip() for v in vals)
+        ):
+            raise ValueError(f"chat.{list_key} must be a list of non-empty strings")
+
+    lb = chat.get("local_bootstrap")
+    if lb is not None:
+        if not isinstance(lb, dict):
+            raise ValueError("chat.local_bootstrap must be a mapping")
+        enabled = lb.get("enabled")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("chat.local_bootstrap.enabled must be true or false")
+        order = lb.get("order")
+        if order is not None and (
+            not isinstance(order, list)
+            or not order
+            or any(p not in _ALLOWED_LOCAL_PROVIDERS for p in order)
+        ):
+            raise ValueError(
+                f"chat.local_bootstrap.order must be a non-empty subset of "
+                f"{sorted(_ALLOWED_LOCAL_PROVIDERS)}"
+            )
+        for ctx_key in ("lm_studio_context", "ollama_context"):
+            ctx_val = lb.get(ctx_key)
+            if ctx_val is not None and (
+                isinstance(ctx_val, bool) or not isinstance(ctx_val, int) or ctx_val < 1024
+            ):
+                raise ValueError(f"chat.local_bootstrap.{ctx_key} must be an integer >= 1024")
+        ttl = lb.get("lm_studio_ttl_seconds")
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 0):
+            raise ValueError("chat.local_bootstrap.lm_studio_ttl_seconds must be an integer >= 0")
+        keep_alive = lb.get("ollama_keep_alive")
+        if keep_alive is not None and (not isinstance(keep_alive, str) or not keep_alive.strip()):
+            raise ValueError("chat.local_bootstrap.ollama_keep_alive must be a non-empty string")
+
+    esc = chat.get("escalation")
+    if esc is not None:
+        if not isinstance(esc, dict):
+            raise ValueError("chat.escalation must be a mapping")
+        for key in (
+            "tool_error_streak",
+            "repeat_failure",
+            "idle_seconds",
+            "request_timeout_seconds",
+        ):
+            val = esc.get(key)
+            if val is not None and (isinstance(val, bool) or float(val) <= 0):
+                raise ValueError(f"chat.escalation.{key} must be > 0")
+
+
+def _validate_knowledge_config(knowledge: Any) -> None:
+    """Validate optional `knowledge:` configuration block (Qdrant + Obsidian brain)."""
+    if not isinstance(knowledge, dict):
+        raise ValueError("'knowledge' must be a mapping")
+    for str_key in ("qdrant_url", "embedding_model", "brain_path"):
+        val = knowledge.get(str_key)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise ValueError(f"knowledge.{str_key} must be a non-empty string")
+    cols = knowledge.get("qdrant_collections")
+    if cols is not None and (
+        not isinstance(cols, list) or not all(isinstance(c, str) and c.strip() for c in cols)
+    ):
+        raise ValueError("knowledge.qdrant_collections must be a list of non-empty strings")
+    for int_key in ("embedding_dim", "max_results"):
+        ival = knowledge.get(int_key)
+        if ival is not None and (isinstance(ival, bool) or not isinstance(ival, int) or ival < 1):
+            raise ValueError(f"knowledge.{int_key} must be an integer >= 1")
+    auto_ctx = knowledge.get("auto_context")
+    if (
+        auto_ctx is not None
+        and not isinstance(auto_ctx, bool)
+        and str(auto_ctx).strip().lower() not in ("always", "keywords", "off")
+    ):
+        raise ValueError(
+            "knowledge.auto_context must be always, keywords or off (true = keywords, "
+            "false = off)"
+        )
+    timeout = knowledge.get("timeout_seconds")
+    if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
+        raise ValueError("knowledge.timeout_seconds must be > 0")
+
+
+__all__ = [
+    "DEFAULT_CONFIG",
+    "_base_default_config_path",
+    "_deep_merge_config",
+    "_packaged_default_config",
+    "_user_config_path",
+    "_validate_chat_config",
+    "_validate_knowledge_config",
+    "load_config_dict",
+    "resolve_chat_config",
+    "resolve_default_config",
+]

@@ -1,0 +1,51 @@
+# Portable default model configuration shipped inside the Atlas / Lungisi package.
+# Override per-user in ~/.atlas/config.yaml or per-project in ./config/models.yaml.
+roles:
+  skill_outline: [openrouter/google/gemini-4-neon]
+  skill_distill: [openrouter/google/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-opus-5.5]
+
+role_fallbacks:
+  skill_outline: [gemini/gemini-4-neon]
+  skill_distill: [gemini/gemini-4-neon]
+  skill_synth: [openrouter/anthropic/claude-sonnet-5.5]
+
+fallbacks: []
+
+limits:
+  max_parallel_calls: 6
+  max_tokens: 6000
+  max_tokens_by_role:
+    skill_outline: 8000
+    skill_distill: 8000
+    skill_synth: 16000
+  timeout_seconds: 90
+  timeout_seconds_by_role:
+    skill_outline: 180
+    skill_distill: 300
+    skill_synth: 420
+  attempts_per_model: 2
+  repair_attempts: 1
+  max_total_tokens: null
+  max_cost_usd: 2.0
+
+knowledge:
+  qdrant_url: http://localhost:6333
+  qdrant_collections: []
+  embedding_model: gemini-embedding-2
+  embedding_dim: 768
+  brain_path: null
+  auto_context: "off"
+  max_results: 5
+  timeout_seconds: 15
+
+skill_gen:
+  library_dirs: []
+  output_dir: ~/.atlas/skills
+  max_source_tokens: 400000
+  min_pdf_coverage: 0.8
+  chunk_tokens: 12000
+  chunk_max_bytes: 98304
+  synth_input_tokens: 60000
+  max_cost_usd: 5.0
+  verbatim_max_words: 25

@@ -132,6 +132,12 @@ def resolve_harness_model(
         _, _, model_id = cleaned.partition(":")
         model_id = model_id.strip()
         return ("agy", model_id, model_id) if model_id else None
+    if low.startswith("acp:"):
+        from atlas.harnesses.acp_contracts import ACP_PRESETS
+
+        _, _, preset = cleaned.partition(":")
+        preset_id = preset.strip().lower()
+        return ("acp", preset_id, f"acp:{preset_id}") if preset_id in ACP_PRESETS else None
 
     if low in _ALIAS_TO_SPEC:
         return _ALIAS_TO_SPEC[low]

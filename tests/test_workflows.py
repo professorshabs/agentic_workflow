@@ -26,7 +26,7 @@ def test_prompts_and_template_files_exist_and_load():
 
 def test_github_workflows_yaml_and_shell_syntax():
     workflow_files = sorted(WORKFLOW_DIR.glob("*.yml"))
-    assert {p.name for p in workflow_files} == {"ci.yml"}
+    assert {p.name for p in workflow_files} == {"ci.yml", "release.yml"}
 
     for wf_path in workflow_files:
         data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))

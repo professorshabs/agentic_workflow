@@ -7,7 +7,9 @@ import contextlib
 import math
 import os
 import re
-from dataclasses import dataclass, field
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,17 @@ _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._-]*[a-z0-9]|[a-z0-9]")
 _MAX_NOTE_BYTES = 512_000
 _SCROLL_PAGE_SIZE = 250
 _MAX_SCROLL_PER_COLLECTION = 1500
+_EMBED_CACHE_MAX = 128
+_EMBED_CACHE_TTL_S = 900.0
+_QDRANT_BACKOFF_SECONDS = 60.0
+_EMBED_CACHE: OrderedDict[tuple[str, str, int], tuple[float, list[float]]] = OrderedDict()
+_QDRANT_BACKOFF_UNTIL: dict[str, float] = {}
+
+
+def clear_knowledge_caches() -> None:
+    """Reset in-memory query embedding cache and Qdrant cooldown table."""
+    _EMBED_CACHE.clear()
+    _QDRANT_BACKOFF_UNTIL.clear()
 
 
 AUTO_CONTEXT_MODES: tuple[str, ...] = ("always", "keywords", "off")
@@ -330,8 +343,17 @@ async def embed_query_gemini(
     dim: int = _DEFAULT_EMBED_DIM,
     timeout: float = 15.0,
     transport: httpx.AsyncBaseTransport | None = None,
+    use_cache: bool = True,
 ) -> list[float]:
     """Generate a query embedding via the Gemini REST `embedContent` endpoint."""
+    cache_key = (model, query.strip(), int(dim))
+    if use_cache:
+        cached = _EMBED_CACHE.get(cache_key)
+        if cached is not None and time.monotonic() < cached[0]:
+            _EMBED_CACHE.move_to_end(cache_key)
+            return list(cached[1])
+        _EMBED_CACHE.pop(cache_key, None)
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"
     payload = {
         "content": {"parts": [{"text": query}]},
@@ -351,7 +373,13 @@ async def embed_query_gemini(
     values = (data.get("embedding") or {}).get("values")
     if not isinstance(values, list) or not values:
         raise ValueError(f"Gemini embedContent returned no vector for model '{model}'.")
-    return [float(v) for v in values]
+    vec = [float(v) for v in values]
+    if use_cache:
+        _EMBED_CACHE[cache_key] = (time.monotonic() + _EMBED_CACHE_TTL_S, list(vec))
+        _EMBED_CACHE.move_to_end(cache_key)
+        while len(_EMBED_CACHE) > _EMBED_CACHE_MAX:
+            _EMBED_CACHE.popitem(last=False)
+    return vec
 
 
 def _build_qdrant_filter(
@@ -493,6 +521,7 @@ async def search_qdrant(
         raise ValueError("Qdrant search query must not be empty.")
     top_k = max(1, int(limit or cfg.max_results))
     live = await list_qdrant_collections(cfg, transport=qdrant_transport)
+    _QDRANT_BACKOFF_UNTIL.pop(cfg.qdrant_url, None)
     targets, notices = _resolve_target_collections(collection, cfg.qdrant_collections, live)
 
     q_filter = _build_qdrant_filter(
@@ -903,6 +932,7 @@ async def build_knowledge_context_block(
     sources: set[str] | None = None,
     qdrant_transport: httpx.AsyncBaseTransport | None = None,
     embed_transport: httpx.AsyncBaseTransport | None = None,
+    enforce_backoff: bool = False,
 ) -> tuple[str, list[str]]:
     """Fetch read-only context from requested knowledge sources for non-tool harness models."""
     active = sources if sources is not None else detect_knowledge_sources(prompt_text)
@@ -913,6 +943,8 @@ async def build_knowledge_context_block(
     notices: list[str] = []
 
     async def _run_qdrant() -> tuple[str, list[str]]:
+        if enforce_backoff and time.monotonic() < _QDRANT_BACKOFF_UNTIL.get(cfg.qdrant_url, 0.0):
+            return "", ["Qdrant auto-search in cooldown after recent connection error."]
         try:
             res = await search_qdrant(
                 prompt_text,
@@ -927,6 +959,8 @@ async def build_knowledge_context_block(
                 return format_qdrant_results(res, max_chars=3000), note_list
             return "", note_list
         except Exception as exc:
+            if enforce_backoff:
+                _QDRANT_BACKOFF_UNTIL[cfg.qdrant_url] = time.monotonic() + _QDRANT_BACKOFF_SECONDS
             return "", [f"Qdrant auto-search skipped: {exc}"]
 
     async def _run_brain() -> tuple[str, list[str]]:
@@ -1024,11 +1058,13 @@ async def auto_knowledge_block(
     query = grounding_query(prompt_text)
     if not sources or not query:
         return "", [], False
+    auto_cfg = replace(cfg, timeout_seconds=min(float(cfg.timeout_seconds), 3.0))
     block, notices = await build_knowledge_context_block(
         query,
-        cfg,
+        auto_cfg,
         sources=sources,
         qdrant_transport=qdrant_transport,
         embed_transport=embed_transport,
+        enforce_backoff=True,
     )
     return block, notices, True

@@ -16,7 +16,7 @@ from atlas.local_models import (
 from atlas.skills import discover_skills
 
 from .acp import ACPAdapter
-from .antigravity import AntigravityCLIAdapter, AntigravitySDKAdapter
+from .antigravity import AntigravityCLIAdapter
 from .base import (
     AuthStatus,
     HarnessAdapter,
@@ -44,12 +44,10 @@ def get_harness_adapter(provider: str, backend: dict[str, Any] | None = None) ->
     raise ValueError(f"Unsupported harness provider: {provider}")
 
 
-def get_local_harness_adapter(name: str) -> AntigravitySDKAdapter | LocalOpenAIAdapter:
+def get_local_harness_adapter(name: str) -> LocalOpenAIAdapter:
     """Return the configured local builder harness adapter."""
     if name == "local_openai":
         return LocalOpenAIAdapter()
-    if name == "antigravity_sdk":
-        return AntigravitySDKAdapter()
     raise ValueError(f"Unsupported local harness: {name}")
 
 
@@ -205,13 +203,26 @@ async def run_doctor(
 
             flags = await role_isolation_args(status.binary_path, _claude_env(auth_cfg))
             status_dump["role_isolation"] = " ".join(flags) or None
+        if status.available:
+            from .process_group import check_version_floor
+
+            ver_warn = check_version_floor(provider, status.version)
+            if ver_warn:
+                status_dump["version_warning"] = ver_warn
         checks.append(status_dump)
         if not (status.available and status.authenticated):
             all_ok = False
 
     for _key, acp_cfg in sorted(acp_backends.items()):
         acp_status = await ACPAdapter.from_config(acp_cfg).check_auth(auth=acp_cfg.get("auth"))
-        checks.append(acp_status.model_dump(mode="json"))
+        acp_dump = acp_status.model_dump(mode="json")
+        if acp_status.available:
+            from .process_group import check_version_floor
+
+            ver_warn = check_version_floor(f"acp:{_key}", acp_status.version)
+            if ver_warn:
+                acp_dump["version_warning"] = ver_warn
+        checks.append(acp_dump)
         if not (acp_status.available and acp_status.authenticated):
             all_ok = False
 
@@ -338,7 +349,6 @@ async def _run_conformance(
 __all__ = [
     "ACPAdapter",
     "AntigravityCLIAdapter",
-    "AntigravitySDKAdapter",
     "AuthStatus",
     "ClaudeCodeAdapter",
     "HarnessAdapter",

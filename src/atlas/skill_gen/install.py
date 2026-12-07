@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import SkillGenConfig
 from .render import render_skill
-from .resolve import check_destination
+from .resolve import check_destination, detect_atlas_install_root
 from .schemas import PipelineResult, ValidationReport
 from .validate import validate_skill_dir
 
@@ -128,7 +128,7 @@ def install_skill(
 ) -> tuple[Path, ValidationReport]:
     """Render into a staging folder, validate, and atomically rename into `destination`."""
     slug = result.preview.suggested_slug
-    repo_root = atlas_repo_root or Path(__file__).resolve().parents[3]
+    repo_root = atlas_repo_root or detect_atlas_install_root(Path(__file__))
 
     resolved_dest, _warns, blocking = check_destination(
         slug,

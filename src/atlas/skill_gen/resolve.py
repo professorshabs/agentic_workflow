@@ -19,6 +19,16 @@ from .config import SkillGenConfig
 from .schemas import SourceDoc
 
 _MARKDOWN_EXTS = frozenset({".md", ".markdown", ".txt"})
+
+
+def detect_atlas_install_root(module_file: Path | None = None) -> Path:
+    """Return the editable checkout root if running from source, else the `atlas` package dir."""
+    origin = (module_file or Path(__file__)).resolve()
+    for cand in origin.parents:
+        if (cand / "pyproject.toml").is_file() and (cand / "src" / "atlas").is_dir():
+            return cand
+    # Installed in site-packages/atlas/skill_gen/<file>.py -> guard site-packages/atlas only
+    return origin.parents[1]
 _VALID_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$")
 _LEADING_NUMERIC_ID_RE = re.compile(r"^\d{4,}[-_\s]+")
 _TRAILING_TAG_RE = re.compile(r"(?:\s*\(\d+\)|[-_\s]+(?:en|pdf))+$", flags=re.IGNORECASE)

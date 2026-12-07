@@ -17,6 +17,17 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from rich.console import Console
 from rich.text import Text
 
+from .branding import TUITheme
+
+
+def picker_accent_style(theme: TUITheme | None) -> str:
+    """Return a prompt_toolkit style string matching the active `TUITheme`."""
+    if theme is None:
+        return "bold ansigreen"
+    if theme.name == "terminal":
+        return "bold reverse"
+    return f"bold {theme.accent_primary}"
+
 AskFn = Callable[[str], Awaitable[str]]
 
 
@@ -93,6 +104,7 @@ def _render_picker_fragments(
     allow_hotkeys: bool,
     max_visible: int = 12,
     shortcuts: Mapping[str, str] | None = None,
+    accent_style: str | None = None,
 ) -> StyleAndTextTuples:
     items = state.filtered()
     out: StyleAndTextTuples = [("bold", f"{title}\n")]
@@ -117,7 +129,7 @@ def _render_picker_fragments(
         hotkey = f"{row_i + 1}. " if (allow_hotkeys and row_i < 9 and not state.query) else ""
         key = next((k for k, v in (shortcuts or {}).items() if v == opt.value), "")
         key_hint = f" [{key}]" if key else ""
-        row_style = "bold ansigreen" if selected else ""
+        row_style = (accent_style or "bold ansigreen") if selected else ""
         out.append((row_style, f"  {pointer}{hotkey}{opt.label}{key_hint}"))
         if opt.description:
             desc_style = "bold" if selected else "ansibrightblack"
@@ -139,6 +151,7 @@ async def select_option(
     allow_hotkeys: bool = True,
     initial_value: str | None = None,
     shortcuts: Mapping[str, str] | None = None,
+    theme: TUITheme | None = None,
 ) -> PickerOption | None:
     """Show an interactive arrow-key selector on TTYs, or a numbered prompt fallback.
 
@@ -249,6 +262,7 @@ async def select_option(
             state.append_char(ch)
             event.app.invalidate()
 
+    sel_style = picker_accent_style(theme)
     control = FormattedTextControl(
         lambda: _render_picker_fragments(
             title,
@@ -256,6 +270,7 @@ async def select_option(
             allow_filter=allow_filter,
             allow_hotkeys=hotkeys_active,
             shortcuts=keymap,
+            accent_style=sel_style,
         ),
         focusable=True,
         show_cursor=False,
@@ -343,6 +358,7 @@ def _render_multi_picker_fragments(
     state: MultiPickerState,
     *,
     max_visible: int = 14,
+    accent_style: str | None = None,
 ) -> StyleAndTextTuples:
     items = state.filtered()
     count = len(state.selected)
@@ -366,7 +382,9 @@ def _render_multi_picker_fragments(
         checked = opt.value in state.selected
         pointer = "▸ " if focused else "  "
         box = "[✓]" if checked else "[ ]"
-        row_style = "bold ansigreen" if focused else ("ansigreen" if checked else "")
+        focused_style = accent_style or "bold ansigreen"
+        checked_style = focused_style.removeprefix("bold ").strip() or "ansigreen"
+        row_style = focused_style if focused else (checked_style if checked else "")
         out.append((row_style, f"  {pointer}{box} {opt.label}"))
         if opt.description:
             desc_style = "bold" if focused else "ansibrightblack"
@@ -385,6 +403,7 @@ async def select_multiple_options(
     initial_values: Sequence[str] = (),
     ask_fn: AskFn | None = None,
     interactive: bool | None = None,
+    theme: TUITheme | None = None,
 ) -> list[PickerOption] | None:
     """Multi-select picker (Space to toggle, Enter to confirm, Esc to cancel)."""
     if not options:
@@ -469,8 +488,9 @@ async def select_multiple_options(
         state.append_char(event.data)
         event.app.invalidate()
 
+    sel_style = picker_accent_style(theme)
     control = FormattedTextControl(
-        lambda: _render_multi_picker_fragments(title, state),
+        lambda: _render_multi_picker_fragments(title, state, accent_style=sel_style),
         focusable=True,
         show_cursor=False,
     )

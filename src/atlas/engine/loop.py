@@ -109,13 +109,26 @@ class RegistryToolExecutor:
 
 _DOC_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".adoc")
 MUTATING_TOOL_NAMES = frozenset({"write_file", "edit_file", "undo_edit", "delete_file"})
+PARALLEL_SAFE_CHAT_TOOLS = frozenset(
+    {
+        "read_file",
+        "list_files",
+        "glob_files",
+        "grep_search",
+        "grep_files",
+        "search_brain",
+        "read_brain_note",
+        "search_qdrant",
+        "lookup_repo_map",
+    }
+)
 
 
 class DispatchToolExecutor:
     """Adapter for the legacy `dispatch_tool(name, args_json) -> str` callback.
 
-    Calls run one at a time, in order, exactly as before the engine existed; the result
-    text is passed through unchanged (callers already shape their own output).
+    Calls execute in order, optionally running contiguous `parallel_safe_tools` batches
+    concurrently via `asyncio.gather` (closing ADR 0002 A6 in interactive chat).
     """
 
     def __init__(
@@ -124,36 +137,59 @@ class DispatchToolExecutor:
         *,
         on_tool_call: Callable[[str, str], None] | None = None,
         mutating_tools: frozenset[str] = MUTATING_TOOL_NAMES,
+        parallel_safe_tools: frozenset[str] = frozenset(),
     ) -> None:
         self.dispatch_tool = dispatch_tool
         self.on_tool_call = on_tool_call
         self.mutating_tools = mutating_tools
+        self.parallel_safe_tools = parallel_safe_tools
+
+    async def _run_one(self, call: ToolCallRequest) -> ToolCallOutcome:
+        raw = call.arguments if isinstance(call.arguments, str) else json.dumps(call.arguments)
+        if self.on_tool_call is not None:
+            self.on_tool_call(call.name, raw)
+        text = str(await self.dispatch_tool(call.name, raw))
+        is_error = text.startswith(("Error", "Tool error", "Tool argument JSON error"))
+        try:
+            args = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            args = {}
+        return ToolCallOutcome(
+            id=call.id,
+            name=call.name,
+            content=text,
+            is_error=is_error,
+            mutated=call.name in self.mutating_tools
+            and not is_error
+            and not text.startswith("Denied"),
+            arguments=args if isinstance(args, dict) else {},
+        )
 
     async def execute(
         self, calls: list[ToolCallRequest], *, caps: ModelCapabilities
     ) -> list[ToolCallOutcome]:
+        del caps
+        if not self.parallel_safe_tools or len(calls) <= 1:
+            return [await self._run_one(call) for call in calls]
+
         outcomes: list[ToolCallOutcome] = []
+        batch: list[ToolCallRequest] = []
         for call in calls:
-            raw = call.arguments if isinstance(call.arguments, str) else json.dumps(call.arguments)
-            if self.on_tool_call is not None:
-                self.on_tool_call(call.name, raw)
-            text = str(await self.dispatch_tool(call.name, raw))
-            is_error = text.startswith(("Error", "Tool error", "Tool argument JSON error"))
-            try:
-                args = json.loads(raw) if raw.strip() else {}
-            except json.JSONDecodeError:
-                args = {}
-            outcomes.append(
-                ToolCallOutcome(
-                    id=call.id,
-                    name=call.name,
-                    content=text,
-                    is_error=is_error,
-                    mutated=call.name in self.mutating_tools and not is_error
-                    and not text.startswith("Denied"),
-                    arguments=args if isinstance(args, dict) else {},
-                )
-            )
+            if call.name in self.parallel_safe_tools:
+                batch.append(call)
+            else:
+                if batch:
+                    if len(batch) > 1:
+                        outcomes.extend(await asyncio.gather(*(self._run_one(c) for c in batch)))
+                    else:
+                        outcomes.append(await self._run_one(batch[0]))
+                    batch.clear()
+                outcomes.append(await self._run_one(call))
+        if batch:
+            if len(batch) > 1:
+                outcomes.extend(await asyncio.gather(*(self._run_one(c) for c in batch)))
+            else:
+                outcomes.append(await self._run_one(batch[0]))
         return outcomes
 
 

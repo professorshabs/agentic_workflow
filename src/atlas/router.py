@@ -9,9 +9,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import litellm
-import yaml
-
+from atlas.config_loader import (
+    DEFAULT_CONFIG,
+    _user_config_path,
+    _validate_chat_config,
+    _validate_knowledge_config,
+    load_config_dict,
+)
+from atlas.config_loader import (
+    _base_default_config_path as _loader_base_default_config_path,
+)
+from atlas.config_loader import (
+    resolve_chat_config as _loader_resolve_chat_config,
+)
+from atlas.config_loader import (
+    resolve_default_config as _loader_resolve_default_config,
+)
 from atlas.engine.capabilities import resolve_model_capabilities
 from atlas.engine.prompts import apply_anthropic_cache_control
 from atlas.harnesses.acp_contracts import ACP_PRESETS
@@ -20,10 +33,25 @@ from atlas.telemetry import api_equivalent_cost, extract_usage_metrics, summariz
 
 logger = logging.getLogger("atlas.router")
 
-# LiteLLM prints a "Provider List" banner after every failed call; Atlas logs failures itself.
-litellm.suppress_debug_info = True
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "models.yaml"
+def _load_litellm() -> Any:
+    import litellm as _litellm
+
+    # LiteLLM prints a "Provider List" banner after every failed call; Atlas logs failures itself.
+    _litellm.suppress_debug_info = True
+    globals()["litellm"] = _litellm
+    return _litellm
+
+
+def _get_litellm() -> Any:
+    mod = globals().get("litellm")
+    return mod if mod is not None else _load_litellm()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "litellm":
+        return _load_litellm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class TokenBudgetExceededError(RuntimeError):
@@ -44,161 +72,11 @@ _NO_RETRY_STATUSES = {400, 401, 402, 403, 404, 422}
 _ALLOWED_BACKEND_TYPES = {"openrouter", "litellm", "harness", "local_harness"}
 _ALLOWED_HARNESS_PROVIDERS = {"antigravity", "claude_code", "acp"}
 _DEPRECATED_GEMINI_RE = re.compile(r"gemini-(?:1\.0|1\.5|2\.0|2\.5)-")
-_ALLOWED_LOCAL_HARNESSES = {"antigravity_sdk", "local_openai"}
+_ALLOWED_LOCAL_HARNESSES = {"local_openai"}
 _ALLOWED_LOCAL_PROVIDERS = {"ollama", "lm_studio"}
 _ALLOWED_AUTH_MODES = {"subscription", "oauth_token", "api"}
 _ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
 _ALLOWED_EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
-_ALLOWED_CHAT_PERMISSIONS = {"ask", "auto-edit", "read-only"}
-_ALLOWED_CHAT_CONSOLIDATORS = {"on_conflict", "always_neon", "always_hydrogen"}
-_ALLOWED_CHAT_OPENROUTER_FALLBACK = {"ask", "never"}
-
-
-_CHAT_THEMES = frozenset(
-    {
-        "lungisi-dark", "lungisi-light", "terminal", "auto", "dark", "light", "native",
-        "transparent", "terminal-default", "system",
-    }
-)
-
-
-def _validate_chat_config(chat: Any) -> None:
-    """Validate optional `chat:` configuration block."""
-    if not isinstance(chat, dict):
-        raise ValueError("'chat' must be a mapping")
-    driver = chat.get("driver")
-    if driver is not None and (not isinstance(driver, str) or not driver.strip()):
-        raise ValueError("chat.driver must be a non-empty string")
-    perms = chat.get("permissions")
-    if perms is not None and perms not in _ALLOWED_CHAT_PERMISSIONS:
-        raise ValueError(
-            f"chat.permissions must be one of {sorted(_ALLOWED_CHAT_PERMISSIONS)}"
-        )
-    plan_review = chat.get("plan_review")
-    if plan_review is not None and not isinstance(plan_review, bool):
-        raise ValueError("chat.plan_review must be true or false")
-    merger = chat.get("review_merger")
-    if merger is not None and (not isinstance(merger, str) or not merger.strip()):
-        raise ValueError(
-            "chat.review_merger must be a Claude Code or agy model name (e.g. sonnet)"
-        )
-    access = chat.get("supervise_access")
-    if access is not None and access not in ("full", "read-only"):
-        raise ValueError("chat.supervise_access must be 'full' or 'read-only'")
-    consolidator = chat.get("consolidator")
-    if consolidator is not None and consolidator not in _ALLOWED_CHAT_CONSOLIDATORS:
-        raise ValueError(
-            f"chat.consolidator must be one of {sorted(_ALLOWED_CHAT_CONSOLIDATORS)}"
-        )
-    gmax = chat.get("guidance_max_tokens")
-    if gmax is not None and (isinstance(gmax, bool) or not isinstance(gmax, int) or gmax < 200):
-        raise ValueError("chat.guidance_max_tokens must be an integer >= 200")
-    or_fb = chat.get("openrouter_fallback")
-    if or_fb is not None and or_fb not in _ALLOWED_CHAT_OPENROUTER_FALLBACK:
-        raise ValueError(
-            f"chat.openrouter_fallback must be one of {sorted(_ALLOWED_CHAT_OPENROUTER_FALLBACK)}"
-        )
-    if "status_line_command" in chat:
-        raise ValueError(
-            "chat.status_line_command is only allowed in ~/.atlas/config.yaml or "
-            "ATLAS_STATUS_LINE_CMD"
-        )
-    for flag in (
-        "agent_tools", "ask_oracle", "switch_llm", "verify_on_stop", "stream_markdown",
-        "shell_sandbox",
-    ):
-        if chat.get(flag) is not None and not isinstance(chat.get(flag), bool):
-            raise ValueError(f"chat.{flag} must be true or false")
-    theme = chat.get("theme")
-    if theme is not None and (
-        not isinstance(theme, str)
-        or theme.strip().lower() not in _CHAT_THEMES
-    ):
-        raise ValueError(f"chat.theme must be one of: {', '.join(sorted(_CHAT_THEMES))}")
-    for list_key in ("supervisors", "handoff"):
-        vals = chat.get(list_key)
-        if vals is not None and (
-            not isinstance(vals, list)
-            or not all(isinstance(v, str) and v.strip() for v in vals)
-        ):
-            raise ValueError(f"chat.{list_key} must be a list of non-empty strings")
-
-    lb = chat.get("local_bootstrap")
-    if lb is not None:
-        if not isinstance(lb, dict):
-            raise ValueError("chat.local_bootstrap must be a mapping")
-        enabled = lb.get("enabled")
-        if enabled is not None and not isinstance(enabled, bool):
-            raise ValueError("chat.local_bootstrap.enabled must be true or false")
-        order = lb.get("order")
-        if order is not None and (
-            not isinstance(order, list)
-            or not order
-            or any(p not in _ALLOWED_LOCAL_PROVIDERS for p in order)
-        ):
-            raise ValueError(
-                f"chat.local_bootstrap.order must be a non-empty subset of "
-                f"{sorted(_ALLOWED_LOCAL_PROVIDERS)}"
-            )
-        for ctx_key in ("lm_studio_context", "ollama_context"):
-            ctx_val = lb.get(ctx_key)
-            if ctx_val is not None and (
-                isinstance(ctx_val, bool) or not isinstance(ctx_val, int) or ctx_val < 1024
-            ):
-                raise ValueError(f"chat.local_bootstrap.{ctx_key} must be an integer >= 1024")
-        ttl = lb.get("lm_studio_ttl_seconds")
-        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 0):
-            raise ValueError("chat.local_bootstrap.lm_studio_ttl_seconds must be an integer >= 0")
-        keep_alive = lb.get("ollama_keep_alive")
-        if keep_alive is not None and (
-            not isinstance(keep_alive, str) or not keep_alive.strip()
-        ):
-            raise ValueError("chat.local_bootstrap.ollama_keep_alive must be a non-empty string")
-
-    esc = chat.get("escalation")
-    if esc is not None:
-        if not isinstance(esc, dict):
-            raise ValueError("chat.escalation must be a mapping")
-        for key in (
-            "tool_error_streak",
-            "repeat_failure",
-            "idle_seconds",
-            "request_timeout_seconds",
-        ):
-            val = esc.get(key)
-            if val is not None and (isinstance(val, bool) or float(val) <= 0):
-                raise ValueError(f"chat.escalation.{key} must be > 0")
-
-
-def _validate_knowledge_config(knowledge: Any) -> None:
-    """Validate optional `knowledge:` configuration block (Qdrant + Obsidian brain)."""
-    if not isinstance(knowledge, dict):
-        raise ValueError("'knowledge' must be a mapping")
-    for str_key in ("qdrant_url", "embedding_model", "brain_path"):
-        val = knowledge.get(str_key)
-        if val is not None and (not isinstance(val, str) or not val.strip()):
-            raise ValueError(f"knowledge.{str_key} must be a non-empty string")
-    cols = knowledge.get("qdrant_collections")
-    if cols is not None and (
-        not isinstance(cols, list)
-        or not all(isinstance(c, str) and c.strip() for c in cols)
-    ):
-        raise ValueError("knowledge.qdrant_collections must be a list of non-empty strings")
-    for int_key in ("embedding_dim", "max_results"):
-        ival = knowledge.get(int_key)
-        if ival is not None and (isinstance(ival, bool) or not isinstance(ival, int) or ival < 1):
-            raise ValueError(f"knowledge.{int_key} must be an integer >= 1")
-    auto_ctx = knowledge.get("auto_context")
-    if auto_ctx is not None and not isinstance(auto_ctx, bool) and (
-        str(auto_ctx).strip().lower() not in ("always", "keywords", "off")
-    ):
-        raise ValueError(
-            "knowledge.auto_context must be always, keywords or off (true = keywords, "
-            "false = off)"
-        )
-    timeout = knowledge.get("timeout_seconds")
-    if timeout is not None and (isinstance(timeout, bool) or float(timeout) <= 0):
-        raise ValueError("knowledge.timeout_seconds must be > 0")
 
 
 def _cache_marked_messages(model: str, system: str, user: str) -> list[dict[str, Any]]:
@@ -290,45 +168,26 @@ def _provider(model: str) -> str:
     return model.split("/", 1)[0] if "/" in model else model
 
 
+def _base_default_config_path() -> Path:
+    return _loader_base_default_config_path(default_config=DEFAULT_CONFIG)
+
+
 def resolve_default_config() -> Path:
-    """Resolve config path from ATLAS_CONFIG env var, CWD, or package-relative default."""
-    env_path = os.environ.get("ATLAS_CONFIG")
-    if env_path:
-        return Path(env_path)
-    cwd_candidate = Path.cwd() / "config" / "models.yaml"
-    if cwd_candidate.is_file():
-        return cwd_candidate
-    return DEFAULT_CONFIG
+    """Resolve config path from ATLAS_CONFIG env var, CWD, repo config, or packaged default."""
+    return _loader_resolve_default_config(default_config=DEFAULT_CONFIG)
 
 
 def resolve_chat_config(explicit: Path | None = None) -> Path:
-    """Resolve interactive chat config: explicit -> ATLAS_CONFIG -> harness.yaml -> models.yaml."""
-    if explicit is not None:
-        return Path(explicit)
-    env_path = os.environ.get("ATLAS_CONFIG")
-    if env_path:
-        return Path(env_path)
-    cwd_harness = Path.cwd() / "config" / "harness.yaml"
-    if cwd_harness.is_file():
-        return cwd_harness
-    cwd_models = Path.cwd() / "config" / "models.yaml"
-    if cwd_models.is_file():
-        return cwd_models
-    pkg_harness = DEFAULT_CONFIG.parent / "harness.yaml"
-    if pkg_harness.is_file():
-        return pkg_harness
-    return DEFAULT_CONFIG
+    """Resolve interactive chat config: explicit -> ATLAS_CONFIG -> cwd -> ~/.atlas -> defaults."""
+    return _loader_resolve_chat_config(explicit, default_config=DEFAULT_CONFIG)
 
 
 class ModelRouter:
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path is not None else resolve_default_config()
-        if not self.path.is_file():
-            raise FileNotFoundError(f"Model config not found: {self.path}")
-        raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError(f"Model config must be a YAML mapping: {self.path}")
-        self.cfg: dict[str, Any] = raw
+        self.cfg: dict[str, Any] = load_config_dict(
+            self.path, default_config=DEFAULT_CONFIG
+        )
         self._validate_config()
         self._semaphores: dict[int, asyncio.Semaphore] = {}
         self.call_log: list[dict[str, Any]] = []
@@ -479,7 +338,7 @@ class ModelRouter:
                             f"backends['{role}'] is strictly local-only "
                             "(allow_cloud_fallback must be false)"
                         )
-                    lh = bcfg.get("local_harness", "antigravity_sdk")
+                    lh = bcfg.get("local_harness", "local_openai")
                     if lh not in _ALLOWED_LOCAL_HARNESSES:
                         raise ValueError(
                             f"backends['{role}'].local_harness must be one of "
@@ -581,7 +440,12 @@ class ModelRouter:
 
         chat_cfg = self.cfg.get("chat")
         if chat_cfg is not None:
-            _validate_chat_config(chat_cfg)
+            _validate_chat_config(
+                chat_cfg,
+                allow_status_line_command=(
+                    self.path.resolve() == _user_config_path().resolve()
+                ),
+            )
 
         knowledge_cfg = self.cfg.get("knowledge")
         if knowledge_cfg is not None:
@@ -954,7 +818,7 @@ class ModelRouter:
                         # judge) all queue at once, before any of them has spent anything.
                         self._check_budget()
                         response = await asyncio.wait_for(
-                            litellm.acompletion(
+                            _get_litellm().acompletion(
                                 model=candidate,
                                 max_tokens=max_tokens,
                                 timeout=timeout,

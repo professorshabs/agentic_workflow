@@ -29,7 +29,7 @@ fallbacks: []
 backends:
   builder:
     type: local_harness
-    local_harness: local_openai       # native Python tool-loop (antigravity_sdk also supported)
+    local_harness: local_openai       # native Python tool-loop
     local_providers:
       lm_studio: http://localhost:1234/v1
       ollama: http://localhost:11434/v1

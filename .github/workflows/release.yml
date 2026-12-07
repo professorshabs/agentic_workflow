@@ -1,0 +1,77 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: pip install -e ".[dev,pdf]"
+      - run: sh -n scripts/install.sh
+      - run: ruff check .
+      - run: mypy src/ --ignore-missing-imports
+      - run: pytest -p no:cacheprovider --cov=atlas --cov-report=term-missing:skip-covered --cov-fail-under=84
+
+  build-and-publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as fh:
+              pkg_ver = tomllib.load(fh)["project"]["version"]
+          tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          assert tag_ver == pkg_ver, f"Tag {tag_ver!r} does not match pyproject version {pkg_ver!r}"
+          PY
+      - run: pip install build
+      - run: python -m build
+      - name: Verify packaged defaults and prompts inside wheel
+        run: |
+          python - <<'PY'
+          import pathlib, zipfile
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              for req in ("atlas/defaults/harness.yaml", "atlas/defaults/models.yaml"):
+                  assert req in names, f"Missing {req} in wheel"
+              assert any(n.startswith("atlas/prompts/") and n.endswith(".md") for n in names)
+          PY
+      - name: Generate locked runtime constraints
+        run: |
+          python -m venv /tmp/lock-venv
+          /tmp/lock-venv/bin/pip install --quiet dist/*.whl
+          /tmp/lock-venv/bin/pip freeze --exclude-editable | grep -v '^atlas==' > dist/requirements.lock.txt
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cp scripts/install.sh dist/install.sh
+          (cd dist && sha256sum *.whl *.tar.gz requirements.lock.txt install.sh > SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/requirements.lock.txt
+            dist/SHA256SUMS.txt
+            dist/install.sh

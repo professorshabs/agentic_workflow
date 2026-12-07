@@ -81,7 +81,6 @@ from atlas.rules import discover_hierarchy_rules, render_rules_block
 from atlas.schemas import WorkspaceBuildResult
 from atlas.verify import credential_free_env
 
-from .antigravity import _cancel_quietly, _wait_for_stall
 from .base import (
     _WORKSPACE_IGNORED_DIRS,
     AuthStatus,
@@ -91,7 +90,30 @@ from .base import (
     find_git_changes_outside_app,
     snapshot_file_hashes,
     snapshot_git_status,
+    workspace_signature,
 )
+
+
+async def _wait_for_stall(app_dir: Path, stall_seconds: float, poll_seconds: float) -> float:
+    """Return (seconds idle) once no file in `app_dir` has changed for `stall_seconds`."""
+    last = workspace_signature(app_dir)
+    last_change = time.monotonic()
+    while True:
+        await asyncio.sleep(poll_seconds)
+        current = workspace_signature(app_dir)
+        now = time.monotonic()
+        if current != last:
+            last, last_change = current, now
+        elif now - last_change >= stall_seconds:
+            return now - last_change
+
+
+async def _cancel_quietly(task: asyncio.Future[Any], grace_seconds: float = 10.0) -> None:
+    if task.done():
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await asyncio.wait_for(task, timeout=grace_seconds)
 
 logger = logging.getLogger("atlas.harnesses.local_openai")
 

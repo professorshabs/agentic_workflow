@@ -5,7 +5,7 @@ Atlas is a terminal coding agent: a chat session that works in the folder you op
 - Claude Code (`claude`) or Antigravity (`agy`) through their CLIs;
 - an OpenRouter model through LiteLLM.
 
-Other models act as read-only supervisors. A plan flow takes an empty folder from requirements to a reviewed `PLAN.md` to a build.
+Other models act as supervisors: read-only when they give guidance or review a plan, and under `/supervise` each in its own copy of the folder (edits, approved commands and web pages, diffs you approve). A plan flow takes an empty folder from requirements to a reviewed `PLAN.md` to a build.
 
 The spec-to-app pipeline (`runner.py`, `pipeline/`, `atlas run/build/plan`, the workflow UI) was removed on 2026-12-03.
 
@@ -90,11 +90,14 @@ flowchart TD
 - **`claude_code.py`**: Claude Code.
   - **Structured calls** (supervisors, consolidation, skill-gen synth) are read-only and run with `--safe-mode` when available, so your own `CLAUDE.md`, plugins and hooks stay out.
   - **Workspace tasks** (hand-off) get file tools only.
-  - **Chat turns** use `--resume` and `--permission-mode`.
+  - **Chat turns** use `--resume`. With the chat's approver they run `--permission-mode default --allowedTools Read,Grep,Glob,Edit,Write` with `Bash`, `WebFetch` and `WebSearch` also offered, and `--permission-prompt-tool mcp__atlas__approve` (from `--mcp-config`): each command and page waits for your answer, and the wait doesn't count against the turn's time limit. In `read-only` there is no `Bash`, `Edit` or `Write`.
+  - **Review tasks** (`run_review_task`, `/supervise` with full access) run in a copy with `--restricted --strict-mcp-config --no-session-persistence` and live approvals, without `--safe-mode` (it turns `--mcp-config` servers off).
   - A cancelled call kills its process.
 - **`antigravity.py`**: `agy`.
   - Structured calls (`--json-schema`, `--sandbox`, `--mode plan` for read-only), workspace tasks, chat turns (`--conversation`), and `list_models()` (parses `agy models`).
+  - Chat turns and full-access supervisors get your session approvals as `--settings` permission rules (`agy_permission_settings` in `tui/tools.py`), because headless `agy` can't ask; actions it skipped are reported after the reply. Full-access supervisors use `run_structured(mode="accept-edits", allow_changes=True)`.
   - It also has the optional SDK adapter.
+- **`approval_bridge.py`** and **`approval_mcp.py`**: live approvals for `claude -p`. The bridge opens a unix socket in a private temp folder with a per-run token and writes the `--mcp-config`; Claude starts `approval_mcp.py` (standard library only, `python -I`), whose `approve` tool forwards each request to the chat's approval card. Requests are answered one at a time; if Atlas can't be reached, the request is denied.
 - **`local_openai.py`**: `run_openai_tool_loop`, the streaming tool loop shared by Gemma chat. It has guards for repetition, broken tool JSON and idle time.
 - **`acp.py`**: Agent Client Protocol client, with Seatbelt sandboxing on macOS.
 - **`__init__.py`**: `run_doctor`. `conformance.py` holds the five live probes behind `atlas doctor --conformance`.
@@ -134,11 +137,13 @@ Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgra
 
 | Path | Responsibility |
 | :--- | :--- |
-| `src/atlas/cli.py` | `atlas` / `atlas chat` (`-c`, `-r`, `--conversation`, `--model`, `-p`, `--no-local-start`), `verify`, `tokens`, `validate-config`, `doctor`, `detect-local`, `stop-local`, `qdrant`, `brain`, `generate-skill` |
-| `src/atlas/tui/` | Chat session and UI: `app.py`, `drivers.py`, `models.py`, `tools.py`, `supervisors.py`, `handoff.py`, `ergonomics.py` (`/plan`, `/goal`, `/grill-me`, `/rewind`, `/fork`, `/learn`, `/btw`, `/diff`, `/artifact`, `/context`), `session.py`, `keys.py`, `pickers.py`, `renderer.py`, `streaming.py`, `tool_blocks.py`, `background.py`, `clipboard.py`, `completers.py`, `slash.py`, `branding.py` |
-| `src/atlas/harnesses/` | `claude_code`, `antigravity` (CLI + SDK), `local_openai`, `acp`, `approval_bridge` + `approval_mcp` (live approvals for `claude -p`), `conformance`, doctor |
+| `src/atlas/cli.py` | `atlas` / `atlas chat` (`-c`, `-r`, `--conversation`, `--model`, `-p`, `--output-format`, `--worktree`, `--no-local-start`), `verify`, `tokens`, `validate-config`, `doctor`, `detect-local`, `stop-local`, `qdrant`, `brain`, `generate-skill`, `update`, `uninstall`; loads the checkout's `.env` then `~/.atlas/.env` (never the working folder's) |
+| `src/atlas/tui/` | Chat session and UI: `app.py`, `drivers.py`, `models.py`, `tools.py`, `supervisors.py`, `handoff.py`, `ergonomics.py` (`/plan`, `/goal`, `/grill-me`, `/rewind`, `/fork`, `/learn`, `/btw`, `/diff`, `/artifact`, `/context`), `session.py`, `keys.py`, `pickers.py`, `renderer.py`, `streaming.py`, `tool_blocks.py`, `background.py`, `clipboard.py`, `completers.py`, `slash.py`, `slash_handlers.py` (`/generate-skill`, `/worktree`, `/stream`, utility commands), `ui_helpers.py` (toolbar, prompt and status helpers), `terminal_restore.py` (`TerminalGuard`), `usage.py` (`/usage`), `branding.py` |
+| `src/atlas/harnesses/` | `claude_code`, `antigravity` (CLI + SDK), `local_openai`, `acp`, `approval_bridge` + `approval_mcp` (live approvals for `claude -p`), `mcp_http` (localhost MCP server: knowledge tools, `consult_supervisors`), `process_group` (process groups, PID registry, version cache and floors), `quota_guard` (quota cooldowns, `agy` concurrency cap), `conformance`, doctor |
 | `src/atlas/engine/` | Inner engine (see §4) |
-| `src/atlas/router.py`, `telemetry.py`, `llm_utils.py`, `schemas.py` | Routing and limits, usage and ledger, prompt loading and JSON extraction, shared models |
+| `src/atlas/router.py`, `config_loader.py`, `telemetry.py`, `llm_utils.py`, `schemas.py` | Routing and limits, config discovery and `~/.atlas/config.yaml` merge, usage and ledger, prompt loading and JSON extraction, shared models |
+| `src/atlas/workspace_checkpoints.py` | Per-turn checkpoints for `/rewind --files` (temporary-index git snapshots; a shadow repo for non-git folders), session worktrees (`--worktree`, `/worktree`), APFS `clonefile` copies, cached file hashes |
+| `src/atlas/installer.py` | `atlas update` and `atlas uninstall` for the `scripts/install.sh` install |
 | `src/atlas/local_bootstrap.py`, `local_models.py` | Local model start-up and discovery |
-| `src/atlas/skills.py`, `skill_gen/`, `knowledge.py`, `lessons.py`, `rules.py`, `repo_map.py`, `artifacts.py`, `verify.py`, `net_guard.py`, `fingerprints.py` | Skills, skill generator, knowledge, lessons, rules, repo map, artifacts, verification, loopback guard, failure fingerprints |
+| `src/atlas/skills.py`, `skill_gen/`, `knowledge.py`, `webfetch.py`, `lessons.py`, `rules.py`, `repo_map.py`, `artifacts.py`, `verify.py`, `fingerprints.py` | Skills, skill generator, knowledge, web pages for `web_fetch` (public http(s) only, 2 MB cap), lessons, rules, repo map, artifacts, verification, failure fingerprints |
 | `config/harness.yaml`, `config/models.yaml` | Everyday harness profile; pure-OpenRouter profile |

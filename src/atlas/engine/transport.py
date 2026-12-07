@@ -484,7 +484,7 @@ class OpenAICompatTransport:
 
 
 class LiteLLMTransport:
-    """One non-streaming LiteLLM call per turn (cloud chat drivers)."""
+    """LiteLLM call transport per turn (non-streaming default, or streaming when `stream=True`)."""
 
     def __init__(
         self,
@@ -498,6 +498,7 @@ class LiteLLMTransport:
         retry_base_seconds: float = 1.0,
         completion_fn: Callable[..., Any] | None = None,
         secrets: SecretRegistry | None = None,
+        stream: bool = False,
     ) -> None:
         self.model = model
         self.max_tokens = int(max_tokens)
@@ -508,6 +509,7 @@ class LiteLLMTransport:
         self.retry_base_seconds = float(retry_base_seconds)
         self._completion_fn = completion_fn
         self.secrets = secrets
+        self.stream = bool(stream)
 
     async def complete(
         self,
@@ -541,6 +543,10 @@ class LiteLLMTransport:
             kwargs.update(caps.sampling_kwargs(self.temperature))
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
+        use_stream = self.stream and on_text_delta is not None
+        if use_stream:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
         attempt = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -559,6 +565,92 @@ class LiteLLMTransport:
                     _backoff_seconds(attempt, status, self.retry_base_seconds, None)
                 )
                 attempt += 1
+
+        reg = self.secrets or active_secret_registry()
+        if hasattr(resp, "__aiter__"):
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            tcs_by_idx: dict[int, dict[str, Any]] = {}
+            stream_finish: str | None = None
+            stream_usage: dict[str, int] = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+            }
+            stream_cost: float | None = None
+            stream_cost_src: str | None = None
+            used_model_stream: str | None = None
+            async for chunk in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by user")
+                cm = getattr(chunk, "model", None)
+                if isinstance(cm, str) and cm:
+                    used_model_stream = cm
+                cmetrics = extract_usage_metrics(chunk)
+                if cmetrics.get("usage_reported"):
+                    stream_usage = {
+                        k: int(cmetrics.get(k) or 0)
+                        for k in stream_usage
+                    }
+                    if on_usage is not None:
+                        on_usage(stream_usage)
+                if cmetrics.get("cost_usd") is not None:
+                    stream_cost = float(cmetrics["cost_usd"])
+                    stream_cost_src = str(cmetrics.get("cost_source") or "") or None
+                c_choices = getattr(chunk, "choices", None) or []
+                if not c_choices:
+                    continue
+                ch0 = c_choices[0]
+                if getattr(ch0, "finish_reason", None):
+                    stream_finish = str(ch0.finish_reason)
+                delta = getattr(ch0, "delta", None)
+                if delta is None:
+                    continue
+                dtext = getattr(delta, "content", None)
+                if isinstance(dtext, str) and dtext:
+                    masked_d = reg.mask_text(dtext) if reg is not None else dtext
+                    content_parts.append(masked_d)
+                    if on_text_delta is not None:
+                        on_text_delta(masked_d)
+                dreason = getattr(delta, "reasoning_content", None)
+                if isinstance(dreason, str) and dreason:
+                    reasoning_parts.append(dreason)
+                for tc in getattr(delta, "tool_calls", None) or []:
+                    idx = int(getattr(tc, "index", 0) or 0)
+                    slot = tcs_by_idx.setdefault(
+                        idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                    )
+                    tc_id = getattr(tc, "id", None)
+                    if tc_id:
+                        slot["id"] = str(tc_id)
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        fn_name = getattr(fn, "name", None)
+                        if fn_name:
+                            slot["function"]["name"] = str(fn_name)
+                        fn_args = getattr(fn, "arguments", None)
+                        if fn_args:
+                            slot["function"]["arguments"] += str(fn_args)
+            full_content = "".join(content_parts)
+            full_reasoning: str | None = "".join(reasoning_parts) or None
+            if full_reasoning is not None and reg is not None:
+                full_reasoning = reg.mask_text(full_reasoning)
+            ordered_tcs = [tcs_by_idx[i] for i in sorted(tcs_by_idx)]
+            return TransportResponse(
+                content=full_content,
+                tool_calls=_parse_tool_calls(ordered_tcs, turn_index),
+                finish_reason=stream_finish,
+                reasoning_content=full_reasoning,
+                usage=stream_usage,
+                cost_usd=stream_cost,
+                cost_source=stream_cost_src,
+                latency_ms=round((time.monotonic() - started) * 1000, 1),
+                used_model=used_model_stream,
+            )
+
         metrics = extract_usage_metrics(resp)
         usage = {
             k: int(metrics.get(k) or 0)
@@ -574,7 +666,6 @@ class LiteLLMTransport:
             raise TransportError("Model response has no choices.", retryable=False)
         choice = choices[0]
         msg = getattr(choice, "message", None)
-        reg = self.secrets or active_secret_registry()
         content = str(getattr(msg, "content", None) or "")
         if reg is not None:
             content = reg.mask_text(content)

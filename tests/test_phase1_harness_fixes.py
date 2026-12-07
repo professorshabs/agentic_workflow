@@ -1,0 +1,289 @@
+"""Phase 1 tests: version cache, DISABLE_AUTOUPDATER, Claude resume fallback, and agy guards."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from atlas.harnesses.antigravity import _READ_ONLY_SETTINGS, AntigravityCLIAdapter, _agy_failure
+from atlas.harnesses.base import HarnessError
+from atlas.harnesses.claude_code import (
+    CLAUDE_CONVERSATION_NOT_FOUND,
+    ClaudeCodeAdapter,
+    _claude_env,
+)
+from atlas.harnesses.process_group import clear_version_cache
+from atlas.router import ModelRouter
+from atlas.tui.drivers import HarnessChatDriver
+
+_MINIMAL_ROUTER_YAML = """
+roles:
+  parser: [model-a]
+limits:
+  max_parallel_calls: 2
+  max_tokens: 100
+  timeout_seconds: 10
+  attempts_per_model: 1
+"""
+
+
+def test_claude_env_sets_disable_autoupdater():
+    env = _claude_env("subscription")
+    assert env["DISABLE_AUTOUPDATER"] == "1"
+
+
+async def test_version_cached_per_binary_stat_for_claude_and_agy(tmp_path, monkeypatch):
+    clear_version_cache()
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text("#!/bin/sh\necho 2.1.331\n", encoding="utf-8")
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\necho 1.5.20\n", encoding="utf-8")
+
+    claude_calls = 0
+    agy_calls = 0
+
+    async def fake_run_cli(args, **_kw):
+        nonlocal claude_calls
+        claude_calls += 1
+        return 0, "2.1.331 (Claude Code)\n", ""
+
+    async def fake_run_agy(args, **_kw):
+        nonlocal agy_calls
+        agy_calls += 1
+        return 0, "1.5.20\n", ""
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_run_cli)
+    monkeypatch.setattr("atlas.harnesses.antigravity._run_agy", fake_run_agy)
+
+    cad = ClaudeCodeAdapter()
+    aad = AntigravityCLIAdapter()
+
+    assert await cad._version(str(fake_claude), {}) == "2.1.331 (Claude Code)"
+    assert await cad._version(str(fake_claude), {}) == "2.1.331 (Claude Code)"
+    assert claude_calls == 1
+
+    assert await aad._version(str(fake_agy)) == "1.5.20"
+    assert await aad._version(str(fake_agy)) == "1.5.20"
+    assert agy_calls == 1
+
+    # Touching file with changed content invalidates the cache key
+    fake_agy.write_text("#!/bin/sh\necho 1.5.21-updated\n", encoding="utf-8")
+    assert await aad._version(str(fake_agy)) == "1.5.20"
+    assert agy_calls == 2
+
+
+async def test_claude_run_structured_passes_no_session_persistence(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_bin) if n == "claude" else None)
+
+    captured_args: list[list[str]] = []
+
+    async def fake_run_cli(args, **_kw):
+        captured_args.append(list(args))
+        if "--help" in args:
+            return 0, "--safe-mode", ""
+        return 0, json.dumps({"result": "ok", "usage": {}}), ""
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_run_cli)
+    monkeypatch.setattr(
+        "atlas.harnesses.claude_code._supports_safe_mode",
+        lambda _b, _e: _async_val(True),
+    )
+    adapter = ClaudeCodeAdapter()
+    monkeypatch.setattr(adapter, "_version", lambda _b, _e: _async_val("2.1.331"))
+
+    res = await adapter.run_structured(role="judge", model="sonnet", system="sys", user="usr")
+    assert res.text == "ok"
+    assert "--no-session-persistence" in captured_args[0]
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+async def test_claude_resume_not_found_retries_once_fresh(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_bin) if n == "claude" else None)
+
+    calls: list[list[str]] = []
+
+    async def fake_run_cli(args, **_kw):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return (
+                1,
+                json.dumps(
+                    {
+                        "is_error": True,
+                        "result": f"{CLAUDE_CONVERSATION_NOT_FOUND} old-sid-123",
+                    }
+                ),
+                "",
+            )
+        return (
+            0,
+            json.dumps({"result": "Fresh answer", "session_id": "new-sid-456", "usage": {}}),
+            "",
+        )
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_run_cli)
+    adapter = ClaudeCodeAdapter()
+    monkeypatch.setattr(adapter, "_version", lambda _b, _e: _async_val("2.1.331"))
+
+    text, next_sid, inv = await adapter.run_chat_turn(
+        model="sonnet",
+        prompt_text="hi",
+        cwd=tmp_path,
+        session_id="old-sid-123",
+    )
+    assert text == "Fresh answer"
+    assert next_sid == "new-sid-456"
+    assert inv.resumed_fresh is True
+    assert len(calls) == 2
+    assert "--resume" in calls[0]
+    assert "--resume" not in calls[1]
+
+
+async def test_claude_resume_other_error_or_no_sid_does_not_retry(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_bin) if n == "claude" else None)
+
+    calls = 0
+
+    async def fake_other_error(args, **_kw):
+        nonlocal calls
+        calls += 1
+        return 1, "", "some other error"
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_other_error)
+    adapter = ClaudeCodeAdapter()
+    monkeypatch.setattr(adapter, "_version", lambda _b, _e: _async_val("2.1.331"))
+
+    with pytest.raises(HarnessError):
+        await adapter.run_chat_turn(model="sonnet", prompt_text="hi", cwd=tmp_path, session_id="s1")
+    assert calls == 1
+
+    calls = 0
+
+    async def fake_not_found_no_sid(args, **_kw):
+        nonlocal calls
+        calls += 1
+        return 1, "", f"{CLAUDE_CONVERSATION_NOT_FOUND} ghost"
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_not_found_no_sid)
+    with pytest.raises(HarnessError):
+        await adapter.run_chat_turn(model="sonnet", prompt_text="hi", cwd=tmp_path, session_id=None)
+    assert calls == 1
+
+
+async def test_harness_chat_driver_surfaces_resumed_fresh_notice(tmp_path, monkeypatch):
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(_MINIMAL_ROUTER_YAML, encoding="utf-8")
+    router = ModelRouter(cfg)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hello", encoding="utf-8")
+    sess_ws = tmp_path / "sess_ws"
+
+    fake_bin = tmp_path / "claude"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_bin) if n == "claude" else None)
+
+    calls = 0
+    captured_inputs: list[str] = []
+
+    async def fake_run_cli(args, *, input_text=None, **_kw):
+        nonlocal calls
+        if input_text is not None:
+            captured_inputs.append(input_text)
+        calls += 1
+        if calls == 1:
+            return 1, "", f"{CLAUDE_CONVERSATION_NOT_FOUND} gone"
+        return 0, json.dumps({"result": "Done", "session_id": "fresh-1", "usage": {}}), ""
+
+    monkeypatch.setattr("atlas.harnesses.claude_code._run_cli", fake_run_cli)
+    cad = ClaudeCodeAdapter()
+    monkeypatch.setattr(cad, "_version", lambda _b, _e: _async_val("2.1.331"))
+
+    driver = HarnessChatDriver(
+        driver_name="sonnet", router=router, claude_adapter=cad
+    )
+    res = await driver.run_turn(
+        user_text="hi",
+        workspace=ws,
+        harness_session_id="gone",
+        session_workspace=sess_ws,
+        recent_history=[
+            {"role": "user", "content": "Earlier we fixed auth."},
+            {"role": "assistant", "content": "Yes, router.py was updated."},
+        ],
+    )
+    assert "Claude couldn't find the previous conversation; started a fresh one." in res.text
+    assert res.harness_session_id == "fresh-1"
+    assert len(captured_inputs) == 2
+    assert "PRIOR CONVERSATION SUMMARY" in captured_inputs[1]
+    assert "Earlier we fixed auth." in captured_inputs[1]
+
+
+async def test_agy_read_only_supervisor_writes_deny_list_settings_and_exit3(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_bin) if n == "agy" else None)
+
+    captured_settings: list[dict[str, Any]] = []
+
+    async def fake_run_agy(args, **_kw):
+        if "--settings" in args:
+            idx = args.index("--settings") + 1
+            captured_settings.append(json.loads(Path(args[idx]).read_text(encoding="utf-8")))
+        return 0, json.dumps({"status": "SUCCESS", "response": "{}"}), ""
+
+    monkeypatch.setattr("atlas.harnesses.antigravity._run_agy", fake_run_agy)
+    monkeypatch.setattr(
+        "atlas.harnesses.antigravity._agy_optional_args",
+        lambda _b, _e, *, effort=None, add_dirs=None, settings_path=None: _async_val(
+            ["--settings", str(settings_path)] if settings_path else []
+        ),
+    )
+    adapter = AntigravityCLIAdapter()
+    monkeypatch.setattr(adapter, "_version", lambda _b: _async_val("1.5.20"))
+
+    # Read-only review in cwd must inject _READ_ONLY_SETTINGS
+    await adapter.run_structured(
+        role="supervisor",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        cwd=tmp_path,
+        allow_changes=False,
+    )
+    assert captured_settings[-1] == _READ_ONLY_SETTINGS
+    deny = captured_settings[-1]["permissions"]["deny"]
+    assert "write_file(*)" in deny
+    assert "command(*)" in deny
+    assert "read_file(*)" not in deny
+
+    # allow_changes=True must NOT inject _READ_ONLY_SETTINGS
+    captured_settings.clear()
+    await adapter.run_structured(
+        role="supervisor",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        cwd=tmp_path,
+        allow_changes=True,
+    )
+    assert captured_settings == []
+
+    # Exit code 3 timeout message
+    err = _agy_failure(role="supervisor", rc=3, stdout="", stderr="deadline reached")
+    assert "timed out" in str(err)
+    assert "exit=3" in str(err)

@@ -690,6 +690,7 @@ async def review_answer_parallel(
     agy_settings: dict[str, Any] | None = None,
     extra_dirs: Sequence[Path] = (),
     edits_out: list[SupervisorEdit] | None = None,
+    allow_agy_merge_fallback: bool = True,
 ) -> ReviewedAnswer | None:
     """Ask the supervisors (in parallel) to review `answer` to `question` and write a better
     answer; `merger` (any Claude Code or agy model, `chat.review_merger`) merges several reviews
@@ -918,12 +919,18 @@ async def review_answer_parallel(
     if chosen is None:
         notices.append(f"Unknown merge model '{merger}'; Sonnet merges instead.")
         chosen = ("claude_code", "sonnet", "sonnet")
+    if not allow_agy_merge_fallback and chosen[0] != "claude_code":
+        chosen = ("claude_code", "sonnet", "sonnet")
     backup = (
         ("agy", "gemini-4-neon-medium", "neon-medium")
         if chosen[2] == "sonnet"
         else ("claude_code", "sonnet", "sonnet")
     )
-    merge_order = [chosen, backup]
+    merge_order = (
+        [chosen]
+        if (not allow_agy_merge_fallback and backup[0] != "claude_code")
+        else [chosen, backup]
+    )
     arbiter_res: HarnessInvocationResult | None = None
     arbiter_label = ""
     merged: MergedAnswer | None = None

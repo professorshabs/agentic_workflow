@@ -13,6 +13,7 @@ from .extract_pdf import extract_pdf
 from .pipeline import load_prior_spend
 from .resolve import (
     check_destination,
+    detect_atlas_install_root,
     normalize_slug,
     propose_slug,
     resolve_source,
@@ -20,7 +21,7 @@ from .resolve import (
 )
 from .schemas import PreviewReport, SourceDoc, SourceUnit
 
-_ATLAS_REPO_ROOT = Path(__file__).resolve().parents[3]
+_ATLAS_REPO_ROOT = detect_atlas_install_root(Path(__file__))
 
 
 def _describe_route(cfg: dict[str, Any], role: str, default_primary: str) -> str:

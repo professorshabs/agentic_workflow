@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import importlib
 import json
 import logging
 import sys
@@ -10,41 +11,57 @@ from typing import Any
 from dotenv import load_dotenv
 
 from atlas import __version__
-from atlas.harnesses import run_doctor
-from atlas.local_bootstrap import ensure_local_brain, stop_local_brain
-from atlas.local_models import (
-    DEFAULT_LM_STUDIO_URL,
-    DEFAULT_OLLAMA_URL,
-    local_resolution_kwargs,
-    resolve_local_model,
-)
-from atlas.router import ModelRouter, resolve_chat_config
-from atlas.schemas import TokenUsageSummary
-from atlas.skill_gen import (
-    build_preview,
-    format_activation_yaml,
-    format_preview,
-    install_skill,
-    load_skill_gen_config,
-    resolve_source,
-    run_skill_gen_pipeline,
-    source_display_path,
-)
-from atlas.telemetry import (
-    DEFAULT_LEDGER,
-    append_ledger,
-    ledger_entry,
-    ledger_totals,
-    read_ledger,
-    render_ledger_report_md,
-    render_token_report_md,
-    summarize_usage,
-)
-from atlas.verify import (
-    check_product_contract,
-    check_test_hygiene,
-    verify_app,
-)
+
+DEFAULT_LEDGER = "usage/ledger.jsonl"
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "run_doctor": ("atlas.harnesses", "run_doctor"),
+    "ensure_local_brain": ("atlas.local_bootstrap", "ensure_local_brain"),
+    "stop_local_brain": ("atlas.local_bootstrap", "stop_local_brain"),
+    "DEFAULT_LM_STUDIO_URL": ("atlas.local_models", "DEFAULT_LM_STUDIO_URL"),
+    "DEFAULT_OLLAMA_URL": ("atlas.local_models", "DEFAULT_OLLAMA_URL"),
+    "local_resolution_kwargs": ("atlas.local_models", "local_resolution_kwargs"),
+    "resolve_local_model": ("atlas.local_models", "resolve_local_model"),
+    "ModelRouter": ("atlas.router", "ModelRouter"),
+    "resolve_chat_config": ("atlas.config_loader", "resolve_chat_config"),
+    "TokenUsageSummary": ("atlas.schemas", "TokenUsageSummary"),
+    "build_preview": ("atlas.skill_gen", "build_preview"),
+    "format_activation_yaml": ("atlas.skill_gen", "format_activation_yaml"),
+    "format_preview": ("atlas.skill_gen", "format_preview"),
+    "install_skill": ("atlas.skill_gen", "install_skill"),
+    "load_skill_gen_config": ("atlas.skill_gen", "load_skill_gen_config"),
+    "resolve_source": ("atlas.skill_gen", "resolve_source"),
+    "run_skill_gen_pipeline": ("atlas.skill_gen", "run_skill_gen_pipeline"),
+    "source_display_path": ("atlas.skill_gen", "source_display_path"),
+    "append_ledger": ("atlas.telemetry", "append_ledger"),
+    "ledger_entry": ("atlas.telemetry", "ledger_entry"),
+    "ledger_totals": ("atlas.telemetry", "ledger_totals"),
+    "read_ledger": ("atlas.telemetry", "read_ledger"),
+    "render_ledger_report_md": ("atlas.telemetry", "render_ledger_report_md"),
+    "render_token_report_md": ("atlas.telemetry", "render_token_report_md"),
+    "summarize_usage": ("atlas.telemetry", "summarize_usage"),
+    "check_product_contract": ("atlas.verify", "check_product_contract"),
+    "check_test_hygiene": ("atlas.verify", "check_test_hygiene"),
+    "verify_app": ("atlas.verify", "verify_app"),
+    "update_atlas": ("atlas.installer", "update_atlas"),
+    "uninstall_atlas": ("atlas.installer", "uninstall_atlas"),
+    "default_atlas_home": ("atlas.installer", "default_atlas_home"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_ATTRS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _cli_attr(name: str) -> Any:
+    """Resolve an attribute via this module so test monkeypatches on `atlas.cli.*` apply."""
+    return getattr(sys.modules[__name__], name)
 
 logger = logging.getLogger("atlas")
 
@@ -66,14 +83,15 @@ def _find_latest_run(runs_root: Path) -> Path:
     return candidates[0]
 
 
-def _load_token_summary(run_dir: Path) -> TokenUsageSummary:
+def _load_token_summary(run_dir: Path) -> Any:
+    summary_cls = _cli_attr("TokenUsageSummary")
     tokens_path = run_dir / "tokens.json"
     if tokens_path.is_file():
-        return TokenUsageSummary.model_validate_json(tokens_path.read_text(encoding="utf-8"))
+        return summary_cls.model_validate_json(tokens_path.read_text(encoding="utf-8"))
     manifest_path = run_dir / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return summarize_usage(manifest.get("model_calls", []))
+        return _cli_attr("summarize_usage")(manifest.get("model_calls", []))
     raise FileNotFoundError(f"Neither tokens.json nor manifest.json found in {run_dir}")
 
 
@@ -98,8 +116,33 @@ async def _confirm_on_tty(message: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
+def _find_checkout_dotenv(module_file: Path) -> Path | None:
+    """`.env` of the Atlas source checkout that `module_file` (`src/atlas/cli.py`) lives in."""
+    root = module_file.resolve().parents[2]
+    if not ((root / "pyproject.toml").is_file() and (root / "src" / "atlas").is_dir()):
+        return None  # an installed copy (site-packages / ~/.atlas/runtime): no checkout
+    env = root / ".env"
+    return env if env.is_file() else None
+
+
+def _checkout_dotenv_path() -> Path | None:
+    return _find_checkout_dotenv(Path(__file__))
+
+
+def _load_env_files() -> None:
+    """Shell environment, then the Atlas checkout's `.env`, then `~/.atlas/.env`.
+
+    Never the `.env` of the folder Atlas runs in: that belongs to the project being worked
+    on (often a cloned repository), and values such as `ANTHROPIC_BASE_URL` or `HTTPS_PROXY`
+    would redirect Atlas's and the harnesses' requests, credentials included.
+    """
+    for env_file in (_checkout_dotenv_path(), Path.home() / ".atlas" / ".env"):
+        if env_file is not None and env_file.is_file():
+            load_dotenv(env_file, override=False)
+
+
 def main() -> None:
-    load_dotenv()
+    _load_env_files()
     parser = argparse.ArgumentParser(prog="atlas")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -154,6 +197,19 @@ def main() -> None:
         default=None,
         help="run a single non-interactive DIY prompt and exit",
     )
+    parser.add_argument(
+        "--output-format",
+        dest="output_format",
+        choices=["text", "json", "stream-json"],
+        default="text",
+        help="output format for non-interactive -p prompts (default: text)",
+    )
+    parser.add_argument(
+        "--worktree",
+        dest="worktree",
+        action="store_true",
+        help="run chat session inside an isolated git worktree",
+    )
     sub = parser.add_subparsers(dest="cmd", required=False)
 
     chat_parser = sub.add_parser(
@@ -166,6 +222,19 @@ def main() -> None:
     chat_parser.add_argument("-r", "--resume", nargs="?", const="__PICK__", default=None)
     chat_parser.add_argument("--conversation", dest="conversation_id", default=None)
     chat_parser.add_argument("-p", "--prompt", dest="one_shot_prompt", default=None)
+    chat_parser.add_argument(
+        "--output-format",
+        dest="output_format",
+        choices=["text", "json", "stream-json"],
+        default="text",
+        help="output format for non-interactive -p prompts (default: text)",
+    )
+    chat_parser.add_argument(
+        "--worktree",
+        dest="worktree",
+        action="store_true",
+        help="run chat session inside an isolated git worktree",
+    )
 
     verify_parser = sub.add_parser(
         "verify", help="detect stack and run test/lint/build verification checks"
@@ -219,6 +288,11 @@ def main() -> None:
         "--conformance",
         action="store_true",
         help="run five live probes against each configured harness (uses your subscriptions)",
+    )
+    doctor_parser.add_argument(
+        "--reap",
+        action="store_true",
+        help="terminate any stale background harness process groups recorded by prior runs",
     )
 
     detect_parser = sub.add_parser(
@@ -311,6 +385,28 @@ def main() -> None:
     )
     _add_ledger_args(gen_skill_parser)
 
+    update_parser = sub.add_parser(
+        "update", help="update standalone Atlas / Lungisi runtime from GitHub Releases"
+    )
+    update_parser.add_argument("--version", type=str, default=None, help="target tag (e.g. v0.2.1)")
+    update_parser.add_argument(
+        "--channel", choices=["stable", "nightly"], default=None
+    )
+    update_parser.add_argument("--repo", type=str, default=None, help="GitHub owner/repo")
+
+    uninstall_parser = sub.add_parser(
+        "uninstall", help="remove standalone Atlas / Lungisi binaries and runtime"
+    )
+    uninstall_parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="also delete ~/.atlas sessions, usage ledger, config, and .env",
+    )
+    uninstall_parser.add_argument("--yes", "-y", action="store_true", help="skip confirmation")
+    uninstall_parser.add_argument("--bin-dir", type=Path, default=None)
+
+    sub.add_parser("_approval-mcp", help=argparse.SUPPRESS)
+
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     # LiteLLM attaches StreamHandlers writing to sys.stdout; clear them so logs only go
@@ -338,6 +434,7 @@ def main() -> None:
             or getattr(args, "conversation_id", None) is not None
             or getattr(args, "one_shot_prompt", None) is not None
             or getattr(args, "chat_model", None) is not None
+            or bool(getattr(args, "worktree", False))
         )
         if args.cmd == "chat" or args.cmd is None:
             if args.cmd is None and not has_chat_flags and not (
@@ -356,6 +453,7 @@ def main() -> None:
                 or getattr(args, "top_no_local_start", False)
             )
             one_shot = getattr(args, "one_shot_prompt", None)
+            wt_flag = bool(getattr(args, "worktree", False))
             if one_shot is not None:
                 code = run_headless_prompt(
                     one_shot,
@@ -364,6 +462,8 @@ def main() -> None:
                     resume_id=resume_target,
                     continue_last=bool(getattr(args, "continue_last", False)),
                     no_local_start=no_local,
+                    output_format=str(getattr(args, "output_format", "text") or "text"),
+                    use_worktree=wt_flag,
                 )
             else:
                 try:
@@ -373,6 +473,7 @@ def main() -> None:
                         resume_id=resume_target,
                         continue_last=bool(getattr(args, "continue_last", False)),
                         no_local_start=no_local,
+                        use_worktree=wt_flag,
                     )
                 except KeyboardInterrupt:
                     # Ctrl+C before the chat loop is up (e.g. during local start-up).
@@ -380,7 +481,7 @@ def main() -> None:
                     code = 130
             sys.exit(code)
         elif args.cmd == "stop-local":
-            for msg in asyncio.run(stop_local_brain()):
+            for msg in asyncio.run(_cli_attr("stop_local_brain")()):
                 print(msg)
         elif args.cmd == "qdrant":
             from atlas.knowledge import (
@@ -391,7 +492,7 @@ def main() -> None:
                 search_qdrant,
             )
 
-            router = ModelRouter(resolve_chat_config(args.config))
+            router = _cli_attr("ModelRouter")(_cli_attr("resolve_chat_config")(args.config))
             kcfg = KnowledgeConfig.from_dict(router.knowledge_config())
             query_txt = " ".join(args.query or []).strip()
             if args.collections or not query_txt:
@@ -417,7 +518,7 @@ def main() -> None:
                 search_brain,
             )
 
-            router = ModelRouter(resolve_chat_config(args.config))
+            router = _cli_attr("ModelRouter")(_cli_attr("resolve_chat_config")(args.config))
             kcfg = KnowledgeConfig.from_dict(router.knowledge_config())
             if args.read_path:
                 print(
@@ -438,11 +539,13 @@ def main() -> None:
                 )
                 print(format_brain_results(bres))
         elif args.cmd == "verify":
-            stack, checks = asyncio.run(verify_app(args.app_dir, timeout_seconds=args.timeout))
+            stack, checks = asyncio.run(
+                _cli_attr("verify_app")(args.app_dir, timeout_seconds=args.timeout)
+            )
             if args.product_contract:
-                checks.append(check_product_contract(args.app_dir))
+                checks.append(_cli_attr("check_product_contract")(args.app_dir))
             if args.test_hygiene:
-                checks.append(check_test_hygiene(args.app_dir))
+                checks.append(_cli_attr("check_test_hygiene")(args.app_dir))
             passed = bool(checks) and all(c.passed for c in checks)
             if args.json:
                 print(
@@ -483,11 +586,11 @@ def main() -> None:
                 if meta.api_cost_usd is not None:
                     print(f"API-equivalent est.: ~${meta.api_cost_usd:.4f}")
         elif args.cmd == "tokens" and args.all:
-            entries = read_ledger(args.ledger)
+            entries = _cli_attr("read_ledger")(args.ledger)
             if args.json:
-                print(json.dumps(ledger_totals(entries), indent=2))
+                print(json.dumps(_cli_attr("ledger_totals")(entries), indent=2))
             else:
-                print(render_ledger_report_md(entries))
+                print(_cli_attr("render_ledger_report_md")(entries))
         elif args.cmd == "tokens":
             target_dir = (
                 args.run_dir if args.run_dir is not None else _find_latest_run(args.runs_root)
@@ -496,21 +599,29 @@ def main() -> None:
             if args.json:
                 print(summary.model_dump_json(indent=2))
             else:
-                print(render_token_report_md(summary))
+                print(_cli_attr("render_token_report_md")(summary))
         elif args.cmd == "validate-config":
-            router = ModelRouter(args.config)
+            router = _cli_attr("ModelRouter")(args.config)
             print(f"Config valid: {router.path}")
             for warning in router.deprecated_model_warnings():
                 print(f"  warning: {warning}")
             for warning in router.skill_gen_warnings():
                 print(f"  warning: {warning}")
         elif args.cmd == "doctor":
-            cfg_path = resolve_chat_config(args.config or getattr(args, "top_config", None))
-            router = ModelRouter(cfg_path)
+            if getattr(args, "reap", False):
+                from atlas.harnesses.process_group import reap_stale_pids
+
+                reaped_count = reap_stale_pids()
+                if not args.json:
+                    print(f"Reaped stale harness process groups: {reaped_count}")
+            cfg_path = _cli_attr("resolve_chat_config")(
+                args.config or getattr(args, "top_config", None)
+            )
+            router = _cli_attr("ModelRouter")(cfg_path)
             doctor_kwargs: dict[str, Any] = {"live": args.live}
             if args.conformance:
                 doctor_kwargs["conformance"] = True
-            report = asyncio.run(run_doctor(router, **doctor_kwargs))
+            report = asyncio.run(_cli_attr("run_doctor")(router, **doctor_kwargs))
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
@@ -528,6 +639,8 @@ def main() -> None:
                         print(f"       using {chk['auth_source']}")
                     if chk.get("env_override_warning"):
                         print(f"       WARNING: {chk['env_override_warning']}")
+                    if chk.get("version_warning"):
+                        print(f"       WARNING: {chk['version_warning']}")
                     if not ok and chk.get("login_hint"):
                         print(f"       hint: {chk['login_hint']}")
                     if "role_isolation" in chk:
@@ -567,11 +680,11 @@ def main() -> None:
             if not report["healthy"]:
                 sys.exit(1)
         elif args.cmd == "detect-local":
-            router = ModelRouter(args.config)
+            router = _cli_attr("ModelRouter")(args.config)
             builder_cfg = router.backend_for("builder")
             if getattr(args, "ensure", False):
                 boot = asyncio.run(
-                    ensure_local_brain(
+                    _cli_attr("ensure_local_brain")(
                         builder_cfg,
                         router.chat_config().get("local_bootstrap"),
                         require_smoke_check=not args.no_smoke_check,
@@ -588,15 +701,15 @@ def main() -> None:
                 return
             explicit = args.local_model or builder_cfg.get("local_model")
             providers = builder_cfg.get("local_providers") or {
-                "ollama": DEFAULT_OLLAMA_URL,
-                "lm_studio": DEFAULT_LM_STUDIO_URL,
+                "ollama": _cli_attr("DEFAULT_OLLAMA_URL"),
+                "lm_studio": _cli_attr("DEFAULT_LM_STUDIO_URL"),
             }
             res = asyncio.run(
-                resolve_local_model(
+                _cli_attr("resolve_local_model")(
                     explicit_model=str(explicit) if explicit else None,
                     providers=providers,
                     require_tool_smoke_check=not args.no_smoke_check,
-                    **local_resolution_kwargs(builder_cfg),
+                    **_cli_attr("local_resolution_kwargs")(builder_cfg),
                 )
             )
             if args.json:
@@ -623,9 +736,11 @@ def main() -> None:
             if res.selected is None:
                 sys.exit(1)
         elif args.cmd in ("generate-skill", "generate_skill"):
-            cfg_path = resolve_chat_config(args.config or getattr(args, "top_config", None))
-            router = ModelRouter(cfg_path)
-            preview_report = build_preview(
+            cfg_path = _cli_attr("resolve_chat_config")(
+                args.config or getattr(args, "top_config", None)
+            )
+            router = _cli_attr("ModelRouter")(cfg_path)
+            preview_report = _cli_attr("build_preview")(
                 args.source,
                 router_cfg=router.cfg,
                 config_path=router.path,
@@ -636,7 +751,7 @@ def main() -> None:
                 sections=args.sections,
                 from_run=args.from_run,
             )
-            print(format_preview(preview_report))
+            print(_cli_attr("format_preview")(preview_report))
             if preview_report.blocking_errors:
                 sys.exit(1)
             if args.dry_run:
@@ -648,17 +763,17 @@ def main() -> None:
                 return
             started_at = datetime.now(UTC).isoformat()
             result = asyncio.run(
-                run_skill_gen_pipeline(
+                _cli_attr("run_skill_gen_pipeline")(
                     preview_report,
                     router=router,
                     from_run=args.from_run,
                     on_progress=print,
                 )
             )
-            sg_cfg, _ = load_skill_gen_config(router.cfg)
-            src_res = resolve_source(args.source, sg_cfg.library_dirs)
+            sg_cfg, _ = _cli_attr("load_skill_gen_config")(router.cfg)
+            src_res = _cli_attr("resolve_source")(args.source, sg_cfg.library_dirs)
             src_resolved = src_res.path or Path(args.source)
-            installed_dir, val_report = install_skill(
+            installed_dir, val_report = _cli_attr("install_skill")(
                 result,
                 destination=Path(preview_report.destination),
                 skills_cfg=router.skills_config(),
@@ -668,21 +783,23 @@ def main() -> None:
             for warn in val_report.warnings:
                 print(f"WARN [{warn.code}] {warn.path}: {warn.message}")
 
-            usage_obj = TokenUsageSummary.model_validate(
-                result.usage_summary or summarize_usage([])
+            usage_obj = _cli_attr("TokenUsageSummary").model_validate(
+                result.usage_summary or _cli_attr("summarize_usage")([])
             )
             if not args.no_ledger:
-                entry = ledger_entry(
+                entry = _cli_attr("ledger_entry")(
                     run_id=Path(result.run_dir).name,
                     mode="generate-skill",
                     # The source as given (folder or file), not the folder's first file.
-                    spec_path=source_display_path(src_resolved.resolve(), src_res.library_root),
+                    spec_path=_cli_attr("source_display_path")(
+                        src_resolved.resolve(), src_res.library_root
+                    ),
                     status="installed" if val_report.passed else "validation_failed",
                     summary=usage_obj,
                     created_at=started_at,
                     completed_at=datetime.now(UTC).isoformat(),
                 )
-                append_ledger(args.ledger, entry)
+                _cli_attr("append_ledger")(args.ledger, entry)
 
             if not val_report.passed:
                 for err in val_report.errors:
@@ -701,10 +818,41 @@ def main() -> None:
             )
             print("\nAdd these lines to config/harness.yaml to enable in chat:")
             print(
-                format_activation_yaml(
+                _cli_attr("format_activation_yaml")(
                     preview_report.suggested_slug, existing_chat_skills=chat_skills
                 )
             )
+        elif args.cmd == "update":
+            manifest = _cli_attr("update_atlas")(
+                version=args.version, channel=args.channel, repo=args.repo
+            )
+            print(
+                f"Updated Atlas to {manifest['version']} ({manifest['method']}) "
+                f"in {manifest['bin_dir']}"
+            )
+        elif args.cmd == "uninstall":
+            if args.purge and not args.yes:
+                target_home = _cli_attr("default_atlas_home")()
+                if not asyncio.run(
+                    _confirm_on_tty(
+                        f"Delete Atlas home '{target_home}' including sessions and config?"
+                    )
+                ):
+                    print(
+                        "Cancelled. Pass --yes to confirm --purge non-interactively.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            removed = _cli_attr("uninstall_atlas")(bin_dir=args.bin_dir, purge=args.purge)
+            if not removed:
+                print("Nothing to uninstall.")
+            else:
+                for path in removed:
+                    print(f"Removed {path}")
+        elif args.cmd == "_approval-mcp":
+            from atlas.harnesses.approval_mcp import main as _approval_mcp_main
+
+            _approval_mcp_main()
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)

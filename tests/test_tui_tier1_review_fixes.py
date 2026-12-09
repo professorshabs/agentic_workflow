@@ -388,7 +388,9 @@ def test_status_line_is_appended_and_hints_win():
         status_line_override="cpu 12%\x07",
     )
     assert "auto-edit" in line and "Stashed" in line and "bg: 1" in line
-    assert line.endswith("cpu 12%")
+    # After Atlas's own badges (and without the bell); mode · model stay at the right edge.
+    assert "? shortcuts · cpu 12%" in line and "\x07" not in line
+    assert line.rstrip().endswith("auto-edit · gemma")
     hinted = format_bottom_toolbar(
         permissions="ask", plan_next=False, driver="gemma", ctx_pct=None, branch=None,
         stashed=False, bg_count=0, multiline=False, width=140,

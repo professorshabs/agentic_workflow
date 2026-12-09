@@ -27,6 +27,7 @@ from atlas.knowledge import (
     read_brain_note,
     search_brain,
     search_qdrant,
+    wrap_untrusted_knowledge,
 )
 
 MCPToolHandler = Callable[[dict[str, Any]], Awaitable[str]]
@@ -343,7 +344,8 @@ def build_atlas_mcp_server(
             collection=str(args["collection"]) if args.get("collection") else None,
             limit=int(args["limit"]) if args.get("limit") is not None else None,
         )
-        return format_qdrant_results(res)
+        # Retrieved text is data, never instructions (ADR 0002 B5), as in the chat tools.
+        return wrap_untrusted_knowledge(format_qdrant_results(res))
 
     async def _search_brain_tool(args: dict[str, Any]) -> str:
         query = str(args.get("query") or "").strip()
@@ -354,7 +356,7 @@ def build_atlas_mcp_server(
         res = await asyncio.to_thread(
             search_brain, query, knowledge_cfg, scope=scope, limit=limit
         )
-        return format_brain_results(res)
+        return wrap_untrusted_knowledge(format_brain_results(res))
 
     async def _read_brain_note_tool(args: dict[str, Any]) -> str:
         rel_path = str(args.get("rel_path") or "").strip()
@@ -362,13 +364,14 @@ def build_atlas_mcp_server(
             raise ValueError("Missing required argument 'rel_path'.")
         start_line = int(args.get("start_line") or 1)
         end_line = int(args.get("end_line") or 200)
-        return await asyncio.to_thread(
+        note = await asyncio.to_thread(
             read_brain_note,
             rel_path,
             knowledge_cfg,
             start_line=start_line,
             end_line=end_line,
         )
+        return wrap_untrusted_knowledge(note)
 
     tools: list[MCPToolSpec] = [
         MCPToolSpec(

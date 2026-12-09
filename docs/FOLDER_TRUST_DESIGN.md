@@ -1,6 +1,6 @@
 # Trusted folders: Claude Code and agy work in your folder
 
-Status: built 2026-12-07 (uncommitted). Owner request: "I started atlas on test folder, I expect
+Status: built 2026-12-07 (commit `27a5ee2`). Owner request: "I started atlas on test folder, I expect
 the work to be done there unless I say so", and "allow Atlas to trust a folder; then the CLIs
 (agy and Claude Code) get access to the trusted folder and inherit whatever rights were given".
 

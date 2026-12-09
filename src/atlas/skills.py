@@ -267,9 +267,20 @@ async def rank_skills_for_text(
     return sorted(lexical, key=lambda m: m.score, reverse=True)
 
 
+def skills_named_in_text(
+    text: str, skills_cfg: dict[str, Any], *, role: str = "chat"
+) -> list[str]:
+    """Folder keys of the role's skills that `text` names (naming one activates it)."""
+    return [
+        Path(m.path).parent.name
+        for m in resolve_role_skills(role, skills_cfg)
+        if _skill_mentioned_in_text(text, m)
+    ]
+
+
 def skill_named_in_text(text: str, skills_cfg: dict[str, Any], *, role: str = "chat") -> bool:
     """True when `text` names one of the role's skills (which activates it)."""
-    return any(_skill_mentioned_in_text(text, m) for m in resolve_role_skills(role, skills_cfg))
+    return bool(skills_named_in_text(text, skills_cfg, role=role))
 
 
 def readable_skill_dirs(role: str, skills_cfg: dict[str, Any]) -> dict[str, Path]:

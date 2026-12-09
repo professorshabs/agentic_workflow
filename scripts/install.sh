@@ -145,7 +145,8 @@ resolve_latest_tag() {
       download_file "https://api.github.com/repos/${ATLAS_REPO}/releases/latest" "$_meta_file"
     fi
   fi
-  _tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_meta_file" | head -n 1)"
+  # The first tag_name is the newest release, whether the JSON is one line or pretty-printed.
+  _tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$_meta_file" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
   [ -n "$_tag" ] || die "Could not parse tag_name from release metadata"
   validate_tag "$_tag"
   printf '%s' "$_tag"

@@ -14,6 +14,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 from atlas.local_models import LocalModelCandidate
 
@@ -107,11 +108,12 @@ def format_bottom_toolbar(
     trusted: bool = False,
     effort: str | None = None,
 ) -> str:
-    """Render a compact, single-line composer toolbar fitting `width`.
+    """Render the single-line composer toolbar fitting `width`.
 
-    A transient hint (mode changed, draft stashed) replaces the line briefly. A user status
-    line is appended after Atlas's own badges, never instead of them, so the mode, the
-    stash and running jobs stay visible.
+    Laid out like agy's footer: the folder and Atlas's badges on the left, and mode · model ·
+    effort on their own at the right ("auto · Gemini 4 Neon · high"). A transient hint (mode
+    changed, draft stashed) replaces the line briefly. A user status line follows Atlas's own
+    badges, never instead of them, so the mode, the stash and running jobs stay visible.
     """
     if transient_hint:
         return f"  {transient_hint}"[: max(width - 2, 20)]
@@ -122,49 +124,51 @@ def format_bottom_toolbar(
         ).strip()
     sep = " · " if use_unicode else " | "
     mode_lbl = "plan (next)" if plan_next else permissions
-    parts: list[str] = []
+    right = sep.join(p for p in (mode_lbl, driver, effort) if p)
+    # The folder Atlas works in comes first (Grok Build's status line starts with it too).
+    folder_lbl = None
     if folder:
-        # The folder Atlas works in comes first (Grok Build's status line starts with it too).
         name = folder if len(folder) <= 24 else folder[:23] + "…"
-        parts.append(f"{name} (trusted)" if trusted else name)
-    parts.extend([mode_lbl, driver])
-    if effort:
-        parts.append(effort)  # "sonnet · medium", like agy's "Gemini 4 Neon · high"
-    if worktree:
-        parts.append("worktree")
-    if sandbox:
-        parts.append("sandbox")
-    if ctx_pct is not None:
-        parts.append(f"{ctx_pct}% ctx")
-    if branch and width >= 72:
-        parts.append(branch)
-    if stashed:
-        parts.append("Stashed")
-    if bg_count > 0:
-        parts.append(f"bg: {bg_count}")
-    if multiline and width >= 72:
-        parts.append("multiline")
-    parts.append("? shortcuts" if width >= 72 else "?")
-    line = "  " + sep.join(parts)
-    if extra and len(line) + len(sep) + 8 <= width:
-        room = width - len(line) - len(sep)
-        return line + sep + (extra if len(extra) <= room else extra[: room - 1] + "…")
-    if len(line) <= width:
-        return line
-    # Drop optional badges from the middle if still wider than narrow terminals.
-    compact = "  " + sep.join(
-        p
-        for p in (
-            mode_lbl,
-            driver,
-            "wt" if worktree else None,
-            "Stashed" if stashed else None,
-            f"bg:{bg_count}" if bg_count else None,
-            "?",
-        )
-        if p
-    )
-    return compact[: max(width, 20)]
+        folder_lbl = f"{name} (trusted)" if trusted else name
+    wide = width >= 72
+    full = [
+        folder_lbl,
+        "worktree" if worktree else None,
+        "sandbox" if sandbox else None,
+        f"{ctx_pct}% ctx" if ctx_pct is not None else None,
+        branch if branch and wide else None,
+        "Stashed" if stashed else None,
+        f"bg: {bg_count}" if bg_count > 0 else None,
+        "multiline" if multiline and wide else None,
+        "? shortcuts" if wide else "?",
+    ]
+    compact = [
+        "wt" if worktree else None,
+        "sandbox" if sandbox else None,
+        "Stashed" if stashed else None,
+        f"bg:{bg_count}" if bg_count else None,
+        "?",
+    ]
+    usable = width - 1  # one column spare, so the terminal never wraps the bar
+
+    def _join(parts: list[str | None]) -> str:
+        return "  " + sep.join(p for p in parts if p)
+
+    def _fit(left: str) -> str | None:
+        gap = usable - get_cwidth(left) - get_cwidth(right)
+        return left + " " * gap + right if gap >= 3 else None
+
+    left = _join(full)
+    if extra:
+        room = usable - get_cwidth(left) - len(sep) - 3 - get_cwidth(right)
+        if room >= 8:
+            left += sep + (extra if get_cwidth(extra) <= room else extra[: room - 1] + "…")
+    # Narrow terminals drop the optional badges first, then the folder.
+    for candidate in (left, _join([folder_lbl, *compact]), _join(compact)):
+        fitted = _fit(candidate)
+        if fitted is not None:
+            return fitted
+    return ("  " + right)[: max(width, 20)]
 
 
 # What the prompt returns when Ctrl+P opens the command palette.

@@ -568,6 +568,9 @@ class LiteLLMTransport:
 
         reg = self.secrets or active_secret_registry()
         if hasattr(resp, "__aiter__"):
+            # Hold back a possible partial secret between chunks (ADR 0002 B7): masking each
+            # chunk on its own lets a key split across two chunks through.
+            stream_mask = StreamOutputMask(reg) if reg is not None else None
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
             tcs_by_idx: dict[int, dict[str, Any]] = {}
@@ -611,10 +614,11 @@ class LiteLLMTransport:
                     continue
                 dtext = getattr(delta, "content", None)
                 if isinstance(dtext, str) and dtext:
-                    masked_d = reg.mask_text(dtext) if reg is not None else dtext
-                    content_parts.append(masked_d)
-                    if on_text_delta is not None:
-                        on_text_delta(masked_d)
+                    masked_d = stream_mask.feed(dtext) if stream_mask is not None else dtext
+                    if masked_d:
+                        content_parts.append(masked_d)
+                        if on_text_delta is not None:
+                            on_text_delta(masked_d)
                 dreason = getattr(delta, "reasoning_content", None)
                 if isinstance(dreason, str) and dreason:
                     reasoning_parts.append(dreason)
@@ -634,6 +638,10 @@ class LiteLLMTransport:
                         fn_args = getattr(fn, "arguments", None)
                         if fn_args:
                             slot["function"]["arguments"] += str(fn_args)
+            if stream_mask is not None and (tail := stream_mask.flush()):
+                content_parts.append(tail)
+                if on_text_delta is not None:
+                    on_text_delta(tail)
             full_content = "".join(content_parts)
             full_reasoning: str | None = "".join(reasoning_parts) or None
             if full_reasoning is not None and reg is not None:

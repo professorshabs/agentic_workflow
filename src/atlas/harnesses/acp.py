@@ -1428,7 +1428,10 @@ class ACPAdapter(HarnessAdapter):
         on_event: Callable[[dict[str, Any]], None] | None = None,
         mcp_servers: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
+        select_model: bool = True,
     ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
+        """`select_model=False` keeps the agent's own model (`model` is then only a label,
+        such as the preset name of an `acp:<preset>` chat model)."""
         del skill_dirs, max_budget_usd, effort
         app_dir.mkdir(parents=True, exist_ok=True)
         root = app_dir.resolve()
@@ -1437,7 +1440,7 @@ class ACPAdapter(HarnessAdapter):
         out, client, elapsed = await self._run(
             text=prompt_text,
             cwd=root,
-            model=model,
+            model=model if select_model else None,
             timeout_seconds=timeout_seconds,
             auth=auth,
             allow_writes=True,

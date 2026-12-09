@@ -1,6 +1,6 @@
 # `/plan` builds in a sandbox, applied when the checks pass
 
-Status: built 2026-12-08 (uncommitted). Owner decision: "make the sandbox default for /plan only".
+Status: built 2026-12-08 (commit `27a5ee2`). Owner decision: "make the sandbox default for /plan only".
 
 ## Why
 A build from a plan goes through many broken states. Built in the folder, a stopped or failed

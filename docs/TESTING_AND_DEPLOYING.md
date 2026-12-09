@@ -13,7 +13,7 @@ From the repository root:
 ```bash
 python3 -m venv .venv            # first time only
 source .venv/bin/activate
-pip install -e ".[dev,pdf]"      # add ",harnesses" for the optional Antigravity SDK adapter
+pip install -e ".[dev,pdf]"
 
 ruff check .
 mypy src/ --ignore-missing-imports
@@ -173,10 +173,12 @@ Wherever a command takes a model (`--model`, `/model`, `/supervisors`, `/supervi
 
 The bare names `neon`, `carbon` and `hydrogen` mean the Medium level.
 
+Any other name is refused before anything changes, with the closest names (`/model so` → ``Atlas has no model called `so`. Did you mean `sonnet`?``); `--model` exits with that message. A name Atlas doesn't know is checked against `agy models` once before it is refused. A session saved with a model Atlas can't run resumes on `chat.driver`, with a notice.
+
 ### Which config file is used
 
 `--config PATH` always wins. Without it:
-- `atlas`/`chat`, `doctor`, `qdrant`, `brain` and `generate-skill` use `$ATLAS_CONFIG`, then `config/harness.yaml` in the current folder, then `config/models.yaml`, then the packaged `harness.yaml`.
+- `atlas`/`chat`, `doctor`, `qdrant`, `brain` and `generate-skill` use `$ATLAS_CONFIG`, then `config/harness.yaml` in the current folder, then `config/models.yaml`, then `~/.atlas/config.yaml` (a partial file is merged over the packaged `harness.yaml`), then the packaged `harness.yaml`.
 - `validate-config` and `detect-local` use `$ATLAS_CONFIG`, then `config/models.yaml` in the current folder, then the packaged default.
 
 ### The `chat:` settings
@@ -231,6 +233,8 @@ Opens chat in the current folder. `atlas` with no command and `atlas chat` are t
 | `-p`, `--prompt TEXT` | Answer one prompt without the chat screen, then exit. Combines with `--model`, `-c` and `-r`. |
 | `--config PATH` | Config file to use. |
 | `--no-local-start` | Don't start LM Studio / Ollama on launch (useful when you start on a Claude Code or `agy` model). |
+| `--worktree` | Work in a separate git worktree of this repository; `/worktree diff` and `/worktree apply` bring the changes back. |
+| `--output-format text\|json\|stream-json` | With `-p`: plain text (default), one JSON object at the end, or one JSON event per line while it works. |
 | `--version` | Print the Atlas version and exit. |
 
 ```bash
@@ -296,6 +300,7 @@ Checks the `claude` and `agy` CLIs and their sign-in, API keys, LM Studio / Olla
 | `--live` | Also run a live smoke check of the local model. |
 | `--conformance` | Run five live probes against each configured harness. Uses your subscriptions. |
 | `--json` | Print the full report as JSON. |
+| `--reap` | Stop `claude` / `agy` process groups that a crashed Atlas left running (`~/.atlas/harness-pids.jsonl`). |
 | `--config PATH` | Config file to check against. |
 
 ```bash
@@ -439,6 +444,7 @@ atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 | `/compact` | Summarise older messages (keeps the last 4) to free context. | `/compact` |
 | `/context` | Estimated tokens for each part of the prompt against the context window. | `/context` |
 | `/tokens` | Tokens, billed cost and API-equivalent estimate for this session. | `/tokens` |
+| `/usage` | The same, plus quota windows as bars: Claude's from its rate-limit events this session, agy's from `agy usage --json`. | `/usage` |
 | `/history [on \| off]` | `off` stops saving this session's transcript; no argument shows the setting. | `/history off` |
 | `/btw QUESTION` | A quick side question, answered without tools and not added to the conversation. | `/btw what does --safe-mode do?` |
 | `/copy [N] [PATH]` | Copy the latest (or Nth-latest) reply to the clipboard, or write it to a file in the folder. Secrets are masked. | `/copy 2 notes/answer.md` |
@@ -503,8 +509,8 @@ Design: [SESSION_COMMAND_APPROVALS.md](SESSION_COMMAND_APPROVALS.md).
 | Chat model | Commands | Web pages | Where it works |
 | :--- | :--- | :--- | :--- |
 | Gemma, OpenRouter | `run_command`, approved like above | `web_fetch` by URL, approved (`w` for the session) | The real folder and added folders, each change approved |
-| Claude Code | `Bash`, approved live with the same card (`--permission-prompt-tool`) | `WebFetch` / `WebSearch`, approved live | A copy; one diff at the end |
-| `agy` | Only what the session approvals allow (headless agy can't ask) | Only with `allow web` | A copy; one diff at the end |
+| Claude Code | `Bash`, approved live with the same card (`--permission-prompt-tool`) | `WebFetch` / `WebSearch`, approved live | A trusted folder itself (in `ask`, each edit is a card); otherwise a copy, with one diff at the end |
+| `agy` | Only what the session approvals allow (headless agy can't ask) | Only with `allow web` | A trusted folder itself in `auto-edit`; otherwise a copy, with one diff at the end |
 
 - **Claude Code.** Atlas starts a tiny approval server for each turn; Claude calls it for every command outside its read-only set (`ls`, `cat` and similar read-only commands run without asking) and for every web page, and waits for your answer. The time you take doesn't count against the turn. Commands run in Claude's copy of the folder; your `.venv` and `node_modules` are linked into it so tests can run (a command that installs into them changes the real ones, which is one more reason to read the card). Hard-denied commands are refused without asking. In `read-only`, Claude can read the web but gets no commands or edits.
 - **`agy`.** The session approvals are passed as agy permission rules: each allowed program becomes `command(<program>)`, "all commands" becomes `command(*)` with deny rules for `sudo`, `rm -rf`, force push, `git reset --hard` and `git clean`, and web access becomes `read_url(*)`. Your own agy settings still apply, and a deny or ask rule there wins. Lines in agy's output that report a skipped action are listed after the reply.
@@ -546,7 +552,7 @@ The input line is `❯ ` between two thin borders, with the status line undernea
 | Command | What it does | Example |
 | :--- | :--- | :--- |
 | `/theme [NAME]` | `lungisi-dark` (default), `lungisi-light`, `terminal` or `auto`. No name opens a picker. Also `/t`. | `/theme auto` |
-| `/stream [on \| off \| status]` | Show replies as they arrive. Only Gemma and OpenRouter replies stream; Claude Code and `agy` replies arrive whole. | `/stream on` |
+| `/stream [on \| off \| status]` | Show replies as Markdown while they arrive, from every chat model (Claude Code and `agy` stream through `stream-json`). Off, a reply is shown when it is complete; tool rows appear live either way. | `/stream on` |
 | `/expand [N]` | Open a stored detail panel (supervisor or tool output). No number opens a picker. | `/expand 2` |
 | `/edit-prompt [DRAFT]` | Write the next message in `$VISUAL` / `$EDITOR` / `vi`; it is sent when you save and close. | `/edit-prompt` |
 | `/multiline [on \| off]` | Multiline input: Enter adds a line, Alt+Enter sends. No argument toggles. Also `/ml`. | `/ml` |
@@ -581,7 +587,7 @@ The input line is `❯ ` between two thin borders, with the status line undernea
 | `Unknown merge model '…'` | `--merge-by` takes a Claude Code or `agy` model, e.g. `--merge-by sonnet`. |
 | No "Allow `<program>` this session" option | The command isn't simple and low-risk (a redirect, `$(...)`, a shell, inline code, or a delete, download or install). Use Allow once or Allow all commands. See [Approving edits and commands](#approving-edits-and-commands). |
 | A command still asks after "Allow all commands (session)" | It is high-risk (`sudo`, force push, `git reset --hard`, recursive delete outside the folder); the prompt says why. These always ask. |
-| Session approvals change nothing | The chat model is Claude Code or `agy`. They run their own tools in a copy of the folder and send back one diff; the approvals cover `run_command` from Gemma and OpenRouter models. |
+| Session approvals change nothing | They apply to every chat model, but differently: Gemma and OpenRouter ask through Atlas's cards; Claude Code asks live for each command and page; `agy` can't ask, so it gets only what you allowed ahead (`/permissions allow …`), and Atlas lists what it skipped. `/permissions` shows what is allowed; `/permissions <mode>` clears it. |
 | `agy skipped actions that need your approval …` | Headless `agy` can't ask. Allow ahead with `/permissions allow PROGRAM`, `allow all` or `allow web`, then ask again. If it still skips, a deny or ask rule in your own agy settings wins over Atlas's. |
 | A Claude Code turn fails with `MCP tool mcp__atlas__approve … not found` | The approval server didn't start: an old `claude` (Atlas needs `--restricted`, v2.1.248 or later) or MCP servers blocked by managed settings. Update Claude Code, or use `/permissions read-only` and `chat.supervise_access: read-only` until it works. |
 | A Claude Code turn ran a command without asking | Commands in Claude's own read-only set (`ls`, `cat` and similar) don't ask; they can't change anything. Other commands always come to you. |

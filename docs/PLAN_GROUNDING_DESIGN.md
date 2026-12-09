@@ -1,6 +1,6 @@
 # `/plan` grounding: EE playbooks and skills
 
-Status: built 2026-12-07 (uncommitted). Owner request: `/plan` should look at the Equal Experts
+Status: built 2026-12-07 (commit `27a5ee2`). Owner request: `/plan` should look at the Equal Experts
 playbooks and pick the relevant skills before it plans.
 
 ## Problem

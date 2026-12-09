@@ -87,6 +87,21 @@ def test_packaged_defaults_exist_validate_and_have_no_personal_paths():
                 assert bcfg.get("fallback") == "router", f"{path.name}:{name} missing router fb"
 
 
+def test_packaged_harness_defaults_cover_portable_chat_and_knowledge_keys():
+    defaults_pkg = importlib.resources.files("atlas.defaults")
+    pkg_cfg = router.ModelRouter(Path(str(defaults_pkg.joinpath("harness.yaml")))).cfg
+    repo_cfg = router.ModelRouter(Path("config/harness.yaml")).cfg
+
+    for section in ("chat", "knowledge"):
+        repo_keys = set((repo_cfg.get(section) or {}).keys())
+        pkg_keys = set((pkg_cfg.get(section) or {}).keys())
+        missing = repo_keys - pkg_keys
+        assert not missing, f"atlas/defaults/harness.yaml missing {section} keys: {sorted(missing)}"
+
+    assert pkg_cfg["knowledge"]["playbook_collections"] == []
+
+
+
 def test_resolve_configs_fall_back_to_packaged_defaults_outside_checkout(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ATLAS_CONFIG", raising=False)

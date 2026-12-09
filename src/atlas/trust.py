@@ -35,7 +35,15 @@ class TrustStore:
         items = raw.get("trusted") if isinstance(raw, dict) else None
         if not isinstance(items, list):
             return []
-        return [Path(p) for p in items if isinstance(p, str) and p.strip()]
+        resolved: list[Path] = []
+        for p in items:
+            if not isinstance(p, str) or not p.strip():
+                continue
+            try:
+                resolved.append(Path(p.strip()).expanduser().resolve())
+            except (OSError, RuntimeError):
+                continue
+        return resolved
 
     def trusted_root(self, folder: Path) -> Path | None:
         """The listed folder that makes `folder` trusted, or None."""

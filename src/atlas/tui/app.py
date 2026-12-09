@@ -138,6 +138,7 @@ from .models import (
     format_model_display,
     is_harness_model,
     resolve_harness_model,
+    unknown_model_message,
 )
 from .pickers import PickerOption, select_multiple_options, select_option
 from .plan_sandbox import CheckOutcome, PlanSandbox, run_check
@@ -2162,6 +2163,12 @@ class AtlasInteractiveSession:
             else:
                 choice = args[0].strip()
                 wanted_effort = args[1].strip().lower() if len(args) > 1 else None
+                if choice.lower() == "gemma":
+                    choice = "gemma"
+                problem = await _model_name_problem(choice)
+                if problem is not None:
+                    self.renderer.render_error(problem)
+                    return "continue"
             if choice == "gemma" and (
                 self.bootstrap_result is None or not self.bootstrap_result.ready
             ):
@@ -3179,6 +3186,19 @@ class AtlasInteractiveSession:
                     self.store.disable_history(self.meta.session_id)
 
 
+async def _model_name_problem(name: str) -> str | None:
+    """None when `name` is a chat model Atlas can run; otherwise why not. A name Atlas doesn't
+    know is checked once more against `agy models` before it is refused."""
+    problem = unknown_model_message(name)
+    if problem is None:
+        return None
+    try:
+        listed = [spec.id for spec in await discover_available_harness_models()]
+    except Exception:
+        return problem
+    return unknown_model_message(name, extra_agy_models=listed)
+
+
 async def _prepare_session(
     *,
     workspace: Path,
@@ -3193,6 +3213,16 @@ async def _prepare_session(
     resolved_cfg = resolve_chat_config(config_path)
     router = ModelRouter(resolved_cfg)
     chat_cfg = router.chat_config()
+    if driver_override is not None:
+        driver_override = driver_override.strip()
+        if driver_override.lower() == "gemma":
+            driver_override = "gemma"
+        problem = await _model_name_problem(driver_override)
+        if problem is not None:
+            raise ValueError(f"--model: {problem}")
+    config_driver = str(chat_cfg.get("driver") or "gemma").strip()
+    if config_driver.lower() == "gemma":
+        config_driver = "gemma"
 
     meta: SessionMetadata
     entries: list[dict[str, Any]] = []
@@ -3229,7 +3259,7 @@ async def _prepare_session(
     else:
         meta = store.create_session(
             cwd=workspace,
-            driver=driver_override or str(chat_cfg.get("driver") or "gemma"),
+            driver=driver_override or config_driver,
             permissions=str(chat_cfg.get("permissions") or "ask"),
             config_path=str(router.path),
         )
@@ -3238,6 +3268,23 @@ async def _prepare_session(
 
     if driver_override:
         meta.driver = driver_override
+    elif meta.driver.strip().lower() == "gemma" and meta.driver != "gemma":
+        meta.driver = "gemma"
+        store.save_metadata(meta)
+    elif (problem := await _model_name_problem(meta.driver)) is not None:
+        # A session saved before `/model` checked names (`/model so`), or a bad chat.driver.
+        config_problem = (
+            problem if meta.driver == config_driver else await _model_name_problem(config_driver)
+        )
+        if config_problem is not None:
+            raise ValueError(f"chat.driver in {router.path}: {config_problem}")
+        renderer.render_notice(
+            f"This session was saved with the model `{meta.driver}`, which Atlas can't run; "
+            f"using `{config_driver}` (chat.driver) instead.",
+            style="yellow",
+        )
+        meta.driver = config_driver
+        store.save_metadata(meta)
 
     bootstrap_res: BootstrapResult | None = None
     lb_cfg = chat_cfg.get("local_bootstrap") or {}

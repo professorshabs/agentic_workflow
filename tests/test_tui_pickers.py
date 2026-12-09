@@ -115,6 +115,7 @@ async def test_bare_model_and_resume_pickers_and_command_palette(monkeypatch, tm
         *,
         allow_filter: bool = True,
         allow_hotkeys: bool = True,
+        **_kw: Any,  # the effort card after /model passes initial_value and shortcuts
     ) -> PickerOption | None:
         del allow_filter, allow_hotkeys
         picked_titles.append(title)

@@ -9,10 +9,10 @@ Atlas is a terminal coding agent that works through the model harnesses you alre
 - any **Antigravity** model (`agy`: Neon, Carbon, Hydrogen and the rest that `agy models` lists);
 - an **OpenRouter** model, only when you choose one.
 
-In an empty folder, type what you want built. Atlas writes a plan to `PLAN.md`, has supervisors review it, revises it once, and builds it with the model you pick.
+In an empty folder, type what you want built. Atlas writes a plan to `PLAN.md` (grounded in your EE playbooks and the skills that fit), has supervisors review it, revises it once, and builds it with the model you pick, in a sandbox that moves into your folder once the plan's check passes.
 
 ```text
-requirements -> PLAN.md -> supervisors review (read-only) -> one revision -> build / revise / cancel -> build with the model you pick
+requirements -> playbooks + skills -> PLAN.md -> supervisors review (read-only) -> one revision -> build / revise / not now -> build in a sandbox with the model you pick -> check passes -> your folder
 ```
 
 The command is `atlas`; the interface is branded Lungisi.
@@ -133,7 +133,9 @@ When the local model gets stuck, Atlas escalates:
 2. If Gemma is still stuck, the task is handed to the hand-off models (Sonnet, then Neon Medium by default). They work in a scratch copy, and their diff is applied only after you approve it.
 3. OpenRouter is used only if you say yes.
 
-Claude Code and `agy` chat models run their own tools in a copy of the folder (and of any `/add-dir` folders). Their changes come back as one diff: in `ask` mode you approve it, in `auto-edit` it applies, and in `read-only` it is discarded. A Claude Code model can also run commands (for example your tests: the folder's `.venv` and `node_modules` are linked into the copy) and read or search the web; each command and page shows the same approval card while Claude waits, and the session approvals apply. Headless `agy` can't ask while it works, so it gets only what you allowed for the session; allow ahead with `/permissions allow pytest`, `/permissions allow all` or `/permissions allow web`, and Atlas lists what agy skipped.
+**Trusted folders.** Atlas works in the folder you start it in, shown first in the bar under the prompt. Once you trust a folder (`/trust on`, or answer yes the first time a Claude Code or `agy` model runs there), those models work in it directly with your session's permissions: in `auto-edit` their edits land as they make them, in `ask` Claude shows each edit and command as an approval card (agy, which can't ask, keeps the copy described next), and `/rewind <n> --files` undoes a turn. Trusting a folder also trusts its subfolders; `/` and your home folder can't be trusted; the list is `~/.atlas/trusted-folders.json`. Design: [docs/FOLDER_TRUST_DESIGN.md](docs/FOLDER_TRUST_DESIGN.md).
+
+In a folder you haven't trusted, Claude Code and `agy` chat models run their own tools in a copy of the folder (and of any `/add-dir` folders), under `~/.atlas/sessions/<id>/harness-workspaces/`; that is the path you see in their tool rows, and the model is told which real folder it stands for. Their changes come back to your folder as one diff at the end of the turn: in `ask` mode you approve it, in `auto-edit` it applies, and in `read-only` it is discarded. What install and build commands made in the copy (`node_modules/`, `dist/`, `build/`) moves into your folder with the diff; a `.venv` can't be moved, so Atlas tells you to create it in your folder. A turn may run as long as it keeps working: it is stopped after 15 minutes without output or 2 hours in all (`chat.turn_idle_minutes`, `chat.turn_timeout_minutes`). If the turn fails or is stopped, the work done so far is applied (`auto-edit`) or offered (`ask`) rather than lost. The copy is deleted after every turn, a session's skill copies when it ends, and copies left by a crash the next time Atlas starts. A Claude Code model can also run commands (for example your tests: the folder's `.venv` and `node_modules` are linked into the copy) and read or search the web; each command and page shows the same approval card while Claude waits, and the session approvals apply. Headless `agy` can't ask while it works, so it gets only what you allowed for the session; allow ahead with `/permissions allow pytest`, `/permissions allow all` or `/permissions allow web`, and Atlas lists what agy skipped.
 
 For a second opinion on any answer, run `/supervise`. Your supervisors (Sonnet and Neon Medium by default) review your question and the answer in parallel, with the same Qdrant and Obsidian excerpts. Each works in its own copy of the folder: it may change files, run commands such as the tests, and read the web, and you approve its commands and pages as they come up. After the better answer, each supervisor's changes are offered as a diff, one at a time; a diff that touches a file changed since (by you or an earlier supervisor) is skipped. Set `chat.supervise_access: read-only` for the old read-only reviews (a `read-only` session always gets them). Sonnet merges their reviews (`chat.review_merger`). You see a short list of what the answer got wrong or missed, then the better answer, which becomes the latest reply. `/supervise opus` asks only Opus. Add a focus in quotes: `/supervise opus "also verify that the feature is complete"`. If nothing has been answered yet, the text is a question: the chat model (Gemma or a cloud model) answers it first, then the supervisors review that answer.
 
@@ -145,13 +147,15 @@ The input line is `❯` between two thin borders, with the status line (mode, mo
 
 Type your requirements. Atlas asks once whether to turn them into a plan, then:
 
-1. **Plans.** The chat model writes the plan read-only. It is saved to `PLAN.md`, with a hashed copy in `.atlas/artifacts/plan.md`. If you already have a `PLAN.md` that Atlas didn't write, it asks before overwriting it.
+1. **Plans.** Atlas searches the EE playbooks and picks the chat skills that fit (see `/plan` below), then the chat model writes the plan read-only, with a `## Practices` section (the guidance it follows) and a `## Check` command. It is saved to `PLAN.md` in the folder you started Atlas in, with a hashed copy in `.atlas/artifacts/plan.md`. If you already have a `PLAN.md` that Atlas didn't write, it asks before overwriting it.
 2. **Reviews.** Your active supervisors read `PLAN.md`, read-only. Their review goes to `.atlas/artifacts/review.md`, and its token use goes into the session's totals.
 3. **Revises once.** The planner applies the review. It doesn't loop.
-4. **Asks** build / revise / cancel. On build, it asks which model to use: Gemma, any Claude Code model or any `agy` model, starting on your current model. You can edit `PLAN.md` first: the approval is bound to the file's hash at that moment.
-5. **Builds** with that model. It stays the chat model afterwards; `/model` switches back.
+4. **Asks** with a card: `b  Build it`, `r  Revise` or `c  Not now` (arrow keys and Enter, or the letter). On build, it asks which model to use: Gemma, any Claude Code model or any `agy` model, starting on your current model. You can edit `PLAN.md` first: the approval is bound to the file's hash at that moment.
+5. **Builds** with that model, in a sandbox by default (below). It stays the chat model afterwards; `/model` switches back.
 
-`/plan <requirements>` runs the same flow in any folder. Turn the review off with `chat.plan_review: false`.
+`/plan <requirements>` runs the same flow in any folder. First it searches the playbook collections (`knowledge.playbook_collections`, the EE playbooks) for your requirements and picks up to two chat skills that fit them (`chat.plan_skills`); it prints what it found. Name a skill in the request to choose it yourself. Turn the review off with `chat.plan_review: false`.
+
+A plan build runs **in a sandbox** by default: after `b  Build it` and the model, a card offers `s  In a sandbox` (apply to your folder when the plan's `## Check` command passes, e.g. `npm install && npm test -- --run && npm run build`) or `f  In this folder`. Atlas runs the check itself, sends failures back to the model up to 3 times (`chat.plan_build_attempts`), and only then applies the build to your folder (in `ask` mode after you approve the diff), moves `node_modules/` and `dist/` over, and runs the check once more there. A build that never passes leaves your folder untouched and waits in its sandbox: `/sandbox status | diff | apply | discard`, and `atlas -c` picks it up again. Designs: [docs/PLAN_GROUNDING_DESIGN.md](docs/PLAN_GROUNDING_DESIGN.md) (playbooks and skills) and [docs/PLAN_SANDBOX_DESIGN.md](docs/PLAN_SANDBOX_DESIGN.md) (sandbox builds).
 
 ### Chat commands
 
@@ -159,8 +163,9 @@ Type your requirements. Atlas asks once whether to turn them into a plan, then:
 
 | Command | What it does |
 | :--- | :--- |
-| `/plan <what>` | Plan to `PLAN.md`, supervisor review, one revision, then build with a picked model. |
-| `/model [name]` | Switch chat model (picker without a name): `gemma`, any Claude Code or `agy` model, or an OpenRouter id. |
+| `/plan <what>` | Search the EE playbooks and pick the skills that fit, plan to `PLAN.md`, supervisor review, one revision, then build with a picked model. |
+| `/model [name] [effort]` | Switch chat model (picker without a name, then an effort card with `medium` selected): `gemma`, any Claude Code or `agy` model, or an OpenRouter id. `/model sonnet high` sets both. |
+| `/effort [low\|medium\|high\|xhigh\|max]` | The chat model's effort, `medium` by default (`chat.effort`). Claude Code gets `--effort`; for agy the level picks the model variant (Neon High …). Shown next to the model in the bar under the prompt (`sonnet · medium`), and each reply's status line ends with the time the turn took. Gemma and OpenRouter models have no levels. |
 | `/supervisors [models\|reset]` | Pick the supervisor panel (any mix of Claude Code and `agy` models). |
 | `/supervise [models] [--merge-by M] [--whole-session] [focus]` | The supervisors review your last question and the answer in parallel, list what was wrong or missing, and write a better answer that becomes the latest reply. Bare: your panel (Sonnet \|\| Neon Medium), merged by Sonnet. `/supervise opus` asks only Opus; `--merge-by` picks another merger for one call; `--raw` also shows each review. With no answer yet, the chat model answers the focus text first. `--whole-session` reviews every later answer; `/supervise off` stops. |
 | `/handoff [--select\|<model>] [task]` | Give the task to a Claude Code or `agy` model in a scratch copy; you approve the diff. |
@@ -239,11 +244,12 @@ See `atlas tokens --all` and `/tokens`.
 
 ## Main files
 
-- `src/atlas/tui/`: the chat session (`app.py`); chat models (`drivers.py`); tools and approvals (`tools.py`); supervisors (`supervisors.py`); hand-off (`handoff.py`); `/plan` and other commands (`ergonomics.py`); the model list (`models.py`); sessions in `~/.atlas/sessions/`.
+- `src/atlas/tui/`: the chat session (`app.py`); chat models (`drivers.py`); tools and approvals (`tools.py`); supervisors (`supervisors.py`); hand-off (`handoff.py`); `/plan` and other commands (`ergonomics.py`); the `/plan` sandbox (`plan_sandbox.py`); effort levels and turn time (`effort.py`); the model list (`models.py`); sessions in `~/.atlas/sessions/`.
+- `src/atlas/trust.py`: trusted folders (`~/.atlas/trusted-folders.json`). `src/atlas/workspace_checkpoints.py`: per-turn checkpoints (`/rewind --files`) and session worktrees.
 - `src/atlas/harnesses/`: `claude_code`, `antigravity` (`agy`), `local_openai` (local tool loop), `acp`, `approval_bridge` and `approval_mcp` (live approvals for `claude -p`), plus `doctor` and conformance.
 - `src/atlas/engine/`: the inner coding engine (edits, policy and sandbox, secret masking, stuck detection, condensing, trajectory, goal critics).
 - `src/atlas/verify.py`, `skills.py`, `knowledge.py`, `webfetch.py` (pages for `web_fetch`), `skill_gen/`, `router.py`, `telemetry.py`, `local_bootstrap.py`, `local_models.py`.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it fits together. [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md): testing Atlas locally. [ROADMAP.md](ROADMAP.md): what's next.
 - [AGENTS.md](AGENTS.md): rules for coding agents working on this repo.
 
-Current design notes in `docs/`: [SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md) (`/supervise`, live approvals, web access, `/add-dir`), [SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md), [HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) (the next harness work; §6 is the 2026-12-05 research update), [HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md), [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) and the decision records in `docs/decisions/`. Older documents (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.
+Current design notes in `docs/`: [FOLDER_TRUST_DESIGN.md](docs/FOLDER_TRUST_DESIGN.md) (trusted folders), [PLAN_GROUNDING_DESIGN.md](docs/PLAN_GROUNDING_DESIGN.md) and [PLAN_SANDBOX_DESIGN.md](docs/PLAN_SANDBOX_DESIGN.md) (`/plan`), [SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md) (`/supervise`, live approvals, web access, `/add-dir`), [SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md), [HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) (the next harness work; §6 is the 2026-12-05 research update), [HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md), [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) and the decision records in `docs/decisions/`. Older documents (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.

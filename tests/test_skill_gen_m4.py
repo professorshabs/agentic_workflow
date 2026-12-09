@@ -398,7 +398,9 @@ async def test_harness_chat_driver_sends_once_and_guards_add_dir(
         active_skills=res1.active_skills,
     )
     assert res2.active_skills == ["book-study"]
-    assert claude_calls[1]["prompt_text"] == "Summarize section 2"
+    # Only the request (after the note naming the real folder); the skill body isn't resent.
+    assert claude_calls[1]["prompt_text"].endswith("Summarize section 2")
+    assert "Study workflow instructions." not in claude_calls[1]["prompt_text"]
     assert claude_calls[1]["add_dirs"] == [s_ws / "t2-skills" / "book-study"]
 
     # Under auto-edit the copy is passed too: anything the harness edits there is discarded.

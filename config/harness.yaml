@@ -149,6 +149,7 @@ limits_extra:
 chat:
   driver: gemma                    # gemma | sonnet | opus | haiku | fable | neon-* | carbon-* | hydrogen-* | orchestrator* | <model-id>
   permissions: ask                 # ask | auto-edit | read-only
+  effort: medium                   # low | medium | high | xhigh | max (Claude Code --effort; agy picks the model variant); /effort changes it
   local_bootstrap:
     enabled: true                  # check & start 1 local server on launch (never both)
     order: [lm_studio, ollama]     # try LM Studio first, Ollama only if LM Studio fails
@@ -158,6 +159,12 @@ chat:
     ollama_keep_alive: 15m         # auto-unload after 15m idle
   supervisors: [sonnet, neon-medium] # any Claude Code and/or AGY models, asked in parallel (read-only)
   plan_review: true                # /plan: supervisors review PLAN.md, then one revision
+  turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
+  turn_idle_minutes: 15            # ...and the longest it may go without any output
+  plan_build_attempts: 3           # /plan sandbox build: build + fix turns before giving up
+  plan_check_minutes: 20           # /plan sandbox build: time limit for the plan's check command
+  plan_skills: 2                   # /plan: pick up to N chat skills that fit the requirements (0 = off)
+  plan_skill_min_score: 0.6        # /plan: cosine cut-off for picking a skill (Gemini embeddings)
   consolidator: always_neon        # Neon Medium merges answers (or on_conflict: only when they differ)
   review_merger: sonnet            # /supervise: merges the supervisors' reviews into one answer (any Claude Code / agy model)
   supervise_access: full           # /supervise: full = each supervisor edits, runs commands and reads the web in its own copy (you approve); read-only = read the real folder only
@@ -177,6 +184,7 @@ chat:
 knowledge:
   qdrant_url: http://localhost:6333
   qdrant_collections: [knowledge_base, ee_playbooks__active]
+  playbook_collections: [ee_playbooks__active]  # /plan searches these on their own (EE playbooks)
   embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: ~/Documents/brain/open_brain

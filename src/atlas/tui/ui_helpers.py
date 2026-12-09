@@ -102,6 +102,10 @@ def format_bottom_toolbar(
     transient_hint: str | None = None,
     status_line_override: str | None = None,
     worktree: bool = False,
+    sandbox: bool = False,
+    folder: str | None = None,
+    trusted: bool = False,
+    effort: str | None = None,
 ) -> str:
     """Render a compact, single-line composer toolbar fitting `width`.
 
@@ -118,9 +122,18 @@ def format_bottom_toolbar(
         ).strip()
     sep = " · " if use_unicode else " | "
     mode_lbl = "plan (next)" if plan_next else permissions
-    parts: list[str] = [mode_lbl, driver]
+    parts: list[str] = []
+    if folder:
+        # The folder Atlas works in comes first (Grok Build's status line starts with it too).
+        name = folder if len(folder) <= 24 else folder[:23] + "…"
+        parts.append(f"{name} (trusted)" if trusted else name)
+    parts.extend([mode_lbl, driver])
+    if effort:
+        parts.append(effort)  # "sonnet · medium", like agy's "Gemini 4 Neon · high"
     if worktree:
         parts.append("worktree")
+    if sandbox:
+        parts.append("sandbox")
     if ctx_pct is not None:
         parts.append(f"{ctx_pct}% ctx")
     if branch and width >= 72:

@@ -122,15 +122,19 @@ def _render_picker_fragments(
     idx = max(0, min(state.index, len(items) - 1))
     start = max(0, min(idx - max_visible // 2, len(items) - max_visible))
     end = min(len(items), start + max_visible)
+    # With letter shortcuts, the letter comes first in its own column: "▸ b  Build it".
+    has_keys = any(
+        any(v == o.value for v in (shortcuts or {}).values()) for o in items[start:end]
+    )
     for row_i in range(start, end):
         opt = items[row_i]
         selected = row_i == idx
         pointer = "▸ " if selected else "  "
         hotkey = f"{row_i + 1}. " if (allow_hotkeys and row_i < 9 and not state.query) else ""
         key = next((k for k, v in (shortcuts or {}).items() if v == opt.value), "")
-        key_hint = f" [{key}]" if key else ""
+        key_col = f"{key or ' '}  " if has_keys else ""
         row_style = (accent_style or "bold ansigreen") if selected else ""
-        out.append((row_style, f"  {pointer}{hotkey}{opt.label}{key_hint}"))
+        out.append((row_style, f"  {pointer}{hotkey}{key_col}{opt.label}"))
         if opt.description:
             desc_style = "bold" if selected else "ansibrightblack"
             out.append((desc_style, f"  —  {opt.description}"))

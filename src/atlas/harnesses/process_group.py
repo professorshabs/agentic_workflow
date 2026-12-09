@@ -356,6 +356,10 @@ def clear_version_cache() -> None:
     _VERSION_CACHE.clear()
 
 
+class IdleTimeoutError(TimeoutError):
+    """The process wrote nothing for `idle_timeout_seconds` (`run_streaming_lines`)."""
+
+
 async def run_streaming_lines(
     args: list[str],
     *,
@@ -366,8 +370,14 @@ async def run_streaming_lines(
     paused_seconds: Callable[[], float] | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
     registry_path: Path | None = None,
+    idle_timeout_seconds: float | None = None,
 ) -> tuple[int, str, str]:
-    """Run a process-group subprocess and stream `stdout` lines incrementally."""
+    """Run a process-group subprocess and stream `stdout` lines incrementally.
+
+    Stops it (raising `TimeoutError`) after `timeout_seconds` in all, or (raising
+    `IdleTimeoutError`) after `idle_timeout_seconds` without a line on stdout or stderr
+    output. Time in `paused_seconds()` (waiting for the user's approval) counts for neither.
+    """
     reg = registry_path if registry_path is not None else default_pid_registry_path()
     proc = await spawn_in_group(
         *args,
@@ -381,6 +391,12 @@ async def run_streaming_lines(
     )
     stdout_chunks: list[str] = []
     suppress_callbacks = False
+    # (monotonic time, paused seconds) at the last output, for `idle_timeout_seconds`.
+    activity = [time.monotonic(), paused_seconds() if paused_seconds is not None else 0.0]
+
+    def _mark_activity() -> None:
+        activity[0] = time.monotonic()
+        activity[1] = paused_seconds() if paused_seconds is not None else 0.0
 
     async def _read_stdout() -> None:
         if proc.stdout is None:
@@ -389,6 +405,7 @@ async def run_streaming_lines(
             raw = await proc.stdout.readline()
             if not raw:
                 break
+            _mark_activity()
             if suppress_callbacks:
                 continue
             line = raw.decode("utf-8", errors="replace")
@@ -404,6 +421,7 @@ async def run_streaming_lines(
             chunk = await proc.stderr.read(65536)
             if not chunk:
                 break
+            _mark_activity()
             if not suppress_callbacks:
                 chunks.append(chunk)
         return b"".join(chunks)
@@ -426,17 +444,26 @@ async def run_streaming_lines(
 
         task = asyncio.ensure_future(_collect())
         started = time.monotonic()
-        if paused_seconds is None:
+        if paused_seconds is None and idle_timeout_seconds is None:
             done, _ = await asyncio.wait({task}, timeout=timeout_seconds)
             if not done:
                 raise TimeoutError
             stderr_b = task.result()
         else:
             while True:
-                remaining = timeout_seconds + paused_seconds() - (time.monotonic() - started)
+                now = time.monotonic()
+                paused = paused_seconds() if paused_seconds is not None else 0.0
+                remaining = timeout_seconds + paused - (now - started)
                 if remaining <= 0:
                     raise TimeoutError
-                done, _ = await asyncio.wait({task}, timeout=min(remaining, 5.0))
+                wait = min(remaining, 5.0)
+                if idle_timeout_seconds is not None:
+                    silent = (now - activity[0]) - (paused - activity[1])
+                    idle_left = idle_timeout_seconds - silent
+                    if idle_left <= 0:
+                        raise IdleTimeoutError
+                    wait = min(wait, idle_left)
+                done, _ = await asyncio.wait({task}, timeout=max(wait, 0.05))
                 if done:
                     stderr_b = task.result()
                     break

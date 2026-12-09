@@ -32,6 +32,7 @@ from .base import (
     snapshot_git_status,
 )
 from .process_group import (
+    IdleTimeoutError,
     cached_binary_version,
     default_pid_registry_path,
     forget_pid,
@@ -887,8 +888,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
         on_event: Callable[[dict[str, Any]], None] | None = None,
         extra_mcp_servers: dict[str, dict[str, Any]] | None = None,
         fallback_context: str | None = None,
+        idle_timeout_seconds: float | None = None,
+        disallowed_tools: list[str] | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `claude -p`, optionally resuming `session_id`.
+
+        `idle_timeout_seconds` (streaming turns): stop Claude after that long without output,
+        however long the turn has run; `timeout_seconds` caps the whole turn.
 
         With `approver`, `Bash`, `WebFetch` and `WebSearch` may be offered: every use that
         Claude's own rules don't allow (`allowed_tools`, its read-only command set) is sent to
@@ -936,6 +942,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 "--permission-mode",
                 permission_mode,
                 *(["--allowedTools", ",".join(allowed_tools)] if allowed_tools else []),
+                *(["--disallowedTools", *disallowed_tools] if disallowed_tools else []),
                 *(["--restricted"] if sandbox else []),
                 "--tools",
                 ",".join(selected_tools),
@@ -989,6 +996,13 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         json.dump({"mcpServers": extra_mcp_servers}, fh)
                     cmd.extend(["--mcp-config", str(cfg_file)])
                 if use_stream:
+                    idle_kw: dict[str, Any] = (
+                        {"idle_timeout_seconds": idle_timeout_seconds}
+                        if idle_timeout_seconds is not None
+                        else {}
+                    )
+                    # TimeoutError is an OSError: catch the timeouts first, or a turn that ran
+                    # out of time is reported as "Could not start Claude Code CLI:".
                     try:
                         rc_i, out_i, err_i = await run_streaming_lines(
                             cmd,
@@ -998,15 +1012,23 @@ class ClaudeCodeAdapter(HarnessAdapter):
                             input_text=turn_input,
                             paused_seconds=paused,
                             on_stdout_line=_on_line,
+                            **idle_kw,
                         )
+                    except IdleTimeoutError:
+                        raise HarnessError(
+                            "Claude Code produced no output for "
+                            f"{(idle_timeout_seconds or 0) / 60:.0f} min, so Atlas stopped it "
+                            "(chat.turn_idle_minutes)."
+                        ) from None
+                    except TimeoutError:
+                        raise HarnessError(
+                            f"Claude Code CLI timed out after {timeout_seconds / 60:.0f} min "
+                            "(chat.turn_timeout_minutes)."
+                        ) from None
                     except OSError as exc:
                         raise HarnessUnavailableError(
                             f"Could not start Claude Code CLI: {exc}"
                         ) from exc
-                    except TimeoutError:
-                        raise HarnessError(
-                            f"Claude Code CLI timed out after {timeout_seconds:.0f}s."
-                        ) from None
                 else:
                     rc_i, out_i, err_i = await _run_cli(
                         cmd,

@@ -92,6 +92,68 @@ def _copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) -
             clone_file_fast(sfile, dst / rel_dir / fname)
 
 
+# Folders install and build commands make. A harness turn's copy leaves them out of its
+# diff, so they are moved into the user's folder after the diff is applied.
+MOVABLE_GENERATED_DIRS = frozenset({"node_modules", "dist", "build"})
+# Python virtual environments hard-code their own path, so a moved one doesn't work.
+UNMOVABLE_GENERATED_DIRS = frozenset({".venv", "venv"})
+
+
+def move_generated_dirs(copy_root: Path, real_root: Path) -> tuple[list[str], list[str]]:
+    """Move `node_modules/`, `dist/` and `build/` a turn created in its copy into the real
+    folder, where they don't exist yet (at any depth whose parent folder exists there).
+
+    Returns `(moved, venvs)`: relative paths moved, and virtual environments created in the
+    copy that were left behind. Linked folders (an existing `node_modules`) and folders the
+    real folder already has are left alone.
+    """
+    moved: list[str] = []
+    venvs: list[str] = []
+    copy_root = copy_root.resolve()
+    real_root = real_root.resolve()
+    for dirpath, dirnames, _files in os.walk(copy_root):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(copy_root)
+        keep: list[str] = []
+        for name in dirnames:
+            src = here / name
+            if src.is_symlink():
+                continue
+            rel = rel_dir / name
+            dst = real_root / rel
+            if name in MOVABLE_GENERATED_DIRS or name in UNMOVABLE_GENERATED_DIRS:
+                if dst.exists() or dst.is_symlink() or not dst.parent.is_dir():
+                    continue
+                if name in UNMOVABLE_GENERATED_DIRS:
+                    venvs.append(rel.as_posix())
+                    continue
+                shutil.move(str(src), str(dst))
+                moved.append(rel.as_posix())
+                continue
+            if name in _WORKSPACE_IGNORED_DIRS:
+                continue
+            keep.append(name)
+        dirnames[:] = keep
+    return moved, venvs
+
+
+def generated_dirs_note(moved: list[str], venvs: list[str]) -> str:
+    """The reply's note about `move_generated_dirs` ("" when there is nothing to say)."""
+    parts: list[str] = []
+    if moved:
+        parts.append(
+            "Also moved into your folder: " + ", ".join(f"`{m}/`" for m in moved) + "."
+        )
+    if venvs:
+        parts.append(
+            ", ".join(f"`{v}/`" for v in venvs)
+            + " was made in Atlas's copy and can't be moved (a virtual environment points at "
+            "its own path). Create it in your folder, e.g. `uv sync` or "
+            "`python -m venv .venv` and install again."
+        )
+    return "".join(f"\n\n{part}" for part in parts)
+
+
 def compute_workspace_diff(
     before_dir: Path, after_dir: Path, *, exclude_sensitive: bool = False
 ) -> tuple[str, list[str], list[str], list[str]]:

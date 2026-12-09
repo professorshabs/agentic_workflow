@@ -36,6 +36,12 @@ def _no_real_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _private_trust_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never read or change the developer's real `~/.atlas/trusted-folders.json`."""
+    monkeypatch.setenv("ATLAS_TRUST_FILE", str(tmp_path / "trusted-folders.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_checkout_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """`atlas.cli.main()` must never load the developer's real `.env` (real keys) in a test."""
     import atlas.cli

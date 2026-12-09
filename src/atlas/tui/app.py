@@ -91,6 +91,7 @@ from atlas.skill_gen import (
     source_display_path as source_display_path,
 )
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
+from atlas.trust import TrustStore
 from atlas.verify import credential_free_env, verify_app
 from atlas.workspace_checkpoints import (
     WorkspaceCheckpointStore,
@@ -112,11 +113,23 @@ from .background import (
 from .branding import BrandIdentity, load_branding
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
+    HARNESS_WORKSPACES_DIR,
     DriverTurnResult,
     HarnessChatDriver,
     LocalGemmaDriver,
     OpenRouterChatDriver,
     invocation_to_call_dict,
+    prune_harness_workspaces,
+    remove_harness_workspaces,
+)
+from .effort import (
+    DEFAULT_EFFORT,
+    EFFORT_LEVELS,
+    agy_level,
+    agy_model_for_effort,
+    bar_model_label,
+    effort_label,
+    effort_levels_for,
 )
 from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics
 from .keys import InterruptWatcher
@@ -127,6 +140,7 @@ from .models import (
     resolve_harness_model,
 )
 from .pickers import PickerOption, select_multiple_options, select_option
+from .plan_sandbox import CheckOutcome, PlanSandbox, run_check
 from .renderer import TUIRenderer
 from .session import SessionMetadata, SessionStore, record_usage_on_session
 from .slash import (
@@ -277,6 +291,12 @@ class AtlasInteractiveSession:
         self._rate_limits: dict[str, QuotaWindow] = {}
         self._mcp_servers: dict[bool, AtlasHTTPMCPServer] = {}
         self._mcp_supervisor_calls_this_turn = 0
+        # Trusted folders (docs/FOLDER_TRUST_DESIGN.md): Claude Code and agy work in the
+        # folder itself. Asked once per session, the first time a harness turn runs.
+        self.trust = TrustStore()
+        self._trust_asked = False
+        # How long each turn takes is measured on this clock (tests replace it).
+        self._clock: Callable[[], float] = time.monotonic
         # One approval prompt at a time: parallel tool calls (e.g. two sensitive-file reads)
         # and harness approvals would otherwise draw two pickers over each other.
         self._approval_lock = asyncio.Lock()
@@ -297,6 +317,21 @@ class AtlasInteractiveSession:
                 self.renderer.render_notice(
                     f"Worktree skipped ({exc}); using {self.workspace}", style="yellow"
                 )
+        # A `/plan` sandbox build (docs/PLAN_SANDBOX_DESIGN.md), reattached on resume.
+        self._sandbox: PlanSandbox | None = None
+        if self._worktree_dir is None:
+            waiting = PlanSandbox.load(self.store.session_dir(self.meta.session_id))
+            if waiting is not None and waiting.real == self._real_workspace:
+                self._use_sandbox(waiting)
+                self.renderer.render_notice(
+                    f"This session has a sandbox build waiting ({waiting.root}); Atlas works "
+                    "in it until it is applied. `/sandbox apply` checks and applies it, "
+                    "`/sandbox diff` shows it, `/sandbox discard` drops it.",
+                    style="yellow",
+                )
+        with contextlib.suppress(Exception):
+            # Harness copies left by sessions that crashed or lost power.
+            prune_harness_workspaces(self.store.root, keep_session=self.meta.session_id)
         with contextlib.suppress(Exception):
             prune_old_worktrees(
                 self.store.root,
@@ -366,6 +401,213 @@ class AtlasInteractiveSession:
         if remove and wt is not None:
             remove_session_worktree(self._real_workspace, wt, session_id=self.meta.session_id)
 
+    def folder_trusted(self) -> bool:
+        return self.trust.is_trusted(self._real_workspace)
+
+    async def _harness_works_in_folder(self) -> bool:
+        """True when Claude Code / agy should work in the folder itself, not a copy: a trusted
+        folder, or a session worktree (already isolated). Asks once per terminal session."""
+        if self._worktree_dir is not None or self._sandbox is not None or self.folder_trusted():
+            return True
+        if not self._interactive or self._trust_asked:
+            return False
+        self._trust_asked = True
+        folder = self._real_workspace
+        if not await self._confirm_yes_no(
+            f"Trust {folder}? Claude Code and agy then work directly in it, with this "
+            f"session's permissions ({self.meta.permissions}), instead of in a copy that comes "
+            "back at the end of each turn. `/trust off` undoes it."
+        ):
+            self.renderer.render_notice(
+                "Not trusted: Claude Code and agy work in a copy, and their changes come back "
+                f"to {folder} when each turn ends. `/trust on` changes this.",
+            )
+            return False
+        try:
+            self.trust.trust(folder)
+        except ValueError as exc:
+            self.renderer.render_error(str(exc))
+            return False
+        self.renderer.render_notice(f"Trusted {folder}.", style="green")
+        return True
+
+    # -- effort (tui/effort.py) --------------------------------------------------------------
+
+    def _default_effort(self) -> str:
+        level = str((self.router.chat_config() or {}).get("effort") or DEFAULT_EFFORT)
+        return level if level in EFFORT_LEVELS else DEFAULT_EFFORT
+
+    def chat_effort(self) -> str | None:
+        """The chat model's effort level as shown and sent (None: the model has none)."""
+        return effort_label(self.meta.driver, self.meta.effort or self._default_effort())
+
+    def set_effort(self, level: str, *, announce: bool = True) -> bool:
+        """Set the session's effort; for agy, switch to the model variant for that level."""
+        level = level.strip().lower()
+        if level not in EFFORT_LEVELS:
+            self.renderer.render_error(f"Effort is one of: {' | '.join(EFFORT_LEVELS)}.")
+            return False
+        driver = self.meta.driver
+        offered = effort_levels_for(driver)
+        if not offered:
+            self.renderer.render_notice(
+                f"{format_model_display(driver)} has no effort levels; effort applies to "
+                "Claude Code and agy models."
+            )
+            return False
+        if level not in offered:
+            self.renderer.render_notice(
+                f"{format_model_display(driver)} has no {level} level; it offers "
+                f"{' | '.join(offered)}."
+            )
+            return False
+        variant = agy_model_for_effort(driver, level)
+        current = resolve_harness_model(driver)
+        if variant is not None and (current is None or current[1] != variant):
+            self.meta.driver = variant  # the agy model for that level
+        self.meta.effort = level
+        self.store.save_metadata(self.meta)
+        if announce:
+            self.renderer.render_notice(
+                f"Effort: {level} ({format_model_display(self.meta.driver)}).", style="green"
+            )
+        return True
+
+    async def _pick_effort(self, driver: str) -> str | None:
+        """Effort card for `driver`, with the current level (medium by default) selected."""
+        offered = effort_levels_for(driver)
+        if not offered:
+            return None
+        current = effort_label(driver, self.meta.effort or self._default_effort())
+        if current not in offered:
+            current = DEFAULT_EFFORT if DEFAULT_EFFORT in offered else offered[0]
+        notes = {
+            "low": "fastest, least thinking",
+            "medium": "balanced (default)",
+            "high": "more thinking, slower",
+            "xhigh": "much more thinking",
+            "max": "no limit on thinking",
+        }
+        picked = await self._pick_option(
+            f"Effort for {format_model_display(driver)}",
+            [PickerOption(level, level, notes[level]) for level in offered],
+            allow_filter=False,
+            allow_hotkeys=False,
+            initial_value=current,
+            shortcuts={"l": "low", "m": "medium", "h": "high", "x": "xhigh"},
+        )
+        return picked.value if picked is not None else None
+
+    # -- /plan sandbox builds (docs/PLAN_SANDBOX_DESIGN.md) ---------------------------------
+
+    def effective_permissions(self) -> str:
+        """In a sandbox, edits don't ask (the build is reviewed when it is applied); commands
+        still follow the session's approvals."""
+        if self._sandbox is not None and self.meta.permissions == "ask":
+            return "auto-edit"
+        return self.meta.permissions
+
+    def _use_sandbox(self, sandbox: PlanSandbox) -> None:
+        self._sandbox = sandbox
+        self.workspace = sandbox.root
+        self.checkpoints = WorkspaceCheckpointStore(
+            workspace=self.workspace,
+            session_id=self.meta.session_id,
+            session_dir=self.store.session_dir(self.meta.session_id),
+        )
+
+    def enter_plan_sandbox(self, check: str | None) -> PlanSandbox:
+        sandbox = PlanSandbox.create(
+            self.store.session_dir(self.meta.session_id), self._real_workspace, check
+        )
+        self._use_sandbox(sandbox)
+        return sandbox
+
+    def leave_plan_sandbox(self, *, discard: bool) -> None:
+        sandbox = self._sandbox
+        self._sandbox = None
+        self.workspace = self._real_workspace
+        self.checkpoints = WorkspaceCheckpointStore(
+            workspace=self.workspace,
+            session_id=self.meta.session_id,
+            session_dir=self.store.session_dir(self.meta.session_id),
+        )
+        if discard and sandbox is not None:
+            sandbox.discard()
+
+    def _check_minutes(self) -> float:
+        return float((self.router.chat_config() or {}).get("plan_check_minutes", 20))
+
+    async def run_sandbox_check(
+        self, command: str | None, folder: Path, *, place: str
+    ) -> CheckOutcome:
+        """Run a build check (`command`, or Atlas's own checks) in `folder` and say how it
+        went; `place` names the folder in the messages."""
+        label = f"`{command}`" if command else "Atlas's checks (atlas verify)"
+        self.renderer.render_notice(f"Running {label} in {place}...", style="cyan")
+        self._working.start("Checking the build...")
+        try:
+            outcome = await run_check(
+                command, folder, timeout_seconds=60.0 * self._check_minutes()
+            )
+        finally:
+            self._working.stop()
+        if outcome.passed:
+            self.renderer.render_notice(f"Check passed in {place}.", style="green")
+        elif outcome.ran:
+            last = "\n".join(outcome.output.strip().splitlines()[-15:])
+            self.renderer.render_notice(f"Check failed in {place}:\n{last}", style="yellow")
+        else:
+            self.renderer.render_notice(outcome.output, style="yellow")
+        return outcome
+
+    async def apply_plan_sandbox(self, *, checked: bool) -> bool:
+        """Apply the sandbox build to the start folder; True when it was applied."""
+        sandbox = self._sandbox
+        if sandbox is None:
+            self.renderer.render_notice("No sandbox build in this session.")
+            return False
+        if self.meta.permissions == "read-only":
+            self.renderer.render_error("Read-only session: the sandbox build can't be applied.")
+            return False
+        changes = sandbox.changes()
+        if not changes.files:
+            self.renderer.render_notice("The sandbox build changed nothing; dropping it.")
+            self.leave_plan_sandbox(discard=True)
+            return False
+        if changes.conflicts and not await self._confirm_yes_no(
+            f"You changed {', '.join(changes.conflicts[:12])} in {sandbox.real} while the "
+            "sandbox was building, and the build changed them too. Overwrite your version?"
+        ):
+            self.renderer.render_notice(
+                "Nothing applied; the sandbox stays. `/sandbox diff` shows the build.",
+                style="yellow",
+            )
+            return False
+        title = f"Apply the sandbox build to {sandbox.real}?" + (
+            "" if checked else " (it has NOT passed its check)"
+        )
+        if self.meta.permissions == "ask" and not await self._diff_approval_cb(
+            title, changes.diff
+        ):
+            self.renderer.render_notice(
+                "Nothing applied; the sandbox stays. `/sandbox apply` when you're ready.",
+                style="yellow",
+            )
+            return False
+        note = sandbox.apply(changes)
+        self.renderer.render_notice(
+            f"Applied the sandbox build to {sandbox.real}: {len(changes.files)} file(s)."
+            + note,
+            style="green",
+        )
+        self.leave_plan_sandbox(discard=True)
+        # Once more where it now lives: installs and paths can differ from the sandbox.
+        await self.run_sandbox_check(
+            sandbox.check, self._real_workspace, place=str(self._real_workspace)
+        )
+        return True
+
     def _checkpoint_index(self) -> int:
         """Checkpoint key: assistant replies so far, the count `/rewind --files` restores to.
 
@@ -377,6 +619,12 @@ class AtlasInteractiveSession:
     def _capture_checkpoint(self) -> None:
         """Snapshot the workspace before a turn so `/rewind <n> --files` can restore it."""
         self.checkpoints.capture(self._checkpoint_index())
+
+    def _cleanup_session_copies(self) -> None:
+        """On exit: delete this session's harness copies (skill copies included). The
+        transcript stays for `atlas --resume`; the next turn makes a fresh copy."""
+        with contextlib.suppress(Exception):
+            remove_harness_workspaces(self.store.session_dir(self.meta.session_id))
 
     def _cleanup_worktree_on_exit(self) -> None:
         if self._worktree_dir is None:
@@ -535,7 +783,7 @@ class AtlasInteractiveSession:
         line = format_bottom_toolbar(
             permissions=self.meta.permissions,
             plan_next=self._plan_next_turn,
-            driver=self.meta.driver,
+            driver=bar_model_label(self.meta.driver),
             # Computed once per prompt: the toolbar redraws on every keystroke.
             ctx_pct=self._ctx_pct_cache,
             branch=self._git_branch,
@@ -547,6 +795,10 @@ class AtlasInteractiveSession:
             transient_hint=hint,
             status_line_override=self._status_line_text,
             worktree=self._worktree_dir is not None,
+            sandbox=self._sandbox is not None,
+            folder=self._real_workspace.name or str(self._real_workspace),
+            trusted=self.folder_trusted(),
+            effort=self.chat_effort(),
         )
         # The border under the input line (the divider printed before the prompt is above).
         border = ("─" if self.renderer._use_unicode() else "-") * max(width, 10)
@@ -1218,7 +1470,7 @@ class AtlasInteractiveSession:
         )
         return WorkspaceToolkit(
             workspace or self.workspace,
-            permission_mode=self.meta.permissions,
+            permission_mode=self.effective_permissions(),
             allow_shell=self.meta.permissions != "read-only",
             approval_cb=self._approval_cb,
             knowledge_cfg=self.knowledge_cfg,
@@ -1903,8 +2155,13 @@ class AtlasInteractiveSession:
                 if picked is None:
                     return "continue"
                 choice = picked.value
+                # Then the effort, medium selected unless you chose another level before.
+                wanted_effort = await self._pick_effort(choice) if effort_levels_for(
+                    choice
+                ) else None
             else:
                 choice = args[0].strip()
+                wanted_effort = args[1].strip().lower() if len(args) > 1 else None
             if choice == "gemma" and (
                 self.bootstrap_result is None or not self.bootstrap_result.ready
             ):
@@ -1918,8 +2175,29 @@ class AtlasInteractiveSession:
                     self.renderer.render_error(self.bootstrap_result.reason)
                     return "continue"
             self.meta.driver = choice
-            self.store.save_metadata(self.meta)
-            self.renderer.render_notice(f"Switched chat driver to '{choice}'.", style="green")
+            named = agy_level(choice)
+            if wanted_effort is None and named is not None:
+                wanted_effort = named  # an agy model named with its level ("carbon-high")
+            if wanted_effort is not None:
+                self.set_effort(wanted_effort, announce=False)
+            else:
+                self.store.save_metadata(self.meta)
+            level = self.chat_effort()
+            effort_txt = f" ({level} effort)" if level else ""
+            self.renderer.render_notice(
+                f"Switched chat driver to '{self.meta.driver}'{effort_txt}.", style="green"
+            )
+            return "continue"
+        if name == "effort":
+            if not args:
+                if not effort_levels_for(self.meta.driver):
+                    self.set_effort(DEFAULT_EFFORT)  # explains there are none
+                    return "continue"
+                level_choice = await self._pick_effort(self.meta.driver)
+                if level_choice is not None:
+                    self.set_effort(level_choice)
+                return "continue"
+            self.set_effort(args[0])
             return "continue"
         if name == "local":
             sub = args[0].lower() if args else "status"
@@ -2381,7 +2659,12 @@ class AtlasInteractiveSession:
         except OSError:
             return False
 
-    async def handle_chat_turn(self, user_text: str) -> None:
+    async def handle_chat_turn(
+        self, user_text: str, *, knowledge_query: str | None = None
+    ) -> None:
+        """One chat turn. `knowledge_query`: what to search Qdrant and Obsidian for, when
+        `user_text` is mostly instructions (`/plan` passes the requirements)."""
+        turn_started = self._clock()
         self.last_prompt = user_text
         skill_intent = classify_skill_intent(user_text)
         if skill_intent is not None:
@@ -2405,7 +2688,7 @@ class AtlasInteractiveSession:
         review_note = self._take_review_note()
         # Search first: Atlas looks in Qdrant and Obsidian before the model answers
         # (`knowledge.auto_context`), for every chat model. The model can still search more.
-        auto_blk = await self._auto_knowledge(user_text)
+        auto_blk = await self._auto_knowledge(knowledge_query or user_text)
         if auto_blk:
             turn_knowledge.append(auto_blk)
         knowledge_parts = [p for p in (pending_knowledge, auto_blk) if p]
@@ -2617,17 +2900,20 @@ class AtlasInteractiveSession:
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
                 if mcp_srv is not None:
                     harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
+            harness_extra_kw["direct"] = await self._harness_works_in_folder()
+            if hdrv.provider == "claude_code" and (level := self.chat_effort()):
+                harness_extra_kw["effort"] = level
             self._working.start(f"Running {drv}...")
             safe_drv = drv.replace("/", "_").replace(":", "_")
             try:
                 res = await hdrv.run_turn(
                     user_text=turn_prompt,
                     workspace=self.workspace,
-                    permission_mode=self.meta.permissions,
+                    permission_mode=self.effective_permissions(),
                     harness_session_id=self.meta.harness_sessions.get(drv),
                     session_workspace=(
                         self.store.session_dir(self.meta.session_id)
-                        / "harness-workspaces"
+                        / HARNESS_WORKSPACES_DIR
                         / safe_drv
                     ),
                     diff_approval_cb=self._diff_approval_cb,
@@ -2714,7 +3000,12 @@ class AtlasInteractiveSession:
             else None
         )
         if not self._headless_pipe:
-            self.renderer.render_status_bar(self.meta, local_provider=local_prov)
+            self.renderer.render_status_bar(
+                self.meta,
+                local_provider=local_prov,
+                effort=self.chat_effort(),
+                elapsed_seconds=self._clock() - turn_started,
+            )
 
     async def repl(self) -> None:
         kb = KeyBindings()
@@ -2881,6 +3172,7 @@ class AtlasInteractiveSession:
                     asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
                 self._flush_chat_ledger()
                 self._cleanup_worktree_on_exit()
+                self._cleanup_session_copies()
                 if self.store.history_enabled:
                     self.renderer.render_resume_hint(self.meta.session_id)
                 else:
@@ -3004,7 +3296,15 @@ def run_tui(
             else list(router.chat_config().get("supervisors") or ["sonnet", "neon-medium"])
         )
         renderer.render_banner(
-            driver_label=_driver_display(meta.driver, boot.candidate if boot else None),
+            driver_label=_driver_display(meta.driver, boot.candidate if boot else None)
+            + (
+                f" · {level} effort"
+                if (level := effort_label(
+                    meta.driver,
+                    meta.effort or str(router.chat_config().get("effort") or DEFAULT_EFFORT),
+                ))
+                else ""
+            ),
             config_path=str(router.path),
             cwd=ws,
             permissions=meta.permissions,
@@ -3112,6 +3412,7 @@ def run_headless_prompt(
             set_active_secret_registry(prev_secrets)
             sess._flush_chat_ledger()
             sess._cleanup_worktree_on_exit()
+            sess._cleanup_session_copies()
         if structured:
             reply_text = ""
             if sess.history and sess.history[-1].get("role") == "assistant":

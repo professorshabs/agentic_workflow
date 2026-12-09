@@ -154,6 +154,18 @@ def test_record_approval_binds_the_current_hash(tmp_path):
     assert saved["artifact"] == "plan.md" and saved["sha256"] == meta.sha256
 
 
+def test_record_approval_names_the_approved_file_and_the_copy(tmp_path):
+    folder = tmp_path / ".atlas" / "artifacts"
+    store = ArtifactStore(folder, root=tmp_path)
+    meta = store.write_artifact("plan.md", "# P\n", summary="Plan")
+    record = store.record_approval("plan.md", file="PLAN.md")
+    assert record["file"] == "PLAN.md"
+    assert record["copy"] == ".atlas/artifacts/plan.md"
+    assert record["sha256"] == meta.sha256
+    # Without a separate file, the approval is for the copy itself.
+    assert store.record_approval("plan.md")["file"] == ".atlas/artifacts/plan.md"
+
+
 @pytest.mark.parametrize(
     "name", ["../x.md", "a/b.md", "..md", ".hidden.md", "", "x" * 90, "pl an.md", "C:\\x.md"]
 )

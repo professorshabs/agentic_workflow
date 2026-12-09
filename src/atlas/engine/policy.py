@@ -225,14 +225,34 @@ def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -
             homes.append(resolved_home)
     except OSError:
         pass
+    workspaces: list[str] = []
+    if workspace_root is not None:
+        workspaces.append(os.path.normpath(str(workspace_root)))
+        try:
+            resolved_ws = str(workspace_root.resolve())
+            if resolved_ws not in workspaces:
+                workspaces.append(resolved_ws)
+        except OSError:
+            pass
+
+    def inside(path: str, root: str) -> bool:
+        return path == root or path.startswith(root.rstrip("/") + "/")
+
     for cand in candidates:
-        if any(cand == p or cand.startswith(p + "/") for p in _SENSITIVE_ABSOLUTE):
+        if any(inside(cand, p) for p in _SENSITIVE_ABSOLUTE):
             return True
+        in_workspace = any(inside(cand, ws) for ws in workspaces)
         for home_s in homes:
             for sub in _SENSITIVE_SUBPATHS:
                 target = os.path.normpath(f"{home_s}/{sub}")
-                if cand == target or cand.startswith(target + "/"):
-                    return True
+                if not inside(cand, target):
+                    continue
+                # Claude Code's copy of the folder and session worktrees live under
+                # ~/.atlas/sessions/: inside such a workspace, paths (and bare words such as
+                # `npm`, resolved against it) are project files, not credentials.
+                if in_workspace and any(inside(ws, target) for ws in workspaces):
+                    continue
+                return True
     return False
 
 

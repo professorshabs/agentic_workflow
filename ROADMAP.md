@@ -11,12 +11,17 @@ It includes:
   - diff-approved edits;
   - session approvals for commands (per program, or all commands; high-risk ones still ask);
   - session resume;
-  - interrupts (`Esc` / `Ctrl+C`).
+  - interrupts (`Esc` / `Ctrl+C`);
+  - replies, tool calls and subagents streamed live from every chat model;
+  - a checkpoint before every turn (`/rewind <n> --files` restores the files) and optional session worktrees (`atlas --worktree`, `/worktree apply`);
+  - effort levels (`/effort`, `medium` by default; Claude Code `--effort`, the agy model variant), shown next to the model, and the time each turn took;
+  - turn limits that follow activity: 15 minutes without output or 2 hours in all, and a stopped or failed turn keeps its work.
+- **Trusted folders** (`/trust`): Claude Code and `agy` work in your folder directly, with the session's permissions (in `ask`, Claude shows each edit as an approval card); an untrusted folder gets a per-turn copy that is deleted afterwards. The folder is shown first in the bar under the prompt.
 - **Acting, not handing work back**: Gemma and OpenRouter models are sent back once if they stop to ask you to run something, or claim a change no tool made.
 - **Escalation** from the local model: read-only supervisors (any mix of Claude Code and `agy` models, merged by Neon Medium), then a hand-off in a scratch copy, then OpenRouter only with your yes.
 - **`/supervise`**: the supervisors review your last question and answer in parallel and write a better answer (merged by Sonnet by default), which becomes the latest reply. It takes a focus (`/supervise opus "check the edge cases"`); with no answer yet, the chat model answers first. `--whole-session` reviews every answer until `/supervise off`. Each supervisor works in its own copy: it may edit, run approved commands and read approved web pages, and its changes are offered as a diff.
 - **Access for every model**: Claude Code chat models run commands and read the web with live approvals (`--permission-prompt-tool`); `agy` gets the session approvals as settings (`/permissions allow …`); Gemma reads web pages with `web_fetch`; `/add-dir` adds folders every model can reach.
-- **The plan flow**: requirements → `PLAN.md` → supervisor review → one revision → build with a picked model. An empty folder offers it on the first message.
+- **The plan flow**: requirements, grounded in the EE playbooks and the chat skills that fit → `PLAN.md` (with Practices and a Check command) in the folder Atlas started in → supervisor review → one revision → `b` build / `r` revise / `c` not now → build with a picked model, by default in a sandbox that is applied to your folder only after the plan's check passes (`/sandbox` for a build that didn't pass). An empty folder offers it on the first message.
 - **Local model start-up** (LM Studio first, then Ollama) that asks before unloading anything it didn't load.
 - **Knowledge search** (Qdrant, the Obsidian brain), searched before every chat answer (`knowledge.auto_context: always`), chat skills, and the document-to-skill generator (`atlas generate-skill`).
 - **`atlas verify`** for Python and Node projects, with no model calls.
@@ -26,15 +31,18 @@ It includes:
 ## Next
 
 - [ ] Use it on real repositories and empty-folder builds, and tune the escalation thresholds and the plan prompts from what happens (supervisor review quality, how often the build needs a hand-off).
-- [ ] Stream replies from Claude Code and `agy` chat models (they arrive whole today).
 - [ ] Add verification for more stacks when real projects need it (Go, TypeScript, dbt).
 - [ ] Decide whether `atlas` gets a `lungisi` command name.
 - [ ] Make `agy` supervisors truly read-only: `agy` says `--mode plan` has no effect while `--disable-slash-commands` is set (Atlas passes both). Google documents that plan mode adds a `/plan` prefix to prompts, which that flag probably cancels; enforce read-only with permission deny rules instead ([plan §6.3](docs/HARNESS_FULL_POWER_PLAN.md)). Needs a live `agy` test.
 - [ ] Check the token ledger for resumed Claude Code turns. Anthropic documents that `claude -p --resume` reports the conversation's running total, so adding each turn's `modelUsage` may count earlier turns again. Run three resumed turns and compare the envelopes; store per-turn differences if the totals are cumulative ([plan §6.2](docs/HARNESS_FULL_POWER_PLAN.md)).
 - [ ] Measure search-first on real questions: relevance of the excerpts, and the extra second per question for the Qdrant embedding.
 - [ ] Check Phase 2 access live on the Mac: a Claude chat turn and a full-access `/supervise` with the approval cards, agy `--settings` rules and skipped-action reports, Gemma's `web_fetch` on real tasks. The list is in [docs/SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md#not-checked-on-the-mac-yet).
-- [ ] Harness quick wins 18 and 16: no orphaned `claude` / `agy` processes after Esc or a crash, and a fresh session when `--resume` finds none. Design note [docs/HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md) awaits approval.
-- [ ] Give each harness its full power (Atlas MCP server, Claude live session, `agy acp` driver, worktrees and checkpoints, usage limits): [docs/HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md). Its §6 (research, 2026-12-05) keeps the plan with five amendments and sets the order: measure, ten quick fixes, then checkpoints, an in-process MCP server, the Claude live session, the `agy acp` driver and snapshot worktrees. Each step needs its own design note.
+- [ ] Check the Dec 7–8 work live on the Mac with the real `claude` and `agy`: the Read deny rules and edit approval cards in a trusted folder, agy in a trusted folder in `auto-edit`, a sandbox `/plan` build with a real model and a real `## Check`, `--effort` and the agy variants, and the turn limits on a long build. The manual steps are in [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md).
+- [ ] Tune `chat.plan_skill_min_score` (0.6) on real `/plan` requests with Gemini embeddings: which skills it picks and which it misses.
+- [ ] Decide where checkpoints live: today they are refs under `refs/atlas/` in your own repository (capped at 20 per session); a shadow repository under `~/.atlas` would keep user repositories clean.
+- [ ] Resume a worktree session after a restart (today `atlas -c` reattaches a plan sandbox but not a worktree).
+- [ ] Decide whether `usage/ledger.jsonl` and the folder's `.atlas/` (artifacts, plan approvals) move under `~/.atlas`, so a working folder keeps only what you asked for.
+- [ ] The rest of the full-power plan: the Claude live session (one `claude -p --input-format stream-json` process per session), a long-lived `agy acp` chat driver, the Phase 0 measurements and usage limits: [docs/HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) §11. Streaming, checkpoints, worktrees, the localhost MCP server, process groups and the `--resume` fallback are done. Each remaining step needs its own design note.
 - [ ] Publish the skills. Today `skills.sources` reads `~/Documents/skills` on this Mac, and several skills there are links into `~/Documents/brain/_backend/skills` and `~/.gemini/config/plugins`, so another computer has none of them. Move them to a GitHub repository that installs with one command, as a Claude Code / `agy` plugin or an npm package, pin a version, and point `skills.sources` at the installed folder. Needs a design note first (where the plugin installs, how Atlas finds it, how updates work).
 
 ## Later

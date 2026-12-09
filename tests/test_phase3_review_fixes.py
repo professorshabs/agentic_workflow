@@ -327,3 +327,56 @@ async def test_parallel_approval_prompts_are_asked_one_at_a_time(tmp_path):
     )
     assert answers == ["no", "no"]
     assert peak == 1
+
+
+# ---------------------------------------------------------------------------
+# Policy rail: Claude Code's copy of the folder lives under ~/.atlas/sessions/
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["node --version", "npm --version", "npm test -- --run", "ls -la", "shasum -a 256 PLAN.md",
+     "cat src/main.js"],
+)
+def test_commands_inside_a_workspace_under_dot_atlas_are_not_credential_access(command):
+    from atlas.engine.policy import PolicyRailSecurityAnalyzer
+
+    home = Path("/Users/p")
+    ws = home / ".atlas" / "sessions" / "b617" / "harness-workspaces" / "opus"
+    verdict = PolicyRailSecurityAnalyzer(home=home).analyze(
+        "run_command", {"command": command}, workspace_root=ws
+    )
+    assert not verdict.hard_deny, verdict.reasons
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cat ~/.atlas/.env", "cat ../../../../.atlas/config.yaml", "cat ../../transcript.jsonl",
+     "cat ~/.ssh/id_rsa", "ls ~/.claude"],
+)
+def test_credential_locations_outside_that_workspace_stay_denied(command):
+    from atlas.engine.policy import PolicyRailSecurityAnalyzer
+
+    home = Path("/Users/p")
+    ws = home / ".atlas" / "sessions" / "b617" / "harness-workspaces" / "opus"
+    verdict = PolicyRailSecurityAnalyzer(home=home).analyze(
+        "run_command", {"command": command}, workspace_root=ws
+    )
+    assert verdict.hard_deny and verdict.rule_id == "sensitive-path"
+
+
+def test_workspace_at_home_still_protects_credential_folders_inside_it():
+    from atlas.engine.policy import PolicyRailSecurityAnalyzer
+
+    home = Path("/Users/p")
+    analyzer = PolicyRailSecurityAnalyzer(home=home)
+    for command in ("cat .ssh/id_rsa", "ls .atlas/sessions"):
+        verdict = analyzer.analyze("run_command", {"command": command}, workspace_root=home)
+        assert verdict.hard_deny, command
+    read = analyzer.analyze(
+        "read_file",
+        {"path": "app.py"},
+        workspace_root=home / ".atlas" / "sessions" / "s1" / "worktree",
+    )
+    assert not read.hard_deny  # files in a session worktree are the project's, not secrets

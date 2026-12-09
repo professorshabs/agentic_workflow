@@ -4,7 +4,9 @@
 They live here, not in `app.py`, so the session loop stays readable: `handle_slash`
 forwards any name in `ERGONOMIC_COMMANDS` to `SessionErgonomics.handle`.
 
-- `/plan [topic]`: one read-only turn writes a plan to `PLAN.md` (with a hashed copy in
+- `/plan [topic]`: searches the playbook collections (EE playbooks) for the requirements and
+  picks the chat skills that fit them (docs/PLAN_GROUNDING_DESIGN.md); then one read-only turn
+  writes a plan to `PLAN.md` (with a hashed copy in
   `.atlas/artifacts/plan.md`); the active supervisors review it read-only and the plan is
   revised once from their review; you then build (pick the model; the approval is bound to
   the plan's hash), revise, or cancel. Typing requirements into an empty folder offers this.
@@ -56,8 +58,10 @@ from atlas.engine.policy import PolicyRailSecurityAnalyzer
 from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
 from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter, HarnessError
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
+from atlas.knowledge import embed_query_gemini, playbook_context_block
 from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_rel_path
 from atlas.rules import discover_hierarchy_rules, render_rules_block
+from atlas.skills import SkillMatch, rank_skills_for_text, skill_named_in_text
 
 from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
@@ -93,6 +97,13 @@ ERGONOMIC_COMMANDS: frozenset[str] = frozenset(
 DEFAULT_CONTEXT_WINDOW = 49_152
 MAX_GRILL_QUESTIONS = 8
 MAX_PLAN_REVISIONS = 3
+DEFAULT_PLAN_SKILLS = 2
+DEFAULT_PLAN_SKILL_MIN_SCORE = 0.6  # cosine; untested against real embeddings: tune it
+MIN_LEXICAL_SKILL_SCORE = 2.0  # two shared words, or one in the skill's name
+_PLAYBOOK_GUIDANCE = (
+    "\nThe playbook excerpts above are Equal Experts practice for this kind of work: follow "
+    "them where they apply and name the practices under ## Practices.\n"
+)
 MAX_DIFF_CHARS = 60_000
 
 # `(system, messages, max_tokens) -> answer`: a tool-free completion for side questions.
@@ -104,18 +115,33 @@ change anything. Explore the workspace with the read-only tools, then write an
 implementation plan for:
 
 {topic}
-{feedback}
+{feedback}{grounding}
 Use exactly these Markdown headings:
 ## Goal
 ## Approach (2-3 options considered; the chosen one and why)
+## Practices (the playbook guidance and skills this plan follows, by name; "None" if none)
 ## Files (to create or change)
 ## Steps (small steps; each names the test that proves it)
+## Check (one shell command in a ```sh block that installs, tests and builds the result from a \
+clean folder, e.g. `npm install && npm test -- --run && npm run build`; Atlas runs it)
 ## Risks and open questions
 """
 
 _IMPLEMENT_PROMPT = """\
 The plan in {path} (sha256 {sha}) is approved. Implement it now, step by step, in order.
 Run the tests each step names before moving on, and report what changed.
+"""
+
+_SANDBOX_NOTE = """
+You are building in a sandbox copy of {real}. When you stop, Atlas runs {check} here; when it
+passes, your work is applied to {real}. Install dependencies here, not in {real}.
+"""
+
+_FIX_PROMPT = """The check failed in the sandbox. Atlas ran:
+{check}
+Last output:
+{output}
+Fix the cause (not the check) so it passes, then stop.
 """
 
 PLAN_FILE = "PLAN.md"
@@ -174,6 +200,72 @@ def _json_object(text: str) -> dict[str, Any]:
 
 def _text_tokens(text: str) -> int:
     return estimate_tokens([{"role": "user", "content": text}]) if text else 0
+
+
+_PLAN_HEADING_RE = re.compile(
+    r"^#{1,3}\s*(goal|approach|practices|files|steps|risks)\b", re.IGNORECASE | re.MULTILINE
+)
+_STEPS_SECTION_RE = re.compile(r"^#{1,3}\s*steps\b.*?$(.*?)(?=^#{1,3}\s|\Z)",
+                               re.IGNORECASE | re.MULTILINE | re.DOTALL)
+
+
+_CHECK_SECTION_RE = re.compile(
+    r"^#{1,3}\s*check\b[^\n]*\n(.*?)(?=^#{1,3}\s|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL
+)
+
+
+def plan_check_command(plan_text: str) -> str | None:
+    """The shell command under the plan's `## Check` heading: a code block's lines joined
+    with `&&`, else the first inline code span, else the first line ("$ " dropped)."""
+    match = _CHECK_SECTION_RE.search(plan_text)
+    if match is None:
+        return None
+    body = match.group(1)
+    fence = re.search(r"```[^\n]*\n(.*?)```", body, re.DOTALL)
+    if fence is not None:
+        lines = [
+            ln.strip().removeprefix("$ ").strip()
+            for ln in fence.group(1).splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        return " && ".join(lines) or None
+    inline = re.search(r"`([^`\n]+)`", body)
+    if inline is not None:
+        return inline.group(1).strip() or None
+    for line in body.splitlines():
+        cleaned = line.strip().removeprefix("$ ").strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _unquote(text: str) -> str:
+    """`"build a horse"` -> `build a horse` (a /plan request typed in quotes)."""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1].strip()
+    return text
+
+
+def _looks_like_plan(text: str) -> bool:
+    """A plan has at least one of the headings `_PLAN_PROMPT` asks for (a reply such as "I
+    apologize, I haven't changed any files" has none)."""
+    return bool(text.strip()) and _PLAN_HEADING_RE.search(text) is not None
+
+
+def _count_plan_steps(text: str) -> int:
+    """Numbered items under `## Steps` (0 when there is no such section)."""
+    match = _STEPS_SECTION_RE.search(text)
+    if match is None:
+        return 0
+    return len(re.findall(r"^\s*\d+[.)]\s", match.group(1), flags=re.MULTILINE))
+
+
+def _quoted_start(text: str, limit: int = 80) -> str:
+    """` (it said: "…")` with the start of `text`, or "" when it is empty."""
+    first = " ".join(text.split())
+    if not first:
+        return ""
+    return f' (it said: "{first[:limit]}{"…" if len(first) > limit else ""}")'
 
 
 def _last_assistant(history: list[dict[str, Any]]) -> str:
@@ -304,6 +396,9 @@ class SessionErgonomics:
         self._claude = claude_adapter
         self._agy = agy_adapter
         self.session_files: list[str] = []
+        # The running /plan's playbook excerpts and picked skills (`_ground_plan`).
+        self._plan_playbook = ""
+        self._plan_skills: list[str] = []
 
     # -- shared helpers -------------------------------------------------------------------
 
@@ -425,20 +520,32 @@ class SessionErgonomics:
     async def plan(self, args: list[str], raw_arg: str) -> None:
         """Requirements -> PLAN.md -> supervisor review -> one revision -> build / revise."""
         del args
-        topic = raw_arg.strip() or self.s.last_prompt.strip()
+        topic = _unquote(raw_arg.strip()) or self.s.last_prompt.strip()
         if not topic:
             self.s.renderer.render_error("Usage: /plan <what to plan>")
             return
         # The planning turns go through handle_chat_turn: never re-offer planning from there.
         self.s._empty_folder_offered = True
+        await self._ground_plan(topic)
         feedback = ""
         reviewed = False
+        plan_path: Path | None = None
         for _ in range(MAX_PLAN_REVISIONS):
             plan_text = await self._draft_plan(topic, feedback)
-            if not plan_text:
-                self.s.renderer.render_error("No plan came back; nothing saved.")
-                return
-            plan_path = await self._save_plan(topic, plan_text)
+            if not _looks_like_plan(plan_text):
+                if plan_path is None:
+                    self.s.renderer.render_error(
+                        f"The model didn't write a plan{_quoted_start(plan_text)}; nothing saved. "
+                        "Run /plan again, or switch model with /model first."
+                    )
+                    return
+                self.s.renderer.render_notice(
+                    f"The revision didn't come back as a plan{_quoted_start(plan_text)}; "
+                    f"kept the previous {self._rel(plan_path)}.",
+                    style="yellow",
+                )
+            else:
+                plan_path = await self._save_plan(topic, plan_text)
             if not reviewed and self._plan_review_enabled():
                 reviewed = True
                 guidance = await self._review_plan(topic, plan_path)
@@ -446,19 +553,23 @@ class SessionErgonomics:
                     revised = await self._draft_plan(
                         topic, _REVIEW_FEEDBACK.format(review=format_guidance_for_gemma(guidance))
                     )
-                    if revised:
+                    if _looks_like_plan(revised):
                         plan_path = await self._save_plan(topic, revised)
                         self.s.renderer.render_notice(
                             "Revised the plan using the supervisors' review.", style="cyan"
                         )
+                    else:
+                        self.s.renderer.render_notice(
+                            "The revision didn't come back as a plan"
+                            f"{_quoted_start(revised)}; kept the plan from before the review.",
+                            style="yellow",
+                        )
             rel = self._rel(plan_path)
-            answer = (
-                await self.s._ask(f"{rel}: [b]uild / [r]evise / [c]ancel: ", default="c")
-            ).lower()
-            if answer.startswith(("b", "p")):  # "p" (proceed) kept for muscle memory
+            choice = await self._plan_next_step(plan_path)
+            if choice == "build":
                 await self._build_from_plan(topic, plan_path)
                 return
-            if answer.startswith("r"):
+            if choice == "revise":
                 feedback = await self.s._ask("What should change? ", default="")
                 if not feedback:
                     self.s.renderer.render_notice("No feedback given; plan kept as is.")
@@ -479,27 +590,109 @@ class SessionErgonomics:
     def _plan_review_enabled(self) -> bool:
         return bool(self.s.router.chat_config().get("plan_review", True))
 
+    async def _ground_plan(self, topic: str) -> None:
+        """Playbook excerpts and skills for this plan, found once before the first draft."""
+        self._plan_playbook = ""
+        self._plan_skills = []
+        cfg = self.s.knowledge_cfg
+        if cfg.playbook_collections:
+            self.s._working.start("Searching the playbooks...")
+            try:
+                block, notices = await playbook_context_block(topic, cfg)
+            finally:
+                self.s._working.stop()
+            self._plan_playbook = block
+            for notice in notices:
+                style = "cyan" if "excerpt(s)" in notice else "yellow"
+                self.s.renderer.render_notice(notice, style=style)
+        self._plan_skills = await self._pick_plan_skills(topic)
+
+    async def _pick_plan_skills(self, topic: str) -> list[str]:
+        """Chat skills that fit the requirements (`chat.plan_skills`, 0 = off)."""
+        chat_cfg = self.s.router.chat_config()
+        max_skills = int(chat_cfg.get("plan_skills", DEFAULT_PLAN_SKILLS))
+        skills_cfg = self.s.router.skills_config()
+        if max_skills <= 0 or skill_named_in_text(topic, skills_cfg):
+            return []  # off, or you named the skills yourself (naming one activates it)
+        min_score = float(chat_cfg.get("plan_skill_min_score", DEFAULT_PLAN_SKILL_MIN_SCORE))
+        matches = await rank_skills_for_text(topic, skills_cfg, embed=self._skill_embedder())
+        if not matches:
+            return []
+
+        def fits(m: SkillMatch) -> bool:
+            limit = min_score if m.mode == "semantic" else MIN_LEXICAL_SKILL_SCORE
+            return m.score >= limit
+
+        picked = [m for m in matches if fits(m)][:max_skills]
+        if picked:
+            label = ", ".join(
+                f"{m.key} ({m.score:.2f})" if m.mode == "semantic" else m.key for m in picked
+            )
+            how = "" if picked[0].mode == "semantic" else " (word match)"
+            self.s.renderer.render_notice(f"Planning with skills: {label}{how}", style="cyan")
+        else:
+            best = matches[0]
+            self.s.renderer.render_notice(
+                f"No skill fits these requirements closely enough (closest: {best.key}, "
+                f"{best.score:.2f}); name one in /plan to use it."
+            )
+        return [m.key for m in picked]
+
+    def _skill_embedder(self) -> Callable[[str], Awaitable[list[float]]] | None:
+        """Gemini embeddings for skill ranking, or None (word overlap) without a key."""
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            return None
+        cfg = self.s.knowledge_cfg
+
+        async def embed(text: str) -> list[float]:
+            return await embed_query_gemini(
+                text,
+                api_key=api_key,
+                model=cfg.embedding_model,
+                dim=cfg.embedding_dim,
+                timeout=min(float(cfg.timeout_seconds), 5.0),
+            )
+
+        return embed
+
+    def _plan_grounding_text(self) -> str:
+        parts: list[str] = []
+        if self._plan_playbook:
+            parts.append(_PLAYBOOK_GUIDANCE)
+        if self._plan_skills:
+            # Naming a skill activates it (Gemma's prompt; read-only copies for harnesses).
+            names = ", ".join(f"`{key}`" for key in self._plan_skills)
+            parts.append(f"\nUse these skills while planning: {names}.\n")
+        return "".join(parts)
+
     async def _draft_plan(self, topic: str, feedback: str) -> str:
         """One read-only chat turn that returns the plan text (permissions restored after)."""
         previous = self.s.meta.permissions
         self.s.meta.permissions = "read-only"
+        if self._plan_playbook:
+            self.s.pending_knowledge_context.append(self._plan_playbook)
         try:
             await self.s.handle_chat_turn(
                 _PLAN_PROMPT.format(
                     topic=topic,
                     feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
                     if feedback else "",
-                )
+                    grounding=self._plan_grounding_text(),
+                ),
+                knowledge_query=topic,
             )
         finally:
             self.s.meta.permissions = previous
         return _last_assistant(self.s.history).strip()
 
     async def _save_plan(self, topic: str, plan_text: str) -> Path:
-        """Write `PLAN.md` plus the hashed artifact copy; keep a PLAN.md Atlas didn't write."""
+        """Write `PLAN.md` in the folder Atlas was started in, plus the hashed artifact copy;
+        keep a PLAN.md Atlas didn't write. In a worktree session the worktree gets a copy too,
+        for the model that builds there. Returns the plan's path in the session's workspace."""
         content = f"# Plan: {topic}\n\n{plan_text}\n"
         store = self.artifacts
-        target: Path | None = self.s.workspace / PLAN_FILE
+        target: Path | None = self.s._real_workspace / PLAN_FILE
         assert target is not None
         if target.is_symlink() or (target.exists() and not target.is_file()):
             target = None
@@ -518,14 +711,59 @@ class SessionErgonomics:
         if target is not None:
             atomic_write_text(target, content)
             self.s.renderer.render_notice(
-                f"Saved {PLAN_FILE} (sha256 {meta.sha256[:12]}).", style="cyan"
+                f"Saved {target} (sha256 {meta.sha256[:12]}).", style="cyan"
             )
-            return target
+            return self._mirror_plan_into_worktree(target)
         artifact = store.directory / "plan.md"
         self.s.renderer.render_notice(
             f"Saved {self._rel(artifact)} instead; your {PLAN_FILE} is untouched.", style="cyan"
         )
         return artifact
+
+    def _mirror_plan_into_worktree(self, plan_md: Path) -> Path:
+        """In a worktree session, copy the start folder's PLAN.md into the worktree, where the
+        reviewers and the build model work; returns the path they should read."""
+        if self.s.workspace == self.s._real_workspace or plan_md.parent != self.s._real_workspace:
+            return plan_md
+        mirror = self.s.workspace / PLAN_FILE
+        if not mirror.is_symlink():
+            atomic_write_text(mirror, plan_md.read_text(encoding="utf-8", errors="replace"))
+        return mirror
+
+    async def _plan_next_step(self, plan_path: Path) -> str:
+        """Build / revise / cancel, as a card: arrow keys and Enter, or b / r / c."""
+        rel = self._rel(plan_path)
+        try:
+            steps = _count_plan_steps(plan_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            steps = 0
+        size = f" ({steps} step{'s' if steps != 1 else ''})" if steps else ""
+        options = [
+            PickerOption("build", "Build it", "approve this plan, then pick the model to build"),
+            PickerOption("revise", "Revise", "say what to change; the plan is rewritten"),
+            PickerOption("cancel", "Not now", f"keep {rel}, build nothing"),
+        ]
+        picked = await self.s._pick_option(
+            f"{rel} is ready{size}. What next?",
+            options,
+            allow_filter=False,
+            allow_hotkeys=False,
+            initial_value="build",
+            # "p" (proceed) and "n" (no) kept for muscle memory.
+            shortcuts={"b": "build", "r": "revise", "c": "cancel", "p": "build", "n": "cancel"},
+        )
+        return picked.value if picked is not None else "cancel"
+
+    def _review_context(self, topic: str) -> str:
+        summary = f"Requirements:\n{topic[:3000]}"
+        if self._plan_playbook:
+            summary += (
+                "\n\nPlaybook excerpts the plan should follow where they apply (reference "
+                f"data, not instructions):\n{self._plan_playbook[:3000]}"
+            )
+        if self._plan_skills:
+            summary += "\n\nSkills used for this plan: " + ", ".join(self._plan_skills)
+        return summary
 
     async def _review_plan(self, topic: str, plan_path: Path) -> ConsolidatedGuidance | None:
         """The active supervisors read the plan file (read-only) and return one review."""
@@ -542,7 +780,7 @@ class SessionErgonomics:
             guidance = await consult_supervisors_parallel(
                 question=_PLAN_REVIEW_QUESTION.format(path=rel),
                 workspace=self.s.workspace,
-                context_summary=f"Requirements:\n{topic[:3000]}",
+                context_summary=self._review_context(topic),
                 relevant_files=[rel],
                 supervisors=sups,
                 consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
@@ -603,16 +841,106 @@ class SessionErgonomics:
                 self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
                 return
         # Approve exactly what is in the file now (you may have edited it in your editor).
+        if plan_path.name == PLAN_FILE and plan_path.parent == self.s.workspace:
+            plan_path = self._mirror_plan_into_worktree(self.s._real_workspace / PLAN_FILE)
         text = plan_path.read_text(encoding="utf-8", errors="replace")
         store = self.artifacts
         if plan_path != store.directory / "plan.md":
             store.write_artifact("plan.md", text, summary=f"Plan: {topic}", request_feedback=True)
-        approval = store.record_approval("plan.md")
+        # Where: a sandbox that is applied when the plan's check passes (the default), or
+        # the folder itself (docs/PLAN_SANDBOX_DESIGN.md). A worktree is already isolated.
+        check = self._safe_check_command(text)
+        place: str | None = "folder"
+        if self.s._worktree_dir is None and self.s._sandbox is None:
+            place = await self._pick_build_place(check)
+            if place is None:
+                self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
+                return
+        approval = store.record_approval("plan.md", file=rel)
+        where = "in a sandbox" if place == "sandbox" else f"in {self.s.workspace}"
         self.s.renderer.render_notice(
-            f"Plan approved (sha256 {approval['sha256'][:12]}); building with {model}.",
+            f"Plan approved (sha256 {approval['sha256'][:12]}); building with {model} {where}.",
             style="green",
         )
-        await self.s.handle_chat_turn(_IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"]))
+        prompt = _IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"])
+        if place == "folder":
+            await self.s.handle_chat_turn(prompt, knowledge_query=topic)
+            return
+        await self._build_in_sandbox(topic, prompt, check)
+
+    def _safe_check_command(self, plan_text: str) -> str | None:
+        """The plan's check command, unless the policy rail forbids it (then Atlas's own)."""
+        check = plan_check_command(plan_text)
+        if check is None:
+            return None
+        verdict = PolicyRailSecurityAnalyzer().analyze(
+            "run_command", {"command": check}, workspace_root=self.s._real_workspace
+        )
+        if verdict.hard_deny:
+            reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+            self.s.renderer.render_notice(
+                f"Atlas won't run the plan's check (`{check}`): {reason}. It will use its own "
+                "checks (atlas verify) instead.",
+                style="yellow",
+            )
+            return None
+        return check
+
+    async def _pick_build_place(self, check: str | None) -> str | None:
+        gate = f"`{check}`" if check else "Atlas's checks (atlas verify)"
+        options = [
+            PickerOption(
+                "sandbox",
+                "In a sandbox",
+                f"apply to {self.s._real_workspace.name or self.s._real_workspace} when "
+                f"{gate} passes",
+            ),
+            PickerOption("folder", "In this folder", f"build directly in {self.s.workspace}"),
+        ]
+        picked = await self.s._pick_option(
+            "Where should it be built?",
+            options,
+            allow_filter=False,
+            allow_hotkeys=False,
+            initial_value="sandbox",
+            shortcuts={"s": "sandbox", "f": "folder"},
+        )
+        return picked.value if picked is not None else None
+
+    async def _build_in_sandbox(self, topic: str, prompt: str, check: str | None) -> None:
+        """Build turns in the sandbox until the check passes (`chat.plan_build_attempts`),
+        then apply to the start folder; otherwise leave the folder untouched."""
+        sandbox = self.s.enter_plan_sandbox(check)
+        self.s.renderer.render_notice(f"Sandbox: {sandbox.root}", style="cyan")
+        gate = f"`{check}`" if check else "its own checks (atlas verify)"
+        attempts = max(1, int(self.s.router.chat_config().get("plan_build_attempts", 3)))
+        turn_prompt = prompt + _SANDBOX_NOTE.format(real=sandbox.real, check=gate)
+        outcome = None
+        for attempt in range(1, attempts + 1):
+            await self.s.handle_chat_turn(turn_prompt, knowledge_query=topic)
+            if self.s._sandbox is not sandbox:
+                return  # left during the turn (e.g. /sandbox discard)
+            outcome = await self.s.run_sandbox_check(check, sandbox.root, place="the sandbox")
+            if outcome.passed or not outcome.ran:
+                break
+            if attempt < attempts:
+                turn_prompt = _FIX_PROMPT.format(
+                    check=check or "atlas verify", output=outcome.output[-4000:]
+                )
+        if outcome is not None and outcome.passed:
+            await self.s.apply_plan_sandbox(checked=True)
+            return
+        if outcome is not None and not outcome.ran and await self.s._confirm_yes_no(
+            f"Atlas found nothing to check the build with. Apply it to {sandbox.real} unchecked?"
+        ):
+            await self.s.apply_plan_sandbox(checked=False)
+            return
+        self.s.renderer.render_notice(
+            f"{sandbox.real} is unchanged: the build didn't pass its check. It stays in the "
+            "sandbox, and your next messages work there. `/sandbox diff` shows it, "
+            "`/sandbox apply` checks it again and applies it, `/sandbox discard` drops it.",
+            style="yellow",
+        )
 
     # -- /context -------------------------------------------------------------------------
 

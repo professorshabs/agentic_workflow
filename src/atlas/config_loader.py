@@ -145,6 +145,32 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
     plan_review = chat.get("plan_review")
     if plan_review is not None and not isinstance(plan_review, bool):
         raise ValueError("chat.plan_review must be true or false")
+    effort = chat.get("effort")
+    if effort is not None and effort not in ("low", "medium", "high", "xhigh", "max"):
+        raise ValueError("chat.effort must be one of low, medium, high, xhigh, max")
+    attempts = chat.get("plan_build_attempts")
+    if attempts is not None and (
+        isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1
+    ):
+        raise ValueError("chat.plan_build_attempts must be an integer >= 1")
+    for minutes_key in ("turn_timeout_minutes", "turn_idle_minutes", "plan_check_minutes"):
+        minutes = chat.get(minutes_key)
+        if minutes is not None and (
+            isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0
+        ):
+            raise ValueError(f"chat.{minutes_key} must be a number of minutes > 0")
+    plan_skills = chat.get("plan_skills")
+    if plan_skills is not None and (
+        isinstance(plan_skills, bool) or not isinstance(plan_skills, int) or plan_skills < 0
+    ):
+        raise ValueError("chat.plan_skills must be an integer >= 0 (0 = don't pick skills)")
+    min_score = chat.get("plan_skill_min_score")
+    if min_score is not None and (
+        isinstance(min_score, bool)
+        or not isinstance(min_score, (int, float))
+        or not 0 <= float(min_score) <= 1
+    ):
+        raise ValueError("chat.plan_skill_min_score must be a number from 0 to 1")
     merger = chat.get("review_merger")
     if merger is not None and (not isinstance(merger, str) or not merger.strip()):
         raise ValueError(
@@ -255,6 +281,12 @@ def _validate_knowledge_config(knowledge: Any) -> None:
         not isinstance(cols, list) or not all(isinstance(c, str) and c.strip() for c in cols)
     ):
         raise ValueError("knowledge.qdrant_collections must be a list of non-empty strings")
+    playbooks = knowledge.get("playbook_collections")
+    if playbooks is not None and (
+        not isinstance(playbooks, list)
+        or not all(isinstance(c, str) and c.strip() for c in playbooks)
+    ):
+        raise ValueError("knowledge.playbook_collections must be a list of non-empty strings")
     for int_key in ("embedding_dim", "max_results"):
         ival = knowledge.get(int_key)
         if ival is not None and (isinstance(ival, bool) or not isinstance(ival, int) or ival < 1):

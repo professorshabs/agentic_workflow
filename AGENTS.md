@@ -8,7 +8,9 @@
 Atlas is a terminal coding agent: it works in any folder through the model harnesses (local
 Gemma 4, Claude Code, `agy`, OpenRouter on request), with supervisors (read-only for guidance
 and plan review; each in its own copy under `/supervise`) and a plan -> review -> build flow
-for new projects. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
+for new projects. Claude Code and `agy` chat models work in the user's folder once it is
+trusted (`/trust`) and in a per-turn copy otherwise; `/plan` builds in a sandbox and applies
+the result only after the plan's check passes. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
 The spec-to-app pipeline was removed on 2026-12-03; older plans in `docs/` are history.
 
 ## Standing rules from the owner
@@ -67,6 +69,11 @@ Install the hooks once per clone: `pre-commit install --hook-type pre-commit --h
 - **Tests never call the real harnesses.** Stub `consult_supervisors_parallel`, the chat
   drivers, `run_scratch_handoff` and `discover_available_harness_models` (it runs
   `agy models`); see `tests/test_plan_review_build.py`.
+- **Tests never touch the owner's own files.** `tests/conftest.py` strips credential
+  variables, stubs `atlas.cli._checkout_dotenv_path` (the checkout's real `.env` is never
+  loaded) and points `ATLAS_TRUST_FILE` at a temp file (the real
+  `~/.atlas/trusted-folders.json` is never read or changed). New user-level state gets an
+  environment override and an autouse fixture in the same way.
 - **Real CLI and live tests are opt-in:**
   - `ATLAS_CLAUDE_CONTRACT=1 pytest tests/test_harness_cli_contracts.py -k real_claude`: the
     installed `claude` against a mock Anthropic API in a throwaway HOME (never the owner's login).

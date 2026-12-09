@@ -99,7 +99,9 @@ Things to try:
 - Ask for something that needs a command, e.g. "clone https://github.com/… and copy its skill folder here". Expect a `run_command` approval, not a request to run it yourself.
 - Session approvals: ask for something that runs `ls`, and at the approval choose **Allow `ls` this session** (`s`). A later `ls` of another folder should run without asking. `/permissions` should list it (``Commands allowed this session: `ls` ``), and `/permissions ask` clears it. **Allow all commands (session)** (`a`) stops command prompts, except for high-risk commands (see [Approving edits and commands](#approving-edits-and-commands)).
 - Chat skills: name one in a message, e.g. "use understanding-codebases to explain how this folder is laid out". The chat model gets that skill's instructions for the rest of the session (see [Chat skills](#chat-skills)).
-- Claude Code with commands and the web: `/model sonnet`, then "run the tests and fix what fails". Expect a card titled `Sonnet wants to run a command in its copy of the folder` with `$ pytest -q` (or similar), then one diff of its changes. Ask it to check something online: expect `Sonnet wants to read a web page` (or `… search the web`); `w` allows pages for the rest of the session. (See [Commands and web pages from every model](#commands-and-web-pages-from-every-model).)
+- Claude Code with commands and the web, in a folder you haven't trusted: `/model sonnet`, then "run the tests and fix what fails". Expect a card titled `Sonnet wants to run a command in its copy of the folder` with `$ pytest -q` (or similar), then one diff of its changes. Ask it to check something online: expect `Sonnet wants to read a web page` (or `… search the web`); `w` allows pages for the rest of the session. (See [Commands and web pages from every model](#commands-and-web-pages-from-every-model).)
+- A trusted folder: in a folder you haven't trusted, `/model sonnet`, then ask for a small change. Expect `Trust <folder>? Claude Code and agy then work directly in it…`; answer **y**. The bar under the prompt now starts with `<folder> (trusted)`. In `ask` mode each edit is a card with its diff (`Sonnet wants to edit <file>`); after `/permissions auto-edit` the edits land as Claude makes them. `/rewind 1 --files` puts the files back as they were before that turn. Ask it to show `.env`: the read should be refused. `/trust off` and ask for another change: Claude works in a copy, and its changes come back as one diff when the turn ends.
+- Effort and turn time: `/model`, pick Sonnet, and a second card offers the effort with `medium` selected. The bar shows `sonnet · medium`, and the status line after each reply ends with `took …`. `/effort high` changes it; `/model neon high` picks the Neon High variant (the bar shows the agy model's own level). `/effort` on Gemma says it has no effort levels.
 - Gemma reading a page: "read https://docs.python.org/3/whatsnew/3.13.html and list three changes". Expect a `web_fetch` card with the URL. A local address such as `http://localhost:8000` is refused.
 - An added folder: `/add-dir ~/code/some-other-repo`, then ask for a small change there. With Gemma, the edit card shows the full path. With Claude Code or `agy`, the one diff has a `# <folder>` heading for each folder it changed. `/add-dir` lists the folders; `/add-dir --remove PATH` removes one.
 - agy and approvals: `/model neon-medium`, then ask it to run the tests. Headless agy can't ask, so expect `agy skipped actions that need your approval …` (if your agy reports skips). `/permissions allow pytest` (or `allow all`, `allow web`), then ask again.
@@ -120,13 +122,14 @@ atlas
 
 Type your requirements, for example "a small Flask todo app with SQLite and tests", then answer **y** to "Turn your requirements into a plan?". Expect:
 
-1. `Saved PLAN.md`.
-2. "Asking … to review PLAN.md (read-only)", then the consolidated review.
-3. "Revised the plan using the supervisors' review".
-4. `PLAN.md: [b]uild / [r]evise / [c]ancel`. Choose **b**, then pick the build model.
-5. `Plan approved (sha256 …); building with <model>`.
+1. `Playbooks (ee_playbooks__active): N excerpt(s) (semantic)` (or why there are none: nothing matched, or Qdrant isn't reachable) and `Planning with skills: …` (or the closest skill and its score).
+2. `Saved /path/to/your/folder/PLAN.md` (always the folder Atlas was started in), with a `## Practices` section naming the playbook guidance and skills followed. A reply that isn't a plan (no `## Goal` / `## Steps` headings) is not saved: the first draft stops with a message, a revision keeps the previous plan.
+3. "Asking … to review PLAN.md (read-only)", then the consolidated review (the supervisors also get the playbook excerpts).
+4. "Revised the plan using the supervisors' review".
+5. A card `PLAN.md is ready (N steps). What next?` with `b  Build it`, `r  Revise` and `c  Not now` (arrow keys and Enter, or press the letter). Choose **b**, then pick the build model.
+6. `Where should it be built?` with `s  In a sandbox` (highlighted; it shows the check command) and `f  In this folder`. Choose **s**: `Plan approved (sha256 …); building with <model> in a sandbox`, `Sandbox: ~/.atlas/sessions/<id>/plan-sandbox`, the build, `Running `<check>` in the sandbox...`, then either `Check passed in the sandbox.`, `Applied the sandbox build to <folder>: N file(s).` and `Check passed in <folder>.`, or (after 3 tries) `<folder> is unchanged: the build didn't pass its check` and the `/sandbox` commands.
 
-`.atlas/artifacts/` keeps `plan.md`, `review.md` and `plan.approval.json`. You can edit `PLAN.md` before choosing build: the approval is bound to the edited file.
+`.atlas/artifacts/` keeps `plan.md`, `review.md` and `plan.approval.json`. You can edit `PLAN.md` before choosing build: the approval is bound to the edited file. The approval record names that file (`file`, usually `PLAN.md`) and Atlas's copy of it (`copy`, `.atlas/artifacts/plan.md`); both have the approved hash.
 
 ### Verify a project (no tokens)
 
@@ -189,6 +192,13 @@ The `chat:` block of `config/harness.yaml`, with the shipped values. `atlas vali
 | `local_bootstrap.ollama_context`, `.ollama_keep_alive` | `64000`, `15m` | The same for Ollama. |
 | `supervisors` | `[sonnet, neon-medium]` | The supervisor panel: any Claude Code and `agy` models, asked in parallel. `/supervisors` changes it for the session. |
 | `plan_review` | `true` | `/plan`: supervisors review `PLAN.md`, then one revision. |
+| `turn_timeout_minutes` | `120` | Claude Code and `agy` chat turns: the longest a turn may take (time waiting for your approvals doesn't count). |
+| `turn_idle_minutes` | `15` | Claude Code and `agy` chat turns: stopped after this long without any output, however long the turn has run. A stopped turn's work is applied (`auto-edit`) or offered (`ask`). |
+| `effort` | `medium` | The chat model's effort: `low`, `medium`, `high`, `xhigh`, `max`. `/effort` changes it for the session. |
+| `plan_build_attempts` | `3` | `/plan` sandbox build: build and fix turns before Atlas stops and leaves the build in its sandbox. |
+| `plan_check_minutes` | `20` | `/plan` sandbox build: time limit for one run of the plan's check command (stopped after 10 minutes without output). |
+| `plan_skills` | `2` | `/plan`: pick up to this many chat skills that fit the requirements; `0` turns it off. Skills you name in `/plan` are used instead. |
+| `plan_skill_min_score` | `0.6` | `/plan`: the similarity (0 to 1, Gemini embeddings) a skill needs to be picked. Without `GEMINI_API_KEY`, skills are matched by shared words. |
 | `consolidator` | `always_neon` | Who merges escalation guidance and plan reviews: Neon Medium every time, or `on_conflict` (only when the answers differ). Sonnet merges if Neon fails. |
 | `review_merger` | `sonnet` | Who merges `/supervise` reviews (any Claude Code or `agy` model; `--merge-by` per call). |
 | `supervise_access` | `full` | `full`: each `/supervise` supervisor edits, runs approved commands and reads approved pages in its own copy, and you get its diff. `read-only`: supervisors only read the real folder. |
@@ -408,7 +418,7 @@ atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 
 | Command | What it does | Example |
 | :--- | :--- | :--- |
-| `/plan [WHAT]` | Draft a plan read-only into `PLAN.md`, have the supervisors review it, revise it once, then ask `[b]uild / [r]evise / [c]ancel`. Build asks which model to use. No topic uses your last message. Turn the review off with `chat.plan_review: false`. | `/plan a Flask todo app with SQLite and tests` |
+| `/plan [WHAT]` | Draft a plan read-only into `PLAN.md`, have the supervisors review it, revise it once, then ask on a card: `b` build, `r` revise, `c` not now. `PLAN.md` is always written in the folder Atlas was started in (a worktree session gets a copy too). Build asks which model to use. No topic uses your last message. Turn the review off with `chat.plan_review: false`. | `/plan a Flask todo app with SQLite and tests` |
 | `/grill-me [TOPIC]` | Design interview: up to 8 questions, one at a time, each with a recommended answer (Enter accepts it, `done` stops). Saved as `.atlas/artifacts/design.md`. | `/grill-me a CLI for syncing my notes` |
 | `/goal [--check CMD] [--max N] [--scope GLOBS] [--no-changes] GOAL` | Keep working on a goal until the checks pass. `--check` is a command Atlas runs itself after each step; `--max` is the step limit (default 4, up to 10); `--scope` limits which files may change (comma-separated globs); `--no-changes` is for goals that need no edits. With a Claude Code or `agy` model, add `--check`, because Atlas can't see their own test runs. | `/goal --check 'pytest -q' --scope 'src/**,tests/**' make the failing tests pass` |
 | `/artifact [NAME]` | List saved plans, reviews and designs in `.atlas/artifacts/`, or show one. | `/artifact review.md` |
@@ -421,6 +431,9 @@ atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 | `/resume [ID]` | Switch to another saved session for this folder. No ID opens a picker. | `/resume 3f2a9c1e` |
 | `/fork [NAME]` | Copy this conversation into a new session and switch to it. | `/fork try-sqlite` |
 | `/rewind [N \| EVENT_ID] [--files]` | Step the conversation back N turns (or to an event). No argument opens a picker. Files are kept unless you add `--files`, which restores the folder from the checkpoint taken before those turns (the last 20 per session; `.env` and other credential files are never touched). | `/rewind 2 --files` |
+| `/effort [low \| medium \| high \| xhigh \| max]` | The chat model's effort (default `medium`, `chat.effort`). No argument opens a card with the current level selected; `/model` shows the same card after you pick a model. Claude Code gets `--effort LEVEL`; for agy the level picks the model variant (`gemini-4-neon-high` …); levels a model doesn't have are refused. The bar under the prompt shows it (`sonnet · medium`, `Gemini 4 Neon · high`), and the status line after each reply ends with `took 1m 23s`. | `/effort high` |
+| `/sandbox [status \| diff \| apply \| discard]` | A `/plan` build waiting in its sandbox (it didn't pass its check, or you didn't approve it yet). `apply` runs the check again and applies the build to your folder (asks first if the check fails), `discard` drops it. While a sandbox is waiting, your messages work in it. | `/sandbox diff` |
+| `/trust [status \| on \| off]` | Whether Claude Code and `agy` work in this folder itself (trusted) or in a copy per turn. `on` trusts the folder and its subfolders, `off` removes it. Atlas also asks once, the first time one of them runs in an untrusted folder. In a trusted folder in `ask` mode, Claude shows each edit as an approval card. | `/trust on` |
 | `/worktree [status \| on \| diff \| apply \| off]` | Move the session into a git worktree of this repository, seeded with your uncommitted and untracked files (`atlas --worktree` starts in one). `diff` shows the changes, `apply` copies them to your folder with `git apply` (all or nothing; the staging area is left alone), `off` returns to your folder. A worktree with changes not yet applied is kept on exit and never pruned. | `/worktree apply` |
 | `/undo` | Same as `/rewind 1`. | `/undo` |
 | `/compact` | Summarise older messages (keeps the last 4) to free context. | `/compact` |
@@ -462,6 +475,7 @@ Before a chat model answers, Atlas searches Qdrant and your Obsidian brain itsel
 - A message that names the sources but nothing else ("it's in my qdrant and obsidian") searches for your previous question again.
 - A failure (Qdrant not running, no `GEMINI_API_KEY`) is shown once per session; the other source is still used.
 - The setting is `knowledge.auto_context` in `config/harness.yaml`: `always` (the default in the shipped configs), `keywords` (only when the message mentions Qdrant, Obsidian, the brain or the wiki; `true` means this) or `off` (`false`).
+- `/plan` searches for your requirements (not its own instructions), and also searches each of `knowledge.playbook_collections` (`[ee_playbooks__active]` in this repo's config) on its own, so the EE playbooks can't be crowded out by `knowledge_base`. Check the collection with `atlas qdrant --collections` and `atlas qdrant --collection ee_playbooks__active "test first"`.
 
 #### Approving edits and commands
 

@@ -149,11 +149,29 @@ class ArtifactStore:
             return None
         return self._load_index().get(safe)
 
-    def record_approval(self, name: str, *, approved_by: str = "user") -> dict[str, str]:
-        """Bind an approval to the artifact's current SHA-256 (`<stem>.approval.json`)."""
+    def _display_path(self, name: str) -> str:
+        """`name`'s path relative to the workspace (`.atlas/artifacts/plan.md`), else the name."""
+        if self.root is None:
+            return name
+        try:
+            return (self.directory / name).relative_to(self.root).as_posix()
+        except ValueError:
+            return name
+
+    def record_approval(
+        self, name: str, *, approved_by: str = "user", file: str | None = None
+    ) -> dict[str, str]:
+        """Bind an approval to the artifact's current SHA-256 (`<stem>.approval.json`).
+
+        `file` is the workspace file the approval is for when the artifact is a hashed copy
+        of it (`PLAN.md` for `plan.md`); without it, the approval is for the artifact itself.
+        """
         self._check_inside_root()
         meta, _text = self.read_artifact(name)
+        copy = self._display_path(meta.name)
         record = {
+            "file": file or copy,
+            "copy": copy,
             "artifact": meta.name,
             "sha256": meta.sha256,
             "approved_by": approved_by,

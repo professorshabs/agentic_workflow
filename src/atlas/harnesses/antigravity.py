@@ -31,6 +31,7 @@ from .base import (
     snapshot_git_status,
 )
 from .process_group import (
+    IdleTimeoutError,
     cached_binary_version,
     default_pid_registry_path,
     forget_pid,
@@ -866,6 +867,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
         skipped: list[str] | None = None,
         on_text_delta: Callable[[str], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        idle_timeout_seconds: float | None = None,
     ) -> tuple[str, str | None, HarnessInvocationResult]:
         """Run one interactive chat turn through `agy -p`, preserving `--conversation`.
 
@@ -916,6 +918,12 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     if ev is not None:
                         on_event(ev)
 
+            idle_kw: dict[str, Any] = (
+                {"idle_timeout_seconds": idle_timeout_seconds}
+                if idle_timeout_seconds is not None
+                else {}
+            )
+            # TimeoutError is an OSError: catch the timeouts before start failures.
             try:
                 async with agy_concurrency_slot():
                     rc, out, err = await run_streaming_lines(
@@ -924,13 +932,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
                         cwd=cwd.resolve(),
                         timeout_seconds=timeout_seconds + 15.0,
                         on_stdout_line=_on_agy_line,
+                        **idle_kw,
                     )
-            except OSError as exc:
-                raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
+            except IdleTimeoutError:
+                raise HarnessError(
+                    f"Antigravity CLI produced no output for {(idle_timeout_seconds or 0) / 60:.0f}"
+                    " min, so Atlas stopped it (chat.turn_idle_minutes)."
+                ) from None
             except TimeoutError:
                 raise HarnessError(
                     f"Antigravity CLI timed out after {timeout_seconds + 15.0:.0f}s."
                 ) from None
+            except OSError as exc:
+                raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
         else:
             rc, out, err = await _run_agy(
                 args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()

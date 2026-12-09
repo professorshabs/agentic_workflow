@@ -29,6 +29,8 @@ class SessionMetadata(StrictModel):
     updated_at: str
     title: str = ""
     driver: str = "gemma"
+    # Effort level for the chat model (None: `chat.effort`, default medium). See tui/effort.py.
+    effort: str | None = None
     permissions: str = "ask"
     config_path: str = ""
     supervisors: list[str] | None = None

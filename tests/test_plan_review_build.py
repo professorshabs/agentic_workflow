@@ -202,7 +202,7 @@ async def test_build_uses_the_model_picked_and_switches_to_it(monkeypatch, tmp_p
     harness_calls = _harness_driver(monkeypatch)
     _review(monkeypatch, guidance=None)
     _offline_models(monkeypatch)
-    _answers(monkeypatch, sess, ["b", "opus"])
+    _answers(monkeypatch, sess, ["b", "opus", "f"])  # f: build in this folder (no sandbox)
 
     await sess.handle_slash("plan", ["login"], "login")
 
@@ -215,6 +215,9 @@ async def test_build_uses_the_model_picked_and_switches_to_it(monkeypatch, tmp_p
     )
     assert approval["sha256"] in harness_calls[0]["user_text"]
     assert "PLAN.md" in harness_calls[0]["user_text"]
+    # The record names the file the build follows, and Atlas's hashed copy of it.
+    assert approval["file"] == "PLAN.md"
+    assert approval["copy"] == ".atlas/artifacts/plan.md"
     assert "building with opus" in console.export_text()
 
 
@@ -243,7 +246,7 @@ async def test_approval_binds_to_your_edits_of_plan_md(monkeypatch, tmp_path):
         plan_md.write_text(edited, encoding="utf-8")
         return "b"
 
-    _answers(monkeypatch, sess, [edit_then_build, "1"])
+    _answers(monkeypatch, sess, [edit_then_build, "1", "f"])
     await sess.handle_slash("plan", ["login"], "login")
 
     approval = json.loads(
@@ -350,3 +353,114 @@ def test_plan_review_setting_is_validated(tmp_path):
     cfg.write_text(CFG + "  plan_review: maybe\n", encoding="utf-8")
     with pytest.raises(ValueError, match="plan_review"):
         ModelRouter(cfg)
+
+
+async def test_next_step_after_a_plan_is_a_picker_with_letter_keys(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    _chat_model(monkeypatch, [PLAN_V2])
+    _review(monkeypatch, guidance=None)
+    shown: list[dict[str, Any]] = []
+
+    async def fake_pick(title: str, options: Any, **kwargs: Any) -> Any:
+        shown.append({"title": title, "options": list(options), **kwargs})
+        return next(o for o in options if o.value == "cancel")
+
+    monkeypatch.setattr(sess, "_pick_option", fake_pick)
+    await sess.handle_slash("plan", ["login"], "login")
+
+    card = shown[0]
+    assert card["title"] == "PLAN.md is ready (2 steps). What next?"
+    assert [o.label for o in card["options"]] == ["Build it", "Revise", "Not now"]
+    assert {"b": "build", "r": "revise", "c": "cancel"}.items() <= card["shortcuts"].items()
+    assert card["initial_value"] == "build"
+    assert card["allow_filter"] is False and card["allow_hotkeys"] is False
+    assert "nothing changed" in console.export_text()
+
+
+async def test_a_revision_that_is_not_a_plan_keeps_the_previous_plan(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    apology = "I apologize for the confusion. I have not performed any file operations yet."
+    _chat_model(monkeypatch, [PLAN_V1, apology])
+    _review(monkeypatch)  # a review, so the plan is revised once
+    _answers(monkeypatch, sess, ["c"])
+
+    await sess.handle_slash("plan", ["login"], "login")
+
+    plan_md = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
+    assert "1. Add login form" in plan_md and "apologize" not in plan_md
+    out = console.export_text()
+    assert "didn't come back as a plan" in out
+    assert "Revised the plan" not in out
+
+
+async def test_a_first_draft_that_is_not_a_plan_saves_nothing(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    _chat_model(monkeypatch, ["Sure! What would you like me to plan?"])
+    _review(monkeypatch, guidance=None)
+    _answers(monkeypatch, sess, ["c"])
+
+    await sess.handle_slash("plan", ["login"], "login")
+
+    assert not (sess.workspace / "PLAN.md").exists()
+    assert "didn't write a plan" in console.export_text()
+
+
+def test_picker_rows_put_the_letter_key_first():
+    from atlas.tui.pickers import PickerOption, PickerState, _render_picker_fragments
+
+    options = [
+        PickerOption("build", "Build it", "approve this plan"),
+        PickerOption("revise", "Revise", "say what to change"),
+        PickerOption("cancel", "Not now", "build nothing"),
+    ]
+    frags = _render_picker_fragments(
+        "PLAN.md is ready (2 steps). What next?",
+        PickerState(options, initial_value="build"),
+        allow_filter=False,
+        allow_hotkeys=False,
+        shortcuts={"b": "build", "r": "revise", "c": "cancel", "p": "build"},
+    )
+    text = "".join(t for _s, t in frags)
+    assert "▸ b  Build it" in text
+    assert "  r  Revise" in text and "  c  Not now" in text
+    assert "[b]" not in text
+
+
+async def test_plan_md_lands_in_the_start_folder_and_says_where(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    _answers(monkeypatch, sess, ["c"])
+
+    await sess.handle_slash(
+        "plan", ['"build a realistic 3D horse in three.js"'],
+        '"build a realistic 3D horse in three.js"',
+    )
+
+    plan_md = sess._real_workspace / "PLAN.md"
+    assert plan_md.read_text(encoding="utf-8").startswith(
+        "# Plan: build a realistic 3D horse in three.js"
+    )
+    assert f"Saved {plan_md}" in console.export_text().replace("\n", "")
+
+
+async def test_plan_md_goes_to_the_start_folder_in_a_worktree_session_too(monkeypatch, tmp_path):
+    import subprocess
+
+    sess, _ = _session(tmp_path)
+    ws = sess._real_workspace
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@x"],
+                ["git", "config", "user.name", "t"]):
+        subprocess.run(cmd, cwd=ws, check=True)
+    (ws / "app.js").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=ws, check=True)
+    wt = sess.enable_worktree()
+    _chat_model(monkeypatch, [PLAN_V1])
+    _review(monkeypatch, guidance=None)
+    _answers(monkeypatch, sess, ["c"])
+
+    await sess.handle_slash("plan", ["login"], "login")
+
+    assert (ws / "PLAN.md").is_file()  # where Atlas was started
+    assert (wt / "PLAN.md").read_text() == (ws / "PLAN.md").read_text()  # the builder's copy

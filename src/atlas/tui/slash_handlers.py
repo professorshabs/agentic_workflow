@@ -205,6 +205,107 @@ async def handle_generate_skill_command(
     )
 
 
+async def handle_sandbox_command(sess: AtlasInteractiveSession, args: list[str]) -> str:
+    """`/sandbox [status | diff | apply | discard]`: a `/plan` build waiting in its sandbox."""
+    sub = args[0].lower() if args else "status"
+    sandbox = sess._sandbox
+    if sandbox is None:
+        sess.renderer.render_notice(
+            "No sandbox build in this session. `/plan` builds in one unless you pick "
+            "\"In this folder\"."
+        )
+        return "continue"
+    if sub == "status":
+        changes = sandbox.changes()
+        sess.renderer.render_notice(
+            f"Sandbox build for {sandbox.real}: {sandbox.root}\n"
+            f"  check: {sandbox.check or 'atlas verify'}\n"
+            f"  changed: {len(changes.files)} file(s)"
+            + (f"; also changed in your folder: {', '.join(changes.conflicts)}"
+               if changes.conflicts else ""),
+            style="cyan",
+        )
+        return "continue"
+    if sub == "diff":
+        changes = sandbox.changes()
+        if not changes.diff.strip():
+            sess.renderer.render_notice("The sandbox build hasn't changed any file yet.")
+        else:
+            sess.renderer.render_diff(changes.diff, title=f"Sandbox build vs {sandbox.real}")
+        return "continue"
+    if sub == "apply":
+        outcome = await sess.run_sandbox_check(sandbox.check, sandbox.root, place="the sandbox")
+        if outcome.passed:
+            await sess.apply_plan_sandbox(checked=True)
+        elif await sess._confirm_yes_no(
+            "The build didn't pass its check. Apply it to your folder anyway?"
+        ):
+            await sess.apply_plan_sandbox(checked=False)
+        else:
+            sess.renderer.render_notice("Nothing applied; the sandbox stays.")
+        return "continue"
+    if sub == "discard":
+        count = len(sandbox.changes().files)
+        if await sess._confirm_yes_no(
+            f"Drop the sandbox build ({count} changed file(s))? Your folder is not touched."
+        ):
+            sess.leave_plan_sandbox(discard=True)
+            sess.renderer.render_notice(
+                f"Dropped the sandbox; back in {sess.workspace}.", style="cyan"
+            )
+        return "continue"
+    sess.renderer.render_error("Usage: /sandbox [status | diff | apply | discard]")
+    return "continue"
+
+
+def handle_trust_command(sess: AtlasInteractiveSession, args: list[str]) -> str:
+    """`/trust [status | on | off]`: whether Claude Code and agy work in this folder itself."""
+    sub = args[0].lower() if args else "status"
+    folder = sess._real_workspace
+    if sub in ("on", "yes"):
+        try:
+            sess.trust.trust(folder)
+        except ValueError as exc:
+            sess.renderer.render_error(str(exc))
+            return "continue"
+        sess.renderer.render_notice(
+            f"Trusted {folder}: Claude Code and agy work in it directly, with this session's "
+            f"permissions ({sess.meta.permissions}).",
+            style="green",
+        )
+        return "continue"
+    if sub in ("off", "no"):
+        root = sess.trust.trusted_root(folder)
+        if root is not None and root != folder:
+            sess.renderer.render_notice(
+                f"{folder} is trusted through {root}; run `/trust off` there to remove it."
+            )
+            return "continue"
+        sess.trust.untrust(folder)
+        sess.renderer.render_notice(
+            f"{folder} is not trusted: Claude Code and agy work in a copy, and their changes "
+            "come back when each turn ends."
+        )
+        return "continue"
+    if sub == "status":
+        root = sess.trust.trusted_root(folder)
+        if root is None:
+            sess.renderer.render_notice(
+                f"{folder} is not trusted: Claude Code and agy work in a copy. "
+                "`/trust on` lets them work in it directly."
+            )
+        else:
+            via = "" if root == folder else f" (through {root})"
+            sess.renderer.render_notice(
+                f"{folder} is trusted{via}: Claude Code and agy work in it directly. "
+                f"Trusted folders are listed in {sess.trust.path}.",
+                style="cyan",
+            )
+        return "continue"
+    sess.renderer.render_error("Usage: /trust [status | on | off]")
+    return "continue"
+
+
 async def handle_worktree_command(
     sess: AtlasInteractiveSession, args: list[str]
 ) -> str:
@@ -297,6 +398,10 @@ async def handle_utility_slash_command(
     """Handle extracted UI/session utility slash commands; return None if unhandled."""
     if name == "worktree":
         return await handle_worktree_command(sess, args)
+    if name == "trust":
+        return handle_trust_command(sess, args)
+    if name == "sandbox":
+        return await handle_sandbox_command(sess, args)
     if name == "theme":
         theme_opts = [
             PickerOption(

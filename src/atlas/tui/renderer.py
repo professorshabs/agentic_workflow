@@ -555,7 +555,10 @@ class TUIRenderer:
             ("/ml · Alt+Enter", "Toggle multiline mode or insert a newline"),
             ("/plan [topic]", "PLAN.md -> supervisor review -> build with a picked model"),
             ("/goal [--scope] ...", "Work iteratively until checks & ScopeCritic pass"),
-            ("/rewind [n|id]", "Step conversation back (files untouched)"),
+            ("/rewind [n|id] [--files]", "Step conversation back (--files restores files too)"),
+            ("/trust [on|off]", "Let Claude Code and agy work in this folder itself"),
+            ("/effort [low|medium|high|xhigh|max]", "Chat model effort (default medium)"),
+            ("/sandbox [diff|apply|discard]", "A /plan build waiting in its sandbox"),
             ("/model · /theme", "Switch chat driver or terminal color theme"),
             ("/copy · /export", "Copy latest reply to clipboard or export transcript"),
             ("/diff · /context", "Inspect uncommitted changes or token budget"),
@@ -819,7 +822,12 @@ class TUIRenderer:
                 self.console.print(Text(f"  {role}: {snippet}", style=style), overflow="fold")
 
     def render_status_bar(
-        self, meta: SessionMetadata, *, local_provider: str | None = None
+        self,
+        meta: SessionMetadata,
+        *,
+        local_provider: str | None = None,
+        effort: str | None = None,
+        elapsed_seconds: float | None = None,
     ) -> None:
         plain = self._is_plain()
         unicode_ok = self._use_unicode()
@@ -830,7 +838,11 @@ class TUIRenderer:
         if meta.driver == "gemma":
             drv = f"Gemma 4{dot}{local_provider}" if local_provider else "Gemma 4"
         else:
-            drv = meta.driver
+            from .effort import bar_model_label
+
+            drv = bar_model_label(meta.driver)
+        if effort:
+            drv = f"{drv}{dot}{effort}"
 
         parts = [
             drv,
@@ -843,6 +855,10 @@ class TUIRenderer:
             parts.append(f"API estimate {approx} ${meta.api_cost_usd:.3f}")
         elif meta.driver == "gemma":
             parts.append(f"API estimate {approx} $0.000")
+        if elapsed_seconds is not None:
+            from .effort import format_duration
+
+            parts.append(f"took {format_duration(elapsed_seconds)}")
 
         self.console.print()
         self.console.print(self._rule())

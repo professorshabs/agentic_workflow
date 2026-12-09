@@ -162,7 +162,8 @@ async def test_plan_is_read_only_saved_and_approval_binds_hash(monkeypatch, tmp_
         return []  # never run `agy models` in tests
 
     monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", offline_models)
-    _answers(monkeypatch, sess, ["p", "1"])  # build, then option 1 = the current model
+    # build, then option 1 = the current model, then f = in this folder (not the sandbox)
+    _answers(monkeypatch, sess, ["p", "1", "f"])
     await sess.handle_slash("plan", ["add", "login"], "add login")
 
     assert calls[0]["permission_mode"] == "read-only" and calls[0]["allow_shell"] is False
@@ -181,7 +182,14 @@ async def test_plan_is_read_only_saved_and_approval_binds_hash(monkeypatch, tmp_
 
 async def test_plan_revise_then_cancel(monkeypatch, tmp_path):
     sess, console = _session(tmp_path)
-    calls = _script_model(monkeypatch, _echo)
+
+    async def planner(text: str, _toolkit: Any) -> str:
+        # A plan for planning turns: a reply that isn't one is no longer saved as PLAN.md.
+        return "## Goal\nLogin\n## Steps\n1. Login form" if text.startswith("PLAN MODE") else (
+            await _echo(text, _toolkit)
+        )
+
+    calls = _script_model(monkeypatch, planner)
     _no_review(monkeypatch)
     _answers(monkeypatch, sess, ["r", "use OAuth", "c"])
     await sess.handle_slash("plan", ["login"], "login")

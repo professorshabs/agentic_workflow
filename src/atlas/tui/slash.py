@@ -35,6 +35,12 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "add-dir",
         # Phase 3 isolated chat worktree
         "worktree",
+        # Trusted folders (docs/FOLDER_TRUST_DESIGN.md)
+        "trust",
+        # /plan sandbox builds (docs/PLAN_SANDBOX_DESIGN.md)
+        "sandbox",
+        # Chat model effort (tui/effort.py)
+        "effort",
     }
 )
 

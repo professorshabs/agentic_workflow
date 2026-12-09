@@ -1055,17 +1055,82 @@ class WorkspaceToolkit:
         return f"Error: unknown tool '{name}'."
 
 
+# Claude Code's file-changing tools. They reach the approval tool only when not pre-allowed:
+# in a trusted folder in `ask` mode (docs/FOLDER_TRUST_DESIGN.md).
+HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
+
+
+def _proposed_content(tool: str, data: dict[str, Any], current: str) -> str | None:
+    """The file after a Claude `Edit` / `MultiEdit` / `Write`, or None if it can't be worked
+    out (the text to replace isn't there)."""
+    if tool == "Write":
+        content = data.get("content")
+        return content if isinstance(content, str) else None
+    edits = data.get("edits") if tool == "MultiEdit" else [data]
+    if not isinstance(edits, list):
+        return None
+    text = current
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return None
+        old = edit.get("old_string")
+        new = edit.get("new_string")
+        if not isinstance(old, str) or not old or not isinstance(new, str) or old not in text:
+            return None
+        text = text.replace(old, new) if edit.get("replace_all") else text.replace(old, new, 1)
+    return text
+
+
+async def _approve_harness_edit(
+    toolkit: WorkspaceToolkit, who: str, tool: str, data: dict[str, Any]
+) -> ApprovalDecision:
+    raw = str(data.get("file_path") or "").strip()
+    if not raw:
+        return ApprovalDecision(False, f"{tool} needs a file_path.")
+    if toolkit.permission_mode == "read-only":
+        return ApprovalDecision(False, "The user's session is read-only: edits are off.")
+    root, raw_path = toolkit._root_for(raw)
+    try:
+        target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
+    except ValueError as exc:
+        return ApprovalDecision(False, f"Atlas only allows edits inside the folder ({exc}).")
+    verdict = PolicyRailSecurityAnalyzer().analyze(
+        "write_file", {"path": str(target)}, workspace_root=root
+    )
+    if verdict.hard_deny:
+        reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+        return ApprovalDecision(False, f"Atlas never allows this edit ({reason}).")
+    label = toolkit._label(root, rel_posix)
+    current = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+    proposed = _proposed_content(tool, data, current)
+    preview = (
+        _unified_diff(label, current, proposed)
+        if proposed is not None
+        else f"{tool} {label}\n{json.dumps(data, ensure_ascii=False)[:4000]}"
+    )
+    verb = "write" if tool == "Write" else "edit"
+    action = "write_file" if tool == "Write" else "edit_file"
+    if await toolkit._confirm(action, f"{who} wants to {verb} {label}", preview):
+        toolkit._note_mutation(label)
+        return ApprovalDecision(True)
+    return ApprovalDecision(False, f"The user declined the {verb} to {label}.")
+
+
 def make_harness_approver(toolkit: WorkspaceToolkit, *, who: str) -> ApprovalHandler:
     """Answer a Claude Code tool use with Atlas's approvals (docs/SUPERVISE_SESSION_DESIGN.md).
 
-    `toolkit.workspace` is the harness's copy of the folder, where its commands run. Commands
-    follow the permission mode, the policy rail and the session approvals; web pages follow the
-    session's web approval. Anything else is refused.
+    `toolkit.workspace` is where Claude works: its copy of the folder, or the folder itself
+    when it is trusted (docs/FOLDER_TRUST_DESIGN.md). Commands follow the permission mode, the
+    policy rail and the session approvals; web pages follow the session's web approval; file
+    edits (asked only in a trusted folder in `ask` mode) show their diff and follow the
+    permission mode. Anything else is refused.
     """
 
     async def approve(request: ApprovalRequest) -> ApprovalDecision:
         tool = request.tool_name
         data = request.input
+        if tool in HARNESS_EDIT_TOOLS:
+            return await _approve_harness_edit(toolkit, who, tool, data)
         if tool == "Bash":
             cmd = str(data.get("command") or "").strip()
             if not cmd:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import os
 import re
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -179,6 +181,95 @@ def _skill_mentioned_in_text(text: str, meta: SkillMetadata) -> bool:
         if re.search(pattern, text, flags=re.IGNORECASE):
             return True
     return False
+
+
+@dataclass(frozen=True)
+class SkillMatch:
+    """How well one skill fits a piece of text (`rank_skills_for_text`)."""
+
+    key: str  # folder key: naming it in a chat message activates the skill
+    name: str
+    score: float  # cosine similarity (semantic) or weighted shared words (lexical)
+    mode: str  # "semantic" | "lexical"
+
+
+# Words in skill descriptions that say when to use a skill, not what it is about.
+_SKILL_MATCH_STOPWORDS = frozenset(
+    """
+    the and for with from into onto that this these those when what which while your you
+    use used uses using user users want wants skill skills any all also about over under
+    are was were has have had can will would should could not but its it's via per each
+    """.split()
+)
+_SKILL_WORD_RE = re.compile(r"[a-z0-9][a-z0-9+#]*")
+
+
+def _skill_stem(word: str) -> str:
+    for suffix in ("ing", "es", "ed", "s"):
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            return word[: -len(suffix)]
+    return word
+
+
+def _skill_words(text: str) -> set[str]:
+    return {
+        _skill_stem(w)
+        for w in _SKILL_WORD_RE.findall(text.lower())
+        if len(w) >= 3 and w not in _SKILL_MATCH_STOPWORDS
+    }
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+async def rank_skills_for_text(
+    text: str,
+    skills_cfg: dict[str, Any],
+    *,
+    role: str = "chat",
+    embed: Callable[[str], Awaitable[list[float]]] | None = None,
+) -> list[SkillMatch]:
+    """Rank the role's skills by how well their name and description fit `text`, best first.
+
+    With `embed` (a text -> vector function, e.g. Gemini embeddings): cosine similarity,
+    every skill listed. Without it, or if embedding fails: shared words, where a word in the
+    skill's folder name counts double; skills sharing no word are left out.
+    """
+    resolved = resolve_role_skills(role, skills_cfg)
+    if not resolved or not text.strip():
+        return []
+    profiles = [
+        (Path(m.path).parent.name, m.name, f"{Path(m.path).parent.name}: {m.description}")
+        for m in resolved
+    ]
+    if embed is not None:
+        try:
+            query_vec = await embed(text)
+            vectors = await asyncio.gather(*(embed(profile) for _k, _n, profile in profiles))
+            semantic = [
+                SkillMatch(key, name, _cosine(query_vec, vec), "semantic")
+                for (key, name, _p), vec in zip(profiles, vectors, strict=True)
+            ]
+            return sorted(semantic, key=lambda m: m.score, reverse=True)
+        except Exception as exc:  # no network, bad key...: fall back to words
+            logger.info("Skill ranking falls back to word overlap: %s", exc)
+    wanted = _skill_words(text)
+    lexical: list[SkillMatch] = []
+    for key, name, profile in profiles:
+        key_words = _skill_words(key.replace("-", " "))
+        shared = wanted & _skill_words(profile)
+        score = float(sum(2 if w in key_words else 1 for w in shared))
+        if score > 0:
+            lexical.append(SkillMatch(key, name, score, "lexical"))
+    return sorted(lexical, key=lambda m: m.score, reverse=True)
+
+
+def skill_named_in_text(text: str, skills_cfg: dict[str, Any], *, role: str = "chat") -> bool:
+    """True when `text` names one of the role's skills (which activates it)."""
+    return any(_skill_mentioned_in_text(text, m) for m in resolve_role_skills(role, skills_cfg))
 
 
 def readable_skill_dirs(role: str, skills_cfg: dict[str, Any]) -> dict[str, Path]:

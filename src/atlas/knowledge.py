@@ -64,6 +64,9 @@ class KnowledgeConfig:
     qdrant_url: str = _DEFAULT_QDRANT_URL
     qdrant_api_key: str | None = None
     qdrant_collections: list[str] = field(default_factory=lambda: list(_DEFAULT_COLLECTIONS))
+    # Searched on their own by `/plan` (e.g. the Equal Experts playbooks), so the general
+    # collections can't crowd them out. Empty: no playbook search.
+    playbook_collections: list[str] = field(default_factory=list)
     embedding_model: str = _DEFAULT_EMBED_MODEL
     embedding_dim: int = _DEFAULT_EMBED_DIM
     brain_path: Path = field(default_factory=lambda: _DEFAULT_BRAIN_PATH.expanduser())
@@ -93,6 +96,12 @@ class KnowledgeConfig:
             or str(raw.get("embedding_model") or _DEFAULT_EMBED_MODEL).strip()
         )
         embed_dim = int(raw.get("embedding_dim") or _DEFAULT_EMBED_DIM)
+        raw_playbooks = raw.get("playbook_collections")
+        playbooks = (
+            [str(c).strip() for c in raw_playbooks if isinstance(c, str) and c.strip()]
+            if isinstance(raw_playbooks, list)
+            else []
+        )
         brain_raw = (
             os.environ.get("ATLAS_BRAIN_PATH", "").strip()
             or str(raw.get("brain_path") or _DEFAULT_BRAIN_PATH).strip()
@@ -101,6 +110,7 @@ class KnowledgeConfig:
             qdrant_url=url or _DEFAULT_QDRANT_URL,
             qdrant_api_key=api_key,
             qdrant_collections=cols or list(_DEFAULT_COLLECTIONS),
+            playbook_collections=playbooks,
             embedding_model=embed_model or _DEFAULT_EMBED_MODEL,
             embedding_dim=embed_dim,
             brain_path=Path(brain_raw).expanduser(),
@@ -994,6 +1004,50 @@ async def build_knowledge_context_block(
         + "\n</RETRIEVED_KNOWLEDGE>"
     )
     return block, notices
+
+
+async def playbook_context_block(
+    query: str,
+    cfg: KnowledgeConfig,
+    *,
+    limit: int = 5,
+    qdrant_transport: httpx.AsyncBaseTransport | None = None,
+    embed_transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[str, list[str]]:
+    """Search each `cfg.playbook_collections` on its own for `query` (used by `/plan`).
+
+    Returns `(excerpts, notices)`: formatted hits ("" when none) and one line per collection
+    saying what happened (excerpts found, nothing matched, or Qdrant not reachable).
+    """
+    cleaned = query.strip()
+    if not cfg.playbook_collections or not cleaned:
+        return "", []
+    sections: list[str] = []
+    notices: list[str] = []
+    for col in cfg.playbook_collections:
+        label = f"Playbooks ({col})"
+        try:
+            res = await search_qdrant(
+                cleaned,
+                cfg,
+                collection=col,
+                limit=limit,
+                qdrant_transport=qdrant_transport,
+                embed_transport=embed_transport,
+            )
+        except Exception as exc:
+            notices.append(
+                f"{label}: Qdrant isn't reachable at {cfg.qdrant_url} ({exc}); "
+                "planning without them."
+            )
+            continue
+        if res.hits:
+            notices.append(f"{label}: {len(res.hits)} excerpt(s) ({res.mode})")
+            sections.append(format_qdrant_results(res, max_chars=4000))
+        else:
+            detail = "; ".join(res.notices)
+            notices.append(f"{label}: nothing matched" + (f" ({detail})" if detail else ""))
+    return "\n\n".join(sections), notices
 
 
 # ---------------------------------------------------------------------------

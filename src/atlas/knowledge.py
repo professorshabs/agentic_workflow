@@ -1044,6 +1044,11 @@ async def playbook_context_block(
         if res.hits:
             notices.append(f"{label}: {len(res.hits)} excerpt(s) ({res.mode})")
             sections.append(format_qdrant_results(res, max_chars=4000))
+        elif any("not found in Qdrant" in n for n in res.notices):
+            notices.append(
+                f"{label}: collection not found in Qdrant at {cfg.qdrant_url}; "
+                "planning without it."
+            )
         else:
             detail = "; ".join(res.notices)
             notices.append(f"{label}: nothing matched" + (f" ({detail})" if detail else ""))

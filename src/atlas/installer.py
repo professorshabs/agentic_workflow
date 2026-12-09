@@ -181,6 +181,34 @@ def _assert_safe_purge_dir(home: Path) -> None:
         )
 
 
+def _base_python(venv_dir: Path) -> str:
+    """The interpreter to build `venv_dir` from: the running one, unless it lives inside
+    `venv_dir` (Atlas's own runtime), which is deleted first; then its base interpreter."""
+    running = Path(sys.executable).absolute()
+    if venv_dir.absolute() not in running.parents:
+        return sys.executable
+    base = getattr(sys, "_base_executable", None)
+    if base and Path(base).exists() and venv_dir.absolute() not in Path(base).parents:
+        return str(base)
+    raise RuntimeError(
+        f"Can't rebuild {venv_dir} from the Python inside it; reinstall with scripts/install.sh."
+    )
+
+
+def _venv_python(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts" if os.name == "nt" else "bin") / (
+        "python.exe" if os.name == "nt" else "python"
+    )
+
+
+def _unchanged(manifest: dict[str, Any], home: Path, tag: str) -> dict[str, Any] | None:
+    """The manifest, marked `unchanged`, when `tag` is already installed and intact."""
+    venv_py = _venv_python(home / "runtime" / "versions" / tag / "venv")
+    if manifest.get("version") == tag and (venv_py.exists() or venv_py.is_symlink()):
+        return {**manifest, "unchanged": True}
+    return None
+
+
 def update_atlas(
     *,
     version: str | None = None,
@@ -211,6 +239,8 @@ def update_atlas(
         or DEFAULT_REPO
     )
     eff_base = release_base_url or os.environ.get("ATLAS_RELEASE_BASE_URL", "").strip() or None
+    if version and (same := _unchanged(manifest, home, _validate_tag(version))) is not None:
+        return same  # never delete the runtime Atlas is running from
 
     try:
         with httpx.Client(timeout=30.0, follow_redirects=True) as client:
@@ -224,6 +254,8 @@ def update_atlas(
                     release_base_url=eff_base,
                 )
             )
+            if (same := _unchanged(manifest, home, tag)) is not None:
+                return same
             dl_base = (
                 f"{eff_base.rstrip('/')}/releases/download/{tag}"
                 if eff_base
@@ -261,6 +293,7 @@ def update_atlas(
                 versions_dir = home / "runtime" / "versions"
                 version_dir = versions_dir / tag
                 venv_dir = version_dir / "venv"
+                build_python = _base_python(venv_dir)  # before the old venv is removed
                 if venv_dir.exists():
                     shutil.rmtree(venv_dir)
                 version_dir.mkdir(parents=True, exist_ok=True)
@@ -268,7 +301,7 @@ def update_atlas(
                 uv_exe = _find_uv(home)
                 if uv_exe:
                     subprocess.run(
-                        [uv_exe, "venv", "--python", sys.executable, str(venv_dir)],
+                        [uv_exe, "venv", "--python", build_python, str(venv_dir)],
                         check=True,
                         capture_output=True,
                         text=True,
@@ -291,7 +324,7 @@ def update_atlas(
                     )
                 else:
                     subprocess.run(
-                        [sys.executable, "-m", "venv", str(venv_dir)],
+                        [build_python, "-m", "venv", str(venv_dir)],
                         check=True,
                         capture_output=True,
                         text=True,

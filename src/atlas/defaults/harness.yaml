@@ -106,6 +106,7 @@ limits_extra:
 chat:
   driver: gemma
   permissions: ask
+  effort: medium
   local_bootstrap:
     enabled: true
     order: [lm_studio, ollama]
@@ -115,6 +116,12 @@ chat:
     ollama_keep_alive: 15m
   supervisors: [sonnet, neon-medium]
   plan_review: true
+  turn_timeout_minutes: 120
+  turn_idle_minutes: 15
+  plan_build_attempts: 3
+  plan_check_minutes: 20
+  plan_skills: 2
+  plan_skill_min_score: 0.6
   consolidator: always_neon
   review_merger: sonnet
   supervise_access: full
@@ -134,6 +141,7 @@ chat:
 knowledge:
   qdrant_url: http://localhost:6333
   qdrant_collections: []
+  playbook_collections: []
   embedding_model: gemini-embedding-2
   embedding_dim: 768
   brain_path: null

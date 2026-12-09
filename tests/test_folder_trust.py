@@ -96,6 +96,26 @@ def test_root_and_home_cannot_be_trusted(tmp_path):
             store.trust(folder)
 
 
+def test_hand_edited_tilde_and_symlink_entries_match(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    real_proj = tmp_path / "code" / "app"
+    (real_proj / "src").mkdir(parents=True)
+    link_proj = tmp_path / "link-app"
+    link_proj.symlink_to(real_proj)
+
+    path = tmp_path / "trusted-folders.json"
+    path.write_text(
+        json.dumps({"trusted": ["~/code/app", str(link_proj)]}),
+        encoding="utf-8",
+    )
+    store = TrustStore(path)
+    assert store.is_trusted(real_proj / "src")
+    assert store.trusted_root(real_proj / "src") == real_proj.resolve()
+    assert store.untrust(real_proj) is True
+    assert not store.is_trusted(real_proj)
+
+
+
 # ---------------------------------------------------------------------------
 # The harness driver
 # ---------------------------------------------------------------------------

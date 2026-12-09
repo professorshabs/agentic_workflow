@@ -36,7 +36,7 @@ Python 3.11 or newer.
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev,pdf]"          # add ",harnesses" for the optional Antigravity SDK adapter
+pip install -e ".[dev,pdf]"
 cp .env.example .env                  # optional: OPENROUTER_API_KEY, GEMINI_API_KEY
 atlas doctor                          # checks claude, agy, LM Studio / Ollama, keys and skills
 ```
@@ -141,7 +141,7 @@ For a second opinion on any answer, run `/supervise`. Your supervisors (Sonnet a
 
 To supervise the whole session, run `/supervise opus --whole-session` (optionally with a focus). From then on, after every answer the chat model gives, Opus reviews it and writes the better answer, until `/supervise off`. The setting is saved with the session, so `atlas -c` keeps it. Each turn then takes longer: a review adds a supervisor call. See [docs/SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md).
 
-The input line is `❯` between two thin borders, with the status line (mode, model, context use) underneath. In plain terminals (`NO_COLOR`, `TERM=dumb`) it is `> `, with the mode in front, e.g. `(plan) > `.
+The input line is `❯` between two thin borders, with the status line underneath: the folder and context use on the left, and mode · model · effort on their own at the right, as agy shows them (`ask · sonnet · medium`). In plain terminals (`NO_COLOR`, `TERM=dumb`) it is `> `, with the mode in front, e.g. `(plan) > `.
 
 ### In an empty folder
 
@@ -176,14 +176,16 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 | `/grill-me <topic>` | Design interview, one question at a time; saves `design.md`. |
 | `/learn @path <note>`, `/btw <question>`, `/artifact [name]` | Save a lesson about a file after you confirm it; ask a side question that isn't added to the conversation; list saved plans and designs, or show one. |
 | `/diff`, `/rewind`, `/undo`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. `/undo` is `/rewind 1`; rewinding keeps files unless you add `--files` (`/rewind 2 --files`), which restores the folder as it was before those turns. |
+| `/trust [status\|on\|off]` | Whether Claude Code and `agy` work in this folder itself (trusted) or in a copy per turn; `on` trusts it and its subfolders. |
+| `/sandbox [status\|diff\|apply\|discard]` | A `/plan` build waiting in its sandbox: show it, apply it to your folder (after its check), or drop it. |
 | `/worktree [status\|on\|diff\|apply\|off]` | Work in a git worktree of this repository (with your uncommitted and untracked files), then copy the changes back with `apply`. Your staging area is left alone. |
-| `/tokens`, `/context` | Session usage and cost estimate; what fills the context window. |
+| `/tokens`, `/usage`, `/context` | Session usage and cost estimate; the same plus Claude and `agy` quota windows as bars; what fills the context window. |
 | `/qdrant`, `/brain` | Search the local Qdrant collections or the Obsidian brain. |
 | `/generate-skill <source>` | Turn a PDF or docs folder into an Agent Skill. |
 | `/verify`, `/doctor`, `/local` | Run checks, diagnostics, local model control. |
 | `!cmd`, `Ctrl+B`, `/jobs` | Run a shell command yourself, in the foreground or background. |
 | `/copy [n] [path]`, `/export [path]`, `/expand [n]` | Copy a reply as Markdown to the clipboard, export the conversation to Markdown, open a stored detail panel. |
-| `/edit-prompt`, `/multiline` (`/ml`), `/theme`, `/stream` | Edit the draft in `$VISUAL` / `$EDITOR`, multiline input, colour theme (`lungisi-dark`, `lungisi-light`, `terminal`, `auto`), progressive Markdown streaming (Gemma and OpenRouter replies). |
+| `/edit-prompt`, `/multiline` (`/ml`), `/theme`, `/stream` | Edit the draft in `$VISUAL` / `$EDITOR`, multiline input, colour theme (`lungisi-dark`, `lungisi-light`, `terminal`, `auto`), progressive Markdown streaming (replies from every chat model). |
 | `/help`, `?`, `/exit` | All commands, the keyboard shortcuts, save and quit. |
 
 ### Other commands
@@ -193,11 +195,13 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 | `atlas verify [--app-dir DIR] [--test-hygiene] [--product-contract]` | Detect the stack (Python, Node) and run its tests, compile, lint and build checks; no model calls. |
 | `atlas tokens [--all \| --session <uuid> \| runs/<id>]` | Token use and cost: a run folder, the whole ledger, or one chat session. |
 | `atlas validate-config [--config PATH]` | Check a config file. |
-| `atlas doctor [--live] [--conformance] [--json]` | Harness CLIs, sign-in status, local daemons, skills, terminal. |
+| `atlas doctor [--live] [--conformance] [--json] [--reap]` | Harness CLIs, sign-in status, local daemons, skills, terminal; `--reap` stops `claude` / `agy` processes left by a crash. |
 | `atlas detect-local [--ensure]` | Probe LM Studio and Ollama and rank local models (`--ensure` starts one). |
 | `atlas stop-local` | Stop or unload only what Atlas started. |
 | `atlas qdrant [query]`, `atlas brain [query]` | Knowledge search from the shell. |
 | `atlas generate-skill <pdf\|folder\|name>` | Document-to-skill generator ([plan](docs/SKILL_GENERATOR_PLAN.md)). |
+| `atlas update [--version vX.Y.Z] [--channel stable\|nightly]` | Install another release from GitHub Releases, SHA-256 checked (installs made with `scripts/install.sh`); nothing to do when that version is already installed. |
+| `atlas uninstall [--purge] [--yes]` | Remove the `atlas` / `lungisi` links and runtime; `--purge` also deletes `~/.atlas` (sessions, config, `.env`). |
 
 ## Configuration
 
@@ -205,7 +209,8 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 1. `--config` or `ATLAS_CONFIG`;
 2. `config/harness.yaml` in the current folder;
 3. `config/models.yaml` in the current folder;
-4. Atlas's own `config/harness.yaml`.
+4. `~/.atlas/config.yaml` (a partial file is merged over Atlas's own `harness.yaml`);
+5. Atlas's own `config/harness.yaml`.
 
 - [`config/harness.yaml`](config/harness.yaml), the everyday profile:
   - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, the size of supervisor guidance (`guidance_max_tokens`), the live step checklist (`agent_tools`), theme, streaming, and Seatbelt for `!commands` (`shell_sandbox`). Every key is listed in [The `chat:` settings](docs/TESTING_AND_DEPLOYING.md#the-chat-settings);

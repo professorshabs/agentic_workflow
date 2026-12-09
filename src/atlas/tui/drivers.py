@@ -1236,7 +1236,11 @@ class HarnessChatDriver:
                         **extra_dir_kw,
                     )
                 elif self.provider == "acp":
-                    acp_adapter = ACPAdapter.from_config({"preset": self.model})
+                    # The agent calls its own model API, so the sandbox lets it reach the
+                    # network; `self.model` is the preset ("agy"), not a model id.
+                    acp_adapter = ACPAdapter.from_config(
+                        {"preset": self.model, "allow_network": True}
+                    )
                     acp_kw: dict[str, Any] = {}
                     if approver_factory is not None:
                         acp_kw["approver"] = approver_factory(resolved_session_ws)
@@ -1254,6 +1258,7 @@ class HarnessChatDriver:
                         prompt_text=effective_prompt,
                         app_dir=resolved_session_ws,
                         sandbox=True,
+                        select_model=False,
                         **acp_kw,
                     )
                     text = inv.text

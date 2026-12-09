@@ -174,7 +174,7 @@ def main() -> None:
         help=(
             "chat driver (gemma, any Claude Code model like sonnet/opus/haiku/fable, "
             "any AGY model like neon-medium/neon-high/carbon/hydrogen/orchestrator, "
-            "or OpenRouter model)"
+            "or an OpenRouter model as openrouter/<id>)"
         ),
     )
     parser.add_argument(
@@ -826,10 +826,13 @@ def main() -> None:
             manifest = _cli_attr("update_atlas")(
                 version=args.version, channel=args.channel, repo=args.repo
             )
-            print(
-                f"Updated Atlas to {manifest['version']} ({manifest['method']}) "
-                f"in {manifest['bin_dir']}"
-            )
+            if manifest.get("unchanged"):
+                print(f"Atlas {manifest['version']} is already installed; nothing to do.")
+            else:
+                print(
+                    f"Updated Atlas to {manifest['version']} ({manifest['method']}) "
+                    f"in {manifest['bin_dir']}"
+                )
         elif args.cmd == "uninstall":
             if args.purge and not args.yes:
                 target_home = _cli_attr("default_atlas_home")()

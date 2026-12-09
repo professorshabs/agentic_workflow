@@ -154,7 +154,11 @@ async def test_plan_uses_playbook_excerpts_and_supervisors_see_them(monkeypatch,
     assert "Test first in small, safe steps." in plan_turn
     assert "playbook excerpts" in plan_turn.lower()
     assert "## Practices" in plan_turn
-    assert "Test first in small, safe steps." in seen["reviews"][0]["context_summary"]
+    review_ctx = seen["reviews"][0]["context_summary"]
+    assert "Test first in small, safe steps." in review_ctx
+    # Marked as data for the supervisors too (ADR 0002 B5), as in the plan turns.
+    excerpt_at = review_ctx.index("Test first in small, safe steps.")
+    assert review_ctx.rfind("<untrusted_tool_result>", 0, excerpt_at) != -1
     assert "Playbooks (ee_playbooks__active): 1 excerpt(s)" in console.export_text()
 
 
@@ -177,8 +181,12 @@ async def test_skills_named_in_plan_are_used_and_nothing_else_is_picked(monkeypa
 
     await sess.handle_slash("plan", topic.split(), topic)
 
-    assert "Use these skills" not in seen["turns"][0]
-    assert "Planning with skills" not in console.export_text()
+    assert "Use these skills" not in seen["turns"][0]  # naming them already activates them
+    out = console.export_text()
+    # Printed like picked skills, and nothing else is picked next to them.
+    assert "Planning with skills: debugging-code (named in the request)" in out
+    assert "designing-frontend" not in out
+    assert "debugging-code" in seen["reviews"][0]["context_summary"]
 
 
 async def test_plan_skills_can_be_switched_off(monkeypatch, tmp_path):

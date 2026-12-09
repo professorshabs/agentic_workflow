@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -160,6 +161,56 @@ def resolve_harness_model(
         return ("claude_code", cleaned, cleaned)
 
     return None
+
+
+OPENROUTER_PREFIX = "openrouter/"
+
+
+def known_model_names(extra_agy_models: Sequence[str] = ()) -> list[str]:
+    """Every chat model name Atlas knows without asking `agy`: Gemma, the Claude Code and agy
+    aliases, the built-in agy ids, and whatever `agy models` listed so far."""
+    names = ["gemma", *_ALIAS_TO_SPEC, *_STATIC_AGY_BY_ID]
+    if _DISCOVERED_AGY_CACHE:
+        names.extend(m.id for m in _DISCOVERED_AGY_CACHE)
+    names.extend(m.strip() for m in extra_agy_models if m.strip())
+    return list(dict.fromkeys(n.lower() for n in names))
+
+
+def _close_model_names(low: str, extra_agy_models: Sequence[str]) -> list[str]:
+    names = known_model_names(extra_agy_models)
+    starts = [n for n in names if n.startswith(low)]
+    if starts:
+        return sorted(starts, key=len)[:3]
+    return difflib.get_close_matches(low, names, n=3, cutoff=0.6)
+
+
+def unknown_model_message(raw: str, *, extra_agy_models: Sequence[str] = ()) -> str | None:
+    """None when `raw` names a chat model Atlas can run (`gemma`, a Claude Code or agy model,
+    or an `openrouter/...` id); otherwise what to tell the user, with the closest names."""
+    name = raw.strip()
+    low = name.lower()
+    if not name:
+        return "Give a model name, or run `/model` to pick one from the list."
+    if low == "gemma":
+        return None
+    if low.startswith(OPENROUTER_PREFIX):
+        if name[len(OPENROUTER_PREFIX) :].strip("/ "):
+            return None
+        return (
+            "An OpenRouter model needs its id after `openrouter/`, "
+            "e.g. `openrouter/anthropic/claude-sonnet-5.5`."
+        )
+    if resolve_harness_model(name, extra_agy_models=extra_agy_models) is not None:
+        return None
+    if "/" in name and ":" not in name:
+        hint = (
+            " OpenRouter models start with `openrouter/`: "
+            f"did you mean `{OPENROUTER_PREFIX}{name}`?"
+        )
+    else:
+        close = _close_model_names(low, extra_agy_models)
+        hint = f" Did you mean {' or '.join(f'`{c}`' for c in close)}?" if close else ""
+    return f"Atlas has no model called `{name}`.{hint} Run `/model` to pick one from the list."
 
 
 def is_harness_model(raw: str, *, extra_agy_models: Sequence[str] = ()) -> bool:

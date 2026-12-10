@@ -153,6 +153,22 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
         isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1
     ):
         raise ValueError("chat.plan_build_attempts must be an integer >= 1")
+    agy_allow = chat.get("agy_allow_commands")
+    if agy_allow is not None:
+        if not isinstance(agy_allow, list):
+            raise ValueError("chat.agy_allow_commands must be a list of commands")
+        for cmd in agy_allow:
+            words = cmd.split() if isinstance(cmd, str) else []
+            if (
+                not words
+                or cmd.strip() == "*"
+                or any(ch in cmd for ch in "$`;|&<>")
+                or words[0] in ("sudo", "doas", "rm")
+            ):
+                raise ValueError(
+                    "chat.agy_allow_commands entries must be plain commands such as "
+                    f"`brain context` (not {cmd!r})"
+                )
     for minutes_key in ("turn_timeout_minutes", "turn_idle_minutes", "plan_check_minutes"):
         minutes = chat.get(minutes_key)
         if minutes is not None and (
@@ -207,6 +223,7 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
         "switch_llm",
         "verify_on_stop",
         "stream_markdown",
+        "render_diagrams",
         "shell_sandbox",
     ):
         if chat.get(flag) is not None and not isinstance(chat.get(flag), bool):

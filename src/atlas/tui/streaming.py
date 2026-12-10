@@ -250,7 +250,9 @@ class LiveMarkdownStreamer:
                 self.buffer.pending_preview(max_lines=self._preview_lines())
             ).strip()
             if preview:
-                self._live.update(self.renderer.build_markdown_renderable(preview))
+                self._live.update(
+                    self.renderer.build_markdown_renderable(preview, draw_diagrams=False)
+                )
             else:
                 self._live.update(Text(""))
 

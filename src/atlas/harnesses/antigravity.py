@@ -345,7 +345,8 @@ def _agy_failure(
 # version; e.g. "a tool required the "command" permission that headless mode cannot prompt
 # for, so it was auto-denied").
 _SKIP_MARKERS = re.compile(
-    r"auto[- ]?denied|soft[- ]?denied|cannot prompt|can't prompt|denied by permission",
+    r"auto[- ]?denied|soft[- ]?denied|cannot prompt|can't prompt|denied by permission"
+    r"|permission check failed|user denied permission",
     re.IGNORECASE,
 )
 
@@ -360,6 +361,63 @@ def agy_skipped_actions(stderr: str, *, limit: int = 5) -> list[str]:
             if len(found) >= limit:
                 break
     return found
+
+
+class _AgyStoppedForApproval(HarnessError):
+    """agy stopped with no reply after commands it couldn't get approved (`denied`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, Any] | None = None,
+        denied: list[str],
+        conversation_id: str | None,
+    ) -> None:
+        super().__init__(message, usage=usage)
+        self.denied = list(denied)
+        self.conversation_id = conversation_id
+
+
+def _agy_stream_denied_actions(stdout: str, *, limit: int = 5) -> list[str]:
+    """Extract denied tool/command labels from `agy --output-format stream-json` output."""
+    specific: list[str] = []
+    generic: list[str] = []
+    for line in stdout.splitlines():
+        obj = _json_line(line)
+        if obj is None:
+            continue
+        etype, payload = _agy_stream_parts(obj)
+        if etype == "step_update":
+            info = payload.get("tool_info")
+            if not isinstance(info, dict):
+                continue
+            err = info.get("error")
+            err_msg = str(err.get("message") or "") if isinstance(err, dict) else str(err or "")
+            if not err_msg or not _SKIP_MARKERS.search(err_msg):
+                continue
+            tool_name = str(payload.get("tool_name") or info.get("name") or "tool").strip()
+            params = info.get("parameters")
+            target = _first_text(params.values()) if isinstance(params, dict) else ""
+            label = f"{tool_name}: {target}" if target else tool_name
+            label = label[:160]
+            if label not in specific:
+                specific.append(label)
+                if len(specific) >= limit:
+                    return specific
+        elif etype in _STREAM_RESULT_TYPES or "denied_actions" in payload:
+            denied = payload.get("denied_actions")
+            if isinstance(denied, list):
+                for item in denied:
+                    if isinstance(item, dict):
+                        display = str(item.get("display_name") or "").strip()
+                        action = str(item.get("action") or "").strip()
+                        label = f"{display} ({action})" if display and action else display or action
+                    else:
+                        label = str(item).strip()
+                    if label and label not in generic:
+                        generic.append(label[:160])
+    return specific or generic[:limit]
 
 
 def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[str, Any]]:
@@ -381,6 +439,7 @@ def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[s
         err_msg = str(parsed.get("error") or parsed.get("message") or raw_status)
         if any(marker in err_msg.lower() for marker in _AUTH_ERROR_MARKERS):
             raise HarnessAuthError(f"Antigravity authentication required: {err_msg}", usage=usage)
+        DEFAULT_QUOTA_GUARD.record_quota_error("agy", err_msg)
         raise HarnessError(f"Antigravity CLI status={raw_status}: {err_msg}", usage=usage)
 
     text = raw
@@ -480,53 +539,87 @@ _STREAM_TEXT_TYPES = frozenset(
 )
 
 
-def _extract_agy_stream_delta(line: str) -> str:
+def _agy_stream_parts(obj: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """`(event type, payload)` of one `stream-json` line.
+
+    agy documents `{"event": "step_update", "conversation_id": ..., "step_update": {...}}`:
+    the type is in `event` and the data under a key of the same name (docs/cli/headless.md).
+    Flat lines with a `type` field (older builds, test fakes) are their own payload.
+    """
+    etype = str(obj.get("event") or obj.get("type") or "").lower()
+    nested = obj.get(etype) if etype else None
+    if isinstance(nested, dict):
+        payload = dict(nested)
+        if not payload.get("conversation_id") and obj.get("conversation_id"):
+            payload["conversation_id"] = obj["conversation_id"]
+        return etype, payload
+    return etype, obj
+
+
+def _agy_reply_text(etype: str, payload: dict[str, Any]) -> str:
+    """Reply text carried by one stream event ("" for the user's own prompt, tools, results)."""
+    if str(payload.get("step_type") or "").lower() == "user_input":
+        return ""
+    if isinstance(payload.get("text_delta"), str):
+        return str(payload["text_delta"])
+    if etype in _STREAM_TEXT_TYPES:
+        return _stream_event_text(payload)
+    return ""
+
+
+def _json_line(line: str) -> dict[str, Any] | None:
     raw = line.strip()
     if not raw.startswith("{"):
-        return ""
+        return None
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _extract_agy_stream_delta(line: str) -> str:
+    obj = _json_line(line)
+    if obj is None:
         return ""
-    if not isinstance(obj, dict):
-        return ""
-    if isinstance(obj.get("text_delta"), str):
-        return str(obj["text_delta"])
-    if str(obj.get("type") or "").lower() in _STREAM_TEXT_TYPES:
-        return _stream_event_text(obj)
-    return ""
+    return _agy_reply_text(*_agy_stream_parts(obj))
+
+
+def _first_text(values: Any) -> str:
+    return next((str(v) for v in values if isinstance(v, str) and v.strip()), "")
 
 
 def _extract_agy_stream_event(line: str) -> dict[str, Any] | None:
     """Extract normalized init/tool/subagent event from an `agy stream-json` NDJSON line."""
-    raw = line.strip()
-    if not raw.startswith("{"):
+    obj = _json_line(line)
+    if obj is None:
         return None
-    try:
-        obj = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    etype = str(obj.get("type") or "").lower()
+    etype, payload = _agy_stream_parts(obj)
     if etype == "init":
-        return {"type": "init", "model": str(obj.get("model") or "")}
+        return {"type": "init", "model": str(payload.get("model") or "")}
     if etype == "step_update":
-        sub = obj.get("subagent_info")
+        sub = payload.get("subagent_info")
         if sub:
-            summary = (
-                str(sub.get("name") or sub.get("task") or sub.get("status") or "subagent")
-                if isinstance(sub, dict)
-                else str(sub)
-            )
+            if isinstance(sub, dict):
+                agents = sub.get("subagents")
+                first = agents[0] if isinstance(agents, list) and agents else {}
+                first = first if isinstance(first, dict) else {}
+                summary = str(
+                    sub.get("name") or sub.get("task") or first.get("role")
+                    or first.get("type_name") or sub.get("status") or "subagent"
+                )
+            else:
+                summary = str(sub)
             return {"type": "subagent", "tool_name": "Subagent", "summary": summary[:120]}
-        tool_name = str(obj.get("tool_name") or "").strip()
+        tool_name = str(payload.get("tool_name") or "").strip()
         if tool_name:
-            info = obj.get("tool_info")
+            info = payload.get("tool_info")
             summary = ""
             if isinstance(info, dict):
-                summary = next(
-                    (str(v) for v in info.values() if isinstance(v, str) and v.strip()), ""
+                params = info.get("parameters")
+                summary = _first_text(params.values()) if isinstance(params, dict) else ""
+                summary = summary or _first_text(
+                    v for k, v in info.items() if k not in ("name", "output")
                 )
             elif isinstance(info, str):
                 summary = info.strip()
@@ -561,38 +654,25 @@ def _parse_agy_stream(stdout: str, *, requested_model: str) -> tuple[str, dict[s
     older binary, or a mock). Prefers the final `result` event; otherwise joins the
     assistant text deltas.
     """
-    events: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            events.append(obj)
-    if len(events) <= 1:
+    events = [obj for line in stdout.splitlines() if (obj := _json_line(line)) is not None]
+    if len(events) <= 1 and not any("event" in e for e in events):
         return _parse_agy_output(stdout, requested_model=requested_model)
 
-    deltas = "".join(
-        _stream_event_text(e)
-        for e in events
-        if str(e.get("type") or "").lower() in _STREAM_TEXT_TYPES
-    )
+    parts = [_agy_stream_parts(e) for e in events]
+    deltas = "".join(_agy_reply_text(etype, payload) for etype, payload in parts)
     conv_id = next(
         (
-            str(e.get("conversation_id") or e.get("session_id"))
-            for e in reversed(events)
-            if e.get("conversation_id") or e.get("session_id")
+            str(p.get("conversation_id") or p.get("session_id"))
+            for _etype, p in reversed(parts)
+            if p.get("conversation_id") or p.get("session_id")
         ),
         None,
     )
     result = next(
         (
-            e
-            for e in reversed(events)
-            if str(e.get("type") or "").lower() in _STREAM_RESULT_TYPES or "status" in e
+            p
+            for etype, p in reversed(parts)
+            if etype in _STREAM_RESULT_TYPES or "status" in p
         ),
         None,
     )
@@ -856,6 +936,53 @@ class AntigravityCLIAdapter(HarnessAdapter):
         prompt_text: str,
         cwd: Path,
         conversation_id: str | None = None,
+        **kwargs: Any,
+    ) -> tuple[str, str | None, HarnessInvocationResult]:
+        """One chat turn through `agy -p` (see `_chat_turn_once`).
+
+        Headless agy can't ask before a command; when one is refused it often stops with no
+        reply. Atlas then asks it once, in the same conversation, to carry on without that
+        command, and counts both runs' tokens.
+        """
+        try:
+            return await self._chat_turn_once(
+                model=model,
+                prompt_text=prompt_text,
+                cwd=cwd,
+                conversation_id=conversation_id,
+                **kwargs,
+            )
+        except _AgyStoppedForApproval as stopped:
+            first = stopped
+        nudge = (
+            "Atlas couldn't approve these commands, so they didn't run: "
+            f"{'; '.join(first.denied)}. Carry on with the task without them: use your file "
+            "tools and read-only commands. If one of them is essential, finish by naming it so "
+            "the user can allow it."
+        )
+        text, conv, inv = await self._chat_turn_once(
+            model=model,
+            prompt_text=nudge,
+            cwd=cwd,
+            conversation_id=first.conversation_id or conversation_id,
+            **kwargs,
+        )
+        counted = {
+            key: int(getattr(inv, key) or 0) + int(first.usage.get(key) or 0)
+            for key in (
+                "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+                "total_tokens",
+            )
+        }
+        return text, conv, inv.model_copy(update=counted)
+
+    async def _chat_turn_once(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        cwd: Path,
+        conversation_id: str | None = None,
         mode: str = "accept-edits",
         timeout_seconds: float = 300.0,
         auth: str | None = None,
@@ -908,6 +1035,8 @@ class AntigravityCLIAdapter(HarnessAdapter):
             if cooldown_reason:
                 raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
 
+            seen_event_steps: set[int] = set()
+
             def _on_agy_line(line: str) -> None:
                 if on_text_delta is not None:
                     chunk = _extract_agy_stream_delta(line)
@@ -916,6 +1045,14 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 if on_event is not None:
                     ev = _extract_agy_stream_event(line)
                     if ev is not None:
+                        obj = _json_line(line)
+                        if obj is not None:
+                            etype, payload = _agy_stream_parts(obj)
+                            step_idx = payload.get("step_index")
+                            if etype == "step_update" and isinstance(step_idx, int):
+                                if step_idx in seen_event_steps:
+                                    return
+                                seen_event_steps.add(step_idx)
                         on_event(ev)
 
             idle_kw: dict[str, Any] = (
@@ -950,8 +1087,12 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
             )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        stream_denied = _agy_stream_denied_actions(out)
+        stderr_skipped = agy_skipped_actions(err)
         if skipped is not None:
-            skipped.extend(agy_skipped_actions(err))
+            for item in (stream_denied or stderr_skipped):
+                if item not in skipped:
+                    skipped.append(item)
         if rc != 0:
             raise _agy_failure(role="chat_driver", rc=rc, stdout=out, stderr=err)
 
@@ -961,8 +1102,26 @@ class AntigravityCLIAdapter(HarnessAdapter):
             else _parse_agy_output(out, requested_model=model)
         )
         if not text.strip():
+            denied = stream_denied or stderr_skipped
+            if denied:
+                raise _AgyStoppedForApproval(
+                    "Antigravity CLI stopped with no reply because headless agy cannot prompt "
+                    f"for permission ({'; '.join(denied)}). Allow commands ahead with "
+                    "`/permissions allow <program>` or `/permissions allow all` (or "
+                    "`/permissions allow web`), or switch to a Claude Code model for live "
+                    "approval prompts.",
+                    usage={
+                        k: v for k, v in meta.items() if k not in ("used_model", "conversation_id")
+                    },
+                    denied=denied,
+                    conversation_id=str(meta.get("conversation_id") or "") or None,
+                )
+            reported = _compact_agy_clauses(err, "")[:400]
+            if reported:
+                DEFAULT_QUOTA_GUARD.record_quota_error("agy", reported)
             raise HarnessError(
-                "Antigravity CLI returned empty output for chat turn.",
+                "Antigravity CLI returned no reply for this chat turn"
+                + (f": {reported}" if reported else " (and reported nothing on stderr)."),
                 usage={k: v for k, v in meta.items() if k not in ("used_model", "conversation_id")},
             )
         next_conv = meta.pop("conversation_id", conversation_id)

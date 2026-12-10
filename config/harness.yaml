@@ -159,6 +159,7 @@ chat:
     ollama_keep_alive: 15m         # auto-unload after 15m idle
   supervisors: [sonnet, neon-medium] # any Claude Code and/or AGY models, asked in parallel (read-only)
   plan_review: true                # /plan: supervisors review PLAN.md, then one revision
+  agy_allow_commands: [brain context]  # commands headless agy may always run (it can't ask); your vault's rules start with `brain context`
   turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
   turn_idle_minutes: 15            # ...and the longest it may go without any output
   plan_build_attempts: 3           # /plan sandbox build: build + fix turns before giving up
@@ -173,6 +174,7 @@ chat:
   openrouter_fallback: ask         # ask | never
   agent_tools: true                # live step checklist + focus line (update_steps/update_focus)
   stream_markdown: false           # opt-in progressive Markdown streaming (or /stream on)
+  render_diagrams: true            # draw ```mermaid blocks in replies as text diagrams (termaid)
   theme: lungisi-dark              # lungisi-dark | lungisi-light | terminal | auto (/theme switches)
   shell_sandbox: false             # true: run !commands under Seatbelt (workspace-only writes)
   escalation:

@@ -1182,24 +1182,55 @@ AGY_HIGH_RISK_PREFIXES = (
 )
 
 
+# Commands that only look (list, read, search, versions), allowed for `agy` without a session
+# approval, like Claude Code's read-only commands: headless agy can't ask, so without a rule
+# even `ls` is skipped. agy matches a rule as a token prefix (`ls` covers `ls -la src`), and
+# `$(...)` or backticks need an exact rule. Left out on purpose: anything that can change files
+# or run another program (`find -exec`, `rg --pre`, `git diff` with an external diff tool,
+# `sed -i`, bare `node` / `npm` / `python`).
+AGY_READ_ONLY_COMMANDS = (
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "stat",
+    "file",
+    "which",
+    "du",
+    "tree",
+    "grep",
+    "git status",
+    "git log",
+    "node --version",
+    "npm --version",
+    "python3 --version",
+    "python --version",
+)
+
+
 def agy_permission_settings(
-    *, allowed_commands: Iterable[str], auto_run_commands: bool, allow_web: bool
-) -> dict[str, Any] | None:
+    *,
+    allowed_commands: Iterable[str],
+    auto_run_commands: bool,
+    allow_web: bool,
+    always_allowed: Iterable[str] = (),
+) -> dict[str, Any]:
     """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`).
 
     Headless `agy` can't ask while it runs, so what the user allowed for the session is
-    allowed up front and everything else is skipped. `None` when nothing is allowed.
+    allowed up front and everything else is skipped. Read-only commands
+    (`AGY_READ_ONLY_COMMANDS`) are always allowed and high-risk ones always denied (deny
+    wins over allow in agy, so `ls && rm -rf x` stays blocked). `always_allowed` adds the
+    commands in `chat.agy_allow_commands` (e.g. `brain context`).
     """
-    allow = [f"command({key})" for key in allowed_commands]
-    deny: list[str] = []
+    deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
     if auto_run_commands:
-        allow.append("command(*)")
-        deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
+        allow = ["command(*)"]
+    else:
+        keys = dict.fromkeys([*AGY_READ_ONLY_COMMANDS, *always_allowed, *allowed_commands])
+        allow = [f"command({key})" for key in keys]
     if allow_web:
         allow.append("read_url(*)")
-    if not allow:
-        return None
-    perms: dict[str, Any] = {"allow": allow}
-    if deny:
-        perms["deny"] = deny
-    return {"permissions": perms}
+    return {"permissions": {"allow": allow, "deny": deny}}

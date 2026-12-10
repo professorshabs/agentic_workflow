@@ -9,6 +9,7 @@ OpenRouter models have no effort levels here. Atlas's default is `medium` (`chat
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from .models import AGY_FALLBACK_MODELS, resolve_harness_model
 
@@ -40,15 +41,26 @@ def agy_level(driver: str) -> str | None:
     return parts[1] if parts is not None else None
 
 
-def bar_model_label(driver: str) -> str:
-    """The model as shown next to its level: an agy variant without its level
-    ("Gemini 4 Neon", as agy shows it), anything else as named."""
+def explicit_agy_level(driver: str) -> str | None:
+    """The effort level only when `driver` itself ends with `-low|-medium|-high|-xhigh|-max`
+    (so `carbon-high` -> `high`, while effort-free `neon` or `claude-opus-5-5` -> None)."""
     if _agy_parts(driver) is None:
-        return driver
-    from .models import format_model_display
+        return None
+    match = _AGY_LEVEL_RE.match(driver.strip().lower())
+    return match["level"] if match else None
 
-    return re.sub(r"\s*\((low|medium|high|xhigh|max)\)$", "", format_model_display(driver),
-                  flags=re.IGNORECASE)
+
+def bar_model_label(driver: str) -> str:
+    """The actual model name shown next to its effort level, without any effort tag
+    ("Gemma 4", "Claude Sonnet 5.5", "Gemini 4 Neon", ...)."""
+    from .models import GEMMA_LABEL, format_model_display, strip_effort_from_label
+
+    cleaned = driver.strip()
+    if cleaned.lower() == "gemma":
+        return GEMMA_LABEL
+    if resolve_harness_model(cleaned) is None:
+        return cleaned
+    return strip_effort_from_label(format_model_display(cleaned))
 
 
 def effort_levels_for(driver: str) -> tuple[str, ...]:
@@ -72,6 +84,22 @@ def agy_model_for_effort(driver: str, level: str) -> str | None:
         return None
     candidate = f"{parts[0]}-{level}"
     return candidate if candidate in _known_agy_ids() else None
+
+
+def nearest_effort(target: str, offered: Sequence[str]) -> str:
+    """`target` if `offered` supports it, else the closest level in `offered` along
+    `EFFORT_LEVELS` (e.g. `max` -> `xhigh` on Neon, `xhigh` -> `high` on Carbon)."""
+    if target in offered:
+        return target
+    if target in EFFORT_LEVELS:
+        target_idx = EFFORT_LEVELS.index(target)
+        ranked = sorted(
+            (lvl for lvl in offered if lvl in EFFORT_LEVELS),
+            key=lambda lvl: (abs(EFFORT_LEVELS.index(lvl) - target_idx), EFFORT_LEVELS.index(lvl)),
+        )
+        if ranked:
+            return ranked[0]
+    return DEFAULT_EFFORT if DEFAULT_EFFORT in offered else offered[0]
 
 
 def effort_label(driver: str, effort: str | None) -> str | None:
@@ -104,5 +132,7 @@ __all__ = [
     "agy_model_for_effort",
     "effort_label",
     "effort_levels_for",
+    "explicit_agy_level",
     "format_duration",
+    "nearest_effort",
 ]

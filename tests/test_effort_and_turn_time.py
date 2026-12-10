@@ -90,7 +90,7 @@ def test_turn_time_format(seconds, text):
 def test_medium_is_the_default_and_shows_next_to_the_model(tmp_path):
     sess, _ = _session(tmp_path)
     assert sess.chat_effort() == "medium"
-    assert "sonnet · medium" in _toolbar(sess)
+    assert "Claude Sonnet 5.5 · medium" in _toolbar(sess)
 
 
 def test_config_can_change_the_default(tmp_path):
@@ -106,7 +106,7 @@ def test_bad_effort_in_config_is_refused(tmp_path):
 async def test_effort_command_sets_and_shows_the_level(tmp_path):
     sess, console = _session(tmp_path)
     assert await sess.handle_slash("effort", ["xhigh"], "xhigh") == "continue"
-    assert sess.meta.effort == "xhigh" and "sonnet · xhigh" in _toolbar(sess)
+    assert sess.meta.effort == "xhigh" and "Claude Sonnet 5.5 · xhigh" in _toolbar(sess)
     assert "Effort: xhigh" in console.export_text()
 
     await sess.handle_slash("effort", ["turbo"], "turbo")
@@ -156,7 +156,7 @@ async def test_model_picker_asks_for_effort_with_medium_selected(tmp_path, monke
     assert effort_card["values"] == ["low", "medium", "high", "xhigh", "max"]
     assert effort_card["initial_value"] == "medium"
     assert sess.meta.driver == "opus" and sess.chat_effort() == "medium"
-    assert "Switched chat driver to 'opus' (medium effort)" in console.export_text()
+    assert "Switched chat driver to 'Claude Opus 5.5' (medium effort)" in console.export_text()
 
 
 async def test_model_name_with_an_effort(tmp_path):
@@ -222,7 +222,7 @@ def test_status_line_shows_effort_and_time_taken(tmp_path):
     renderer = TUIRenderer(BrandIdentity(), Console(file=buf, width=200, force_terminal=False))
     renderer.render_status_bar(sess.meta, effort="medium", elapsed_seconds=83.2)
     line = re.sub(r" [·|] ", " · ", buf.getvalue())
-    assert "sonnet · medium" in line
+    assert "Claude Sonnet 5.5 · medium" in line
     assert "took 1m 23s" in line
 
 

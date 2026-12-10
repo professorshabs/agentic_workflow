@@ -130,12 +130,18 @@ from .effort import (
     bar_model_label,
     effort_label,
     effort_levels_for,
+    explicit_agy_level,
+    nearest_effort,
 )
-from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics
+from .ergonomics import ERGONOMIC_COMMANDS, SessionErgonomics, drop_server_commands
 from .keys import InterruptWatcher
 from .models import (
+    GEMMA_DESCRIPTION,
+    GEMMA_LABEL,
+    base_model_specs,
     discover_available_harness_models,
     format_model_display,
+    format_supervisor_display,
     is_harness_model,
     resolve_harness_model,
     unknown_model_message,
@@ -195,6 +201,14 @@ from .ui_helpers import (
     _guidance_calls as _guidance_calls,
 )
 from .usage import QuotaWindow, fetch_agy_usage
+
+
+def _with_role(name: str, role: str = "supervisor") -> str:
+    """`Claude Opus 5.5 (supervisor)`; a name that already ends in brackets gets the role
+    inside them: `Gemini 4 Neon (medium, supervisor)`."""
+    if name.endswith(")"):
+        return f"{name[:-1]}, {role})"
+    return f"{name} ({role})"
 
 
 class AtlasInteractiveSession:
@@ -303,6 +317,10 @@ class AtlasInteractiveSession:
         self._approval_lock = asyncio.Lock()
         self._stream_json_emit: Callable[[dict[str, Any]], None] | None = None
         self._stream_markdown = bool((router.chat_config() or {}).get("stream_markdown", False))
+        # ```mermaid fences drawn as text diagrams (docs/MERMAID_DIAGRAMS_DESIGN.md).
+        self.renderer.render_diagrams = bool(
+            (router.chat_config() or {}).get("render_diagrams", True)
+        )
         # `!commands` are the user's own; Seatbelt (workspace-only writes, no credential
         # reads, network allowed) is opt-in because it breaks `git push`, global installs...
         self._shell_sandbox = bool((router.chat_config() or {}).get("shell_sandbox", False))
@@ -405,6 +423,23 @@ class AtlasInteractiveSession:
     def folder_trusted(self) -> bool:
         return self.trust.is_trusted(self._real_workspace)
 
+    def _agy_settings(self) -> dict[str, Any]:
+        """agy's permission rules: read-only commands, `chat.agy_allow_commands` (such as
+        `brain context`), and what this session allowed (headless agy can't ask).
+
+        Inside an isolated `/plan` sandbox (when not read-only), allow non-high-risk commands
+        so build tools (`find`, `npm`, `node`, `pytest`, ...) don't stall headless agy; high-risk
+        commands stay denied, and leaving the sandbox immediately restores strict session rules.
+        """
+        extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []
+        in_build_sandbox = self._sandbox is not None and self.meta.permissions != "read-only"
+        return agy_permission_settings(
+            allowed_commands=self.meta.allowed_commands,
+            auto_run_commands=self.meta.auto_run_commands or in_build_sandbox,
+            allow_web=self.meta.allow_web,
+            always_allowed=[str(c) for c in extra],
+        )
+
     async def _harness_works_in_folder(self) -> bool:
         """True when Claude Code / agy should work in the folder itself, not a copy: a trusted
         folder, or a session worktree (already isolated). Asks once per terminal session."""
@@ -452,13 +487,13 @@ class AtlasInteractiveSession:
         offered = effort_levels_for(driver)
         if not offered:
             self.renderer.render_notice(
-                f"{format_model_display(driver)} has no effort levels; effort applies to "
+                f"{bar_model_label(driver)} has no effort levels; effort applies to "
                 "Claude Code and agy models."
             )
             return False
         if level not in offered:
             self.renderer.render_notice(
-                f"{format_model_display(driver)} has no {level} level; it offers "
+                f"{bar_model_label(driver)} has no {level} level; it offers "
                 f"{' | '.join(offered)}."
             )
             return False
@@ -470,16 +505,20 @@ class AtlasInteractiveSession:
         self.store.save_metadata(self.meta)
         if announce:
             self.renderer.render_notice(
-                f"Effort: {level} ({format_model_display(self.meta.driver)}).", style="green"
+                f"Effort: {level} ({bar_model_label(self.meta.driver)}).", style="green"
             )
         return True
 
-    async def _pick_effort(self, driver: str) -> str | None:
+    async def _pick_effort(self, driver: str, *, preferred: str | None = None) -> str | None:
         """Effort card for `driver`, with the current level (medium by default) selected."""
         offered = effort_levels_for(driver)
         if not offered:
             return None
-        current = effort_label(driver, self.meta.effort or self._default_effort())
+        current = (
+            nearest_effort(preferred, offered)
+            if preferred is not None
+            else effort_label(driver, self.meta.effort or self._default_effort())
+        )
         if current not in offered:
             current = DEFAULT_EFFORT if DEFAULT_EFFORT in offered else offered[0]
         notes = {
@@ -490,7 +529,7 @@ class AtlasInteractiveSession:
             "max": "no limit on thinking",
         }
         picked = await self._pick_option(
-            f"Effort for {format_model_display(driver)}",
+            f"Effort for {bar_model_label(driver)}",
             [PickerOption(level, level, notes[level]) for level in offered],
             allow_filter=False,
             allow_hotkeys=False,
@@ -544,6 +583,15 @@ class AtlasInteractiveSession:
     ) -> CheckOutcome:
         """Run a build check (`command`, or Atlas's own checks) in `folder` and say how it
         went; `place` names the folder in the messages."""
+        if command:
+            # A server or watcher never exits (a check saved before Atlas dropped them).
+            command, servers = drop_server_commands(command)
+            if servers:
+                self.renderer.render_notice(
+                    "Left " + ", ".join(f"`{s}`" for s in servers) + " out of the check: it "
+                    "starts a server that never exits.",
+                    style="yellow",
+                )
         label = f"`{command}`" if command else "Atlas's checks (atlas verify)"
         self.renderer.render_notice(f"Running {label} in {place}...", style="cyan")
         self._working.start("Checking the build...")
@@ -1107,20 +1155,26 @@ class AtlasInteractiveSession:
         chat_cfg = self.router.chat_config()
         return list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
 
-    async def _harness_model_options(self) -> list[PickerOption]:
+    async def _harness_model_options(self, *, collapse_effort: bool = True) -> list[PickerOption]:
         specs = await discover_available_harness_models()
-        return [
-            PickerOption(
-                value=s.id,
-                label=f"{s.label} ({s.id})",
-                description=s.description,
-                search_text=f"{s.provider} {s.model} {s.id}",
+        if collapse_effort:
+            specs = base_model_specs(specs)
+        # Supervisors take their effort from their name, so their rows show the level.
+        options: list[PickerOption] = []
+        for s in specs:
+            label = s.label if collapse_effort else format_supervisor_display(s.id)
+            options.append(
+                PickerOption(
+                    value=s.id,
+                    label=label,
+                    description=s.description,
+                    search_text=f"{label} {s.provider} {s.model} {s.id}",
+                )
             )
-            for s in specs
-        ]
+        return options
 
     async def _select_supervisor_models(self) -> list[str] | None:
-        opts = await self._harness_model_options()
+        opts = await self._harness_model_options(collapse_effort=False)
         current_resolved = {
             spec[1].lower()
             for raw in self._active_supervisors()
@@ -1501,7 +1555,7 @@ class AtlasInteractiveSession:
             return "Supervisor consultation limit reached for this turn."
         if self._headless_pipe:
             return "Supervisor consultation requires interactive approval."
-        sup_label = ", ".join(format_model_display(m) for m in sups)
+        sup_label = ", ".join(format_supervisor_display(m) for m in sups)
         topic = (focus or question).strip().replace("\n", " ")[:80]
         if not await self._confirm_yes_no(f"Consult supervisor(s) ({sup_label}) on: {topic}?"):
             return "Supervisor consultation declined by user."
@@ -1940,11 +1994,7 @@ class AtlasInteractiveSession:
                 merger=merger,
                 access=access,
                 approver_factory=self._supervisor_approver,
-                agy_settings=agy_permission_settings(
-                    allowed_commands=self.meta.allowed_commands,
-                    auto_run_commands=self.meta.auto_run_commands,
-                    allow_web=self.meta.allow_web,
-                ),
+                agy_settings=self._agy_settings(),
                 extra_dirs=[Path(d) for d in self.meta.extra_dirs],
                 edits_out=edits,
             )
@@ -1977,7 +2027,7 @@ class AtlasInteractiveSession:
     def _supervisor_approver(self, work: Path, name: str) -> ApprovalHandler:
         """Live approvals for a full-access supervisor working in its copy `work`."""
         return make_harness_approver(
-            self._make_toolkit(workspace=work), who=f"{format_model_display(name)} (supervisor)"
+            self._make_toolkit(workspace=work), who=_with_role(format_supervisor_display(name))
         )
 
     async def _finish_review(
@@ -2012,7 +2062,8 @@ class AtlasInteractiveSession:
         better = self.secret_registry.mask_text(reviewed.better_answer)
         label = f"ATLAS · reviewed by {who}" if answer else f"ATLAS · {who}"
         if "/" in reviewed.consolidator:  # e.g. "claude_code/sonnet": a merge ran
-            label += f" · merged by {format_model_display(reviewed.consolidator.split('/', 1)[1])}"
+            merger = format_supervisor_display(reviewed.consolidator.split("/", 1)[1])
+            label += f" · merged by {merger}"
         self.renderer.render_assistant_response(better, label=label)
 
         # The better answer becomes the latest reply (user/assistant pair, so turns still
@@ -2144,22 +2195,27 @@ class AtlasInteractiveSession:
                 )
             return "continue"
         if name == "model":
+            prev_effort = self.chat_effort() or self.meta.effort
             if not args:
                 harness_opts = await self._harness_model_options()
                 model_opts = [
-                    PickerOption("gemma", "gemma", "Local Gemma 4 (LM Studio / Ollama)"),
+                    PickerOption("gemma", GEMMA_LABEL, GEMMA_DESCRIPTION),
                     *harness_opts,
                 ]
                 picked = await self._pick_option(
-                    f"Switch Model (current: {self.meta.driver})", model_opts
+                    f"Switch Model (current: {bar_model_label(self.meta.driver)})", model_opts
                 )
                 if picked is None:
                     return "continue"
                 choice = picked.value
-                # Then the effort, medium selected unless you chose another level before.
-                wanted_effort = await self._pick_effort(choice) if effort_levels_for(
-                    choice
-                ) else None
+                # Then the effort, keeping the current level (or medium by default) highlighted.
+                wanted_effort = (
+                    await self._pick_effort(
+                        choice, preferred=prev_effort or self._default_effort()
+                    )
+                    if effort_levels_for(choice)
+                    else None
+                )
             else:
                 choice = args[0].strip()
                 wanted_effort = args[1].strip().lower() if len(args) > 1 else None
@@ -2182,9 +2238,16 @@ class AtlasInteractiveSession:
                     self.renderer.render_error(self.bootstrap_result.reason)
                     return "continue"
             self.meta.driver = choice
-            named = agy_level(choice)
-            if wanted_effort is None and named is not None:
-                wanted_effort = named  # an agy model named with its level ("carbon-high")
+            explicit = explicit_agy_level(choice)
+            if wanted_effort is None and explicit is not None:
+                wanted_effort = explicit  # an agy model named with its level ("carbon-high")
+            elif wanted_effort is None and agy_level(choice) is not None:
+                # Effort-free base name (e.g. "neon"): keep the session's effort or nearest.
+                offered = effort_levels_for(choice)
+                if offered:
+                    wanted_effort = nearest_effort(
+                        prev_effort or self._default_effort(), offered
+                    )
             if wanted_effort is not None:
                 self.set_effort(wanted_effort, announce=False)
             else:
@@ -2192,7 +2255,8 @@ class AtlasInteractiveSession:
             level = self.chat_effort()
             effort_txt = f" ({level} effort)" if level else ""
             self.renderer.render_notice(
-                f"Switched chat driver to '{self.meta.driver}'{effort_txt}.", style="green"
+                f"Switched chat driver to '{bar_model_label(self.meta.driver)}'{effort_txt}.",
+                style="green",
             )
             return "continue"
         if name == "effort":
@@ -2928,11 +2992,7 @@ class AtlasInteractiveSession:
                     skill_text=user_text,
                     approver_factory=self._harness_approver_factory(drv),
                     extra_dirs=[Path(d) for d in self.meta.extra_dirs],
-                    agy_settings=agy_permission_settings(
-                        allowed_commands=self.meta.allowed_commands,
-                        auto_run_commands=self.meta.auto_run_commands,
-                        allow_web=self.meta.allow_web,
-                    ),
+                    agy_settings=self._agy_settings(),
                     on_text_delta=_on_delta,
                     recent_history=self.history,
                     **harness_extra_kw,

@@ -269,7 +269,10 @@ async def test_merge_falls_back_to_the_other_merger_then_the_most_confident_revi
     )
     assert res is not None and res.consolidator == "agy/gemini-4-neon-medium"
     assert res.better_answer == "MERGED ANSWER"
-    assert any("Sonnet merge failed" in n and "trying Neon Medium" in n for n in res.notices)
+    assert any(
+        "Claude Sonnet 5.5 merge failed" in n and "trying Gemini 4 Neon (medium)" in n
+        for n in res.notices
+    )
 
     # Neon Medium (chosen) can't merge, e.g. out of quota -> Sonnet merges.
     res_b = await review_answer_parallel(
@@ -390,7 +393,7 @@ async def test_supervise_with_a_model_name_reviews_the_last_answer(monkeypatch, 
     assert sess.meta.supervisors is None  # the saved panel is unchanged
 
     out = console.export_text()
-    assert "Asking Opus to review the last answer" in out
+    assert "Asking Claude Opus 5.5 to review the last answer" in out
     assert "It did not say where to run the retry." in out
     assert "Run `dbt retry` from the DAG" in out or "Run dbt retry from the DAG" in out
     # The better answer is now the latest reply.
@@ -399,11 +402,11 @@ async def test_supervise_with_a_model_name_reviews_the_last_answer(monkeypatch, 
         "content": "Run `dbt retry` from the DAG, at most twice.",
     }
     assert sess.history[-2]["role"] == "user"
-    assert sess.history[-2]["content"].startswith("Supervisor review (Opus)")
+    assert sess.history[-2]["content"].startswith("Supervisor review (Claude Opus 5.5)")
     events = sess.store.read_transcript(sess.meta.session_id)
     assert events[-1]["kind"] == "assistant"
     assert events[-1]["text"] == "Run `dbt retry` from the DAG, at most twice."
-    assert events[-1]["model"] == "Opus"
+    assert events[-1]["model"] == "Claude Opus 5.5"
     roles = [c["role"] for c in sess.session_calls]
     assert roles == ["chat_supervisor"]
 
@@ -462,7 +465,7 @@ async def test_supervising_twice_reviews_the_improved_answer_for_the_original_qu
     await sess.handle_slash("supervise", ["sonnet"], "sonnet")
     assert seen[1]["question"] == QUESTION
     assert seen[1]["answer"] == "Answer v2"
-    assert seen[1]["answered_by"] == "Opus (supervisor)"
+    assert seen[1]["answered_by"] == "Claude Opus 5.5 (supervisor)"
     roles = [m["role"] for m in sess.history]
     assert roles == ["user", "assistant"] * 3  # still alternating for Gemma
 
@@ -903,7 +906,10 @@ async def test_supervise_merger_from_config_and_flag(monkeypatch, tmp_path):
     await sess.handle_slash("supervise", [], "")
     assert seen[-1]["supervisors"] == ["sonnet", "neon-medium"]
     assert seen[-1]["merger"] == "sonnet"
-    assert "Asking Sonnet || Neon Medium to review the last answer" in console.export_text()
+    assert (
+        "Asking Claude Sonnet 5.5 || Gemini 4 Neon (medium) to review the last answer"
+        in console.export_text()
+    )
 
     # chat.review_merger in the config
     sess.router.cfg.setdefault("chat", {})["review_merger"] = "opus"
@@ -943,7 +949,10 @@ async def test_supervise_says_who_merged(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "review_answer_parallel", fake_review)
     await sess.handle_slash("supervise", ["opus,neon-medium"], "opus,neon-medium")
     out = console.export_text()
-    assert "reviewed by Opus || Neon Medium · merged by Sonnet" in out
+    assert (
+        "reviewed by Claude Opus 5.5 || Gemini 4 Neon (medium) · merged by Claude Sonnet 5.5"
+        in out
+    )
 
 
 def test_review_merger_config_validation_and_shipped_default(tmp_path):

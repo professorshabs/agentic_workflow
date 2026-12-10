@@ -69,7 +69,8 @@ from atlas.skills import SkillMatch, rank_skills_for_text, skills_named_in_text
 
 from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
-from .models import is_harness_model, resolve_harness_model
+from .effort import bar_model_label
+from .models import GEMMA_DESCRIPTION, GEMMA_LABEL, is_harness_model, resolve_harness_model
 from .pickers import PickerOption
 from .session import active_branch
 from .supervisors import (
@@ -127,7 +128,8 @@ Use exactly these Markdown headings:
 ## Files (to create or change)
 ## Steps (small steps; each names the test that proves it)
 ## Check (one shell command in a ```sh block that installs, tests and builds the result from a \
-clean folder, e.g. `npm install && npm test -- --run && npm run build`; Atlas runs it)
+clean folder and then exits, e.g. `npm install && npm test -- --run && npm run build`; no dev \
+server or watcher; Atlas runs it)
 ## Risks and open questions
 """
 
@@ -137,9 +139,50 @@ Run the tests each step names before moving on, and report what changed.
 """
 
 _SANDBOX_NOTE = """
-You are building in a sandbox copy of {real}. When you stop, Atlas runs {check} here; when it
-passes, your work is applied to {real}. Install dependencies here, not in {real}.
+You are building in a sandbox copy of {real}. When you stop, Atlas runs {check} here (it
+installs the dependencies too); when it passes, your work is applied to {real}.{commands}
 """
+# Headless agy can't ask before a command, so in the sandbox it may run any command but the
+# high-risk ones (`AtlasInteractiveSession._agy_settings`); outside it, the session's rules.
+_SANDBOX_NOTE_AGY = (
+    " Commands run here without asking, except high-risk ones (sudo, rm -rf, force pushes): "
+    "install and run the tests as you go, but don't start a dev server or watcher, which "
+    "never exits. Atlas runs the check when you stop and sends you any failure."
+)
+_SANDBOX_NOTE_OTHERS = " Install dependencies here, not in {real}."
+
+# Check commands that start a server or watcher never exit, so the check would only time out.
+_SERVER_COMMAND_RE = re.compile(
+    r"^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview|watch)\b"
+    r"|npx\s+(?:vite|serve|http-server|live-server)(?:\s+(?!build\b)\S.*)?$"
+    r"|vite(?:\s+(?!build\b)\S.*)?$"
+    r"|(?:next|nuxt|astro)\s+(?:dev|start|preview)\b"
+    r"|(?:serve|http-server|live-server)\b"
+    r"|python3?\s+-m\s+http\.server\b)"
+)
+
+
+def sandbox_note(driver: str, *, real: Path, check: str) -> str:
+    """What a sandbox build turn is told about where it works and what Atlas checks."""
+    spec = resolve_harness_model(driver)
+    commands = (
+        _SANDBOX_NOTE_AGY
+        if spec is not None and spec[0] == "agy"
+        else _SANDBOX_NOTE_OTHERS.format(real=real)
+    )
+    return _SANDBOX_NOTE.format(real=real, check=check, commands=commands)
+
+
+def drop_server_commands(check: str) -> tuple[str | None, list[str]]:
+    """`check` without the `&&` parts that start a server or watcher (`npm run dev`, `vite`,
+    `python -m http.server` ...), which never exit; also returns the parts dropped."""
+    kept: list[str] = []
+    dropped: list[str] = []
+    for part in (p.strip() for p in check.split("&&")):
+        if not part:
+            continue
+        (dropped if _SERVER_COMMAND_RE.match(part) else kept).append(part)
+    return (" && ".join(kept) or None), dropped
 
 _FIX_PROMPT = """The check failed in the sandbox. Atlas ran:
 {check}
@@ -835,8 +878,14 @@ class SessionErgonomics:
                 seen.add(option.value)
                 options.append(option)
 
-        add(PickerOption(current, f"{current} (current chat model)", "Keep the current model"))
-        add(PickerOption("gemma", "gemma", "Local Gemma 4 (LM Studio / Ollama)"))
+        add(
+            PickerOption(
+                current,
+                f"{bar_model_label(current)} (current chat model)",
+                "Keep the current model",
+            )
+        )
+        add(PickerOption("gemma", GEMMA_LABEL, GEMMA_DESCRIPTION))
         for option in await self.s._harness_model_options():
             add(option)
         picked = await self.s._pick_option(
@@ -889,6 +938,16 @@ class SessionErgonomics:
         check = plan_check_command(plan_text)
         if check is None:
             return None
+        check, servers = drop_server_commands(check)
+        if servers:
+            names = ", ".join(f"`{s}`" for s in servers)
+            self.s.renderer.render_notice(
+                f"Left {names} out of the plan's check: it starts a server that never exits, so "
+                "the check could only time out. Start it yourself once the build is in.",
+                style="yellow",
+            )
+        if check is None:
+            return None
         verdict = PolicyRailSecurityAnalyzer().analyze(
             "run_command", {"command": check}, workspace_root=self.s._real_workspace
         )
@@ -930,7 +989,7 @@ class SessionErgonomics:
         self.s.renderer.render_notice(f"Sandbox: {sandbox.root}", style="cyan")
         gate = f"`{check}`" if check else "its own checks (atlas verify)"
         attempts = max(1, int(self.s.router.chat_config().get("plan_build_attempts", 3)))
-        turn_prompt = prompt + _SANDBOX_NOTE.format(real=sandbox.real, check=gate)
+        turn_prompt = prompt + sandbox_note(self.s.meta.driver, real=sandbox.real, check=gate)
         outcome = None
         for attempt in range(1, attempts + 1):
             await self.s.handle_chat_turn(turn_prompt, knowledge_query=topic)

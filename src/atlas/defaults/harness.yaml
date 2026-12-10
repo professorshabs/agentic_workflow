@@ -116,6 +116,7 @@ chat:
     ollama_keep_alive: 15m
   supervisors: [sonnet, neon-medium]
   plan_review: true
+  agy_allow_commands: []          # extra commands headless agy may always run, e.g. [brain context]
   turn_timeout_minutes: 120
   turn_idle_minutes: 15
   plan_build_attempts: 3
@@ -130,6 +131,7 @@ chat:
   openrouter_fallback: ask
   agent_tools: true
   stream_markdown: false
+  render_diagrams: true
   theme: lungisi-dark
   shell_sandbox: false
   escalation:

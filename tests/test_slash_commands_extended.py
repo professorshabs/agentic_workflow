@@ -88,7 +88,7 @@ def test_argument_completion(tmp_path):
     comp = AtlasCompleter(tmp_path)
     assert _complete(comp, "/permissions a") == ["ask", "auto-edit", "allow"]
     assert _complete(comp, "/goal --") == ["--check", "--max", "--scope", "--no-changes"]
-    assert "neon-medium" in _complete(comp, "/model ne")
+    assert "neon" in _complete(comp, "/model ne")
     assert "haiku" in _complete(comp, "/supervisors ha")
     assert all(cmd in {c for c, _ in SLASH_COMMANDS} for cmd in ARGUMENT_CHOICES)
 

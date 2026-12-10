@@ -126,7 +126,7 @@ async def test_slash_model_still_switches_to_a_known_name(tmp_path: Path) -> Non
     sess, console = _session(tmp_path)
     await sess.handle_slash("model", ["opus"], "opus")
     assert sess.meta.driver == "opus"
-    assert "Switched chat driver to 'opus'" in console.export_text()
+    assert "Switched chat driver to 'Claude Opus 5.5'" in console.export_text()
 
 
 async def test_slash_model_checks_agy_models_before_refusing(

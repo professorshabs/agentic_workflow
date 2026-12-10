@@ -11,6 +11,12 @@ from prompt_toolkit.document import Document
 
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 
+from .models import (
+    harness_completion_choices,
+    model_completion_choices,
+    supervisor_completion_choices,
+)
+
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Switch chat driver (gemma, any Claude Code or AGY model, or openrouter)"),
     ("/supervise", "Supervisors review your last question + answer and write a better one "
@@ -58,34 +64,33 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/exit", "Save and exit interactive session"),
 )
 
-_SUPERVISOR_MODEL_CHOICES: tuple[tuple[str, str], ...] = (
-    ("sonnet", "Claude Sonnet"),
-    ("opus", "Claude Opus"),
-    ("haiku", "Claude Haiku"),
-    ("fable", "Claude Fable"),
-    ("neon-medium", "Gemini 4 Neon (Medium)"),
-    ("neon-high", "Gemini 4 Neon (High)"),
-    ("neon-xhigh", "Gemini 4 Neon (XHigh)"),
-    ("carbon-medium", "Gemini 4 Carbon (Medium)"),
-    ("carbon-high", "Gemini 4 Carbon (High)"),
-    ("hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-    ("hydrogen-high", "Gemini 4 Hydrogen (High)"),
-    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-    ("claude-opus-5-5-high", "Claude Opus 5.5 (High) via agy"),
-    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High) via agy"),
+_HARNESS_MODEL_CHOICES: tuple[tuple[str, str, str], ...] = harness_completion_choices()
+_MODEL_CHOICES: tuple[tuple[str, str, str], ...] = model_completion_choices()
+
+# Supervisors take their effort level from their name, so they list every level.
+_SUPERVISOR_CHOICES: tuple[tuple[str, str, str], ...] = supervisor_completion_choices()
+
+_SUPERVISOR_MODEL_CHOICES: tuple[tuple[str, str], ...] = tuple(
+    (arg, display) for arg, display, _ in _SUPERVISOR_CHOICES
 )
+_HANDOFF_MODEL_CHOICES: tuple[tuple[str, str], ...] = tuple(
+    (arg, display) for arg, display, _ in _HARNESS_MODEL_CHOICES
+)
+
+# Model arguments shown by their names (`display`) with the harness as `meta`, per command.
+_MODEL_DISPLAY_META: dict[str, dict[str, tuple[str, str]]] = {
+    "/model": {arg: (display, meta) for arg, display, meta in _MODEL_CHOICES},
+    "/handoff": {arg: (display, meta) for arg, display, meta in _HARNESS_MODEL_CHOICES},
+    "/supervise": {arg: (display, meta) for arg, display, meta in _SUPERVISOR_CHOICES},
+    "/supervisors": {arg: (display, meta) for arg, display, meta in _SUPERVISOR_CHOICES},
+}
 
 # Fixed argument choices offered after `/<command> `.
 ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
     "/permissions": (("ask", "approve each edit/command"), ("auto-edit", "edits auto, shell asks"),
                      ("read-only", "no edits or shell"),
                      ("allow", "allow a program, all commands or web for this session")),
-    "/model": (
-        ("gemma", "local Gemma 4"),
-        *_SUPERVISOR_MODEL_CHOICES,
-        ("openrouter/", "OpenRouter model id"),
-    ),
+    "/model": tuple((arg, display) for arg, display, _ in _MODEL_CHOICES),
     "/supervise": (
         *_SUPERVISOR_MODEL_CHOICES,
         ("--select", "pick supervisor models interactively"),
@@ -101,7 +106,7 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "/local": (("status", "show the local brain"), ("restart", "restart it"), ("stop", "stop it")),
     "/history": (("on", "save transcripts"), ("off", "ephemeral session")),
-    "/handoff": (("--select", "pick handoff target interactively"), *_SUPERVISOR_MODEL_CHOICES),
+    "/handoff": (("--select", "pick handoff target interactively"), *_HANDOFF_MODEL_CHOICES),
     "/goal": (("--check", "command Atlas runs to verify each step"),
               ("--max", "maximum iterations (default 4)"),
               ("--scope", "allowed file/glob scope for edits"),
@@ -207,8 +212,19 @@ class AtlasCompleter(Completer):
             if cmd == "/artifact":
                 yield from self._artifact_completions(partial)
                 return
+            query = partial.lower()
+            model_meta = _MODEL_DISPLAY_META.get(cmd, {})
             for choice, meta in ARGUMENT_CHOICES.get(cmd, ()):
-                if choice.startswith(partial.lower()):
+                if choice in model_meta:
+                    display, meta_desc = model_meta[choice]
+                    if not query or choice.startswith(query) or query in display.lower():
+                        yield Completion(
+                            choice,
+                            start_position=-len(partial),
+                            display=display,
+                            display_meta=meta_desc,
+                        )
+                elif choice.startswith(query):
                     yield Completion(choice, start_position=-len(partial), display_meta=meta)
             if cmd in ARGUMENT_CHOICES:
                 return

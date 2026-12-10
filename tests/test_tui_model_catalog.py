@@ -186,8 +186,8 @@ def test_resolve_all_claude_and_agy_models_and_reject_non_harness():
     assert resolve_harness_model("") is None
 
     # Display labels
-    assert format_model_display("fable") == "Fable"
-    assert format_model_display("gemini-4-carbon-high") == "Gemini 4 Carbon (High)"
+    assert format_model_display("fable") == "Claude Fable 5.2"
+    assert format_model_display("gemini-4-carbon-high") == "Gemini 4 Carbon"
     assert "claude_code" in format_model_display("claude-custom-1")
 
 

@@ -131,7 +131,10 @@ async def test_each_supervisor_gets_its_own_copy_and_full_tools(tmp_path) -> Non
 
     notes = await apply_supervisor_edits(edits, permission_mode="ask", approval_cb=approve)
     assert (ws / "a.py").read_text() == "A = 2\n" and (ws / "b.py").read_text() == "B = 2\n"
-    assert asked == ["Apply Sonnet's changes?", "Apply Neon Medium's changes?"]
+    assert asked == [
+        "Apply Claude Sonnet 5.5's changes?",
+        "Apply Gemini 4 Neon (medium)'s changes?",
+    ]
     assert all(n.startswith("Applied") for n in notes)
     assert all(not e.copies.root.exists() for e in edits)
 
@@ -155,7 +158,7 @@ async def test_a_diff_touching_files_that_changed_is_skipped(tmp_path) -> None:
     )
     assert (ws / "a.py").read_text() == "A = 2\n"  # first wins, second skipped
     assert (ws / "b.py").read_text() == "B = 3\n"  # untouched files still apply
-    assert notes[1].startswith("Skipped Opus's changes") and "a.py" in notes[1]
+    assert notes[1].startswith("Skipped Claude Opus 5.5's changes") and "a.py" in notes[1]
 
 
 @pytest.mark.parametrize(
@@ -179,7 +182,7 @@ async def test_permission_modes(tmp_path, mode, answer, expected, note) -> None:
 
     notes = await apply_supervisor_edits([edit], permission_mode=mode, approval_cb=approve)
     assert (ws / "a.py").read_text() == expected and note in notes[0]
-    assert asked == ([] if mode != "ask" else ["Apply Sonnet's changes?"])
+    assert asked == ([] if mode != "ask" else ["Apply Claude Sonnet 5.5's changes?"])
     assert not edit.copies.root.exists()
 
 
@@ -343,7 +346,7 @@ async def test_supervise_offers_the_supervisors_changes_after_the_answer(
     assert seen["access"] == "full" and callable(seen["approver_factory"])
     assert (sess.workspace / "a.py").read_text() == "A = 2\n"
     out = console.export_text()
-    assert out.index("Fixed.") < out.index("Applied Opus's changes")
+    assert out.index("Fixed.") < out.index("Applied Claude Opus 5.5's changes")
 
 
 async def _none() -> None:

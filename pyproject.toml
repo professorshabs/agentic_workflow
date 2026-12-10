@@ -15,6 +15,7 @@ dependencies = [
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "rich>=13.7",
+    "termaid>=0.16,<0.17",
     "tiktoken>=0.7",
 ]
 

@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from rich.console import Console
+from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
@@ -21,6 +21,10 @@ from rich.theme import Theme
 from atlas import __version__
 
 from .branding import BrandIdentity, TUITheme, resolve_theme
+from .diagrams import CAPTION as DIAGRAM_CAPTION
+from .diagrams import CAPTION_ASCII as DIAGRAM_CAPTION_ASCII
+from .diagrams import INSTALL_HINT as DIAGRAM_INSTALL_HINT
+from .diagrams import draw_mermaid, split_mermaid_blocks, termaid_installed
 from .session import SessionMetadata
 from .usage import QuotaWindow, format_usage_bar
 
@@ -315,6 +319,10 @@ class TUIRenderer:
         self.console = console or Console()
         self.expandable_details: list[tuple[str, str]] = []
         self._activity_shown_in_turn = False
+        # ```mermaid fences drawn as text diagrams (`chat.render_diagrams`,
+        # docs/MERMAID_DIAGRAMS_DESIGN.md).
+        self.render_diagrams = True
+        self._diagram_install_hint_shown = False
         self.theme_name = "lungisi-dark"
         self.theme: TUITheme = resolve_theme("lungisi-dark", brand)
         self._pushed_theme = False
@@ -701,11 +709,49 @@ class TUIRenderer:
         )
         self.render_markdown(cleaned)
 
-    def build_markdown_renderable(self, text: str) -> Markdown:
+    def build_markdown_renderable(self, text: str, *, draw_diagrams: bool = True) -> RenderableType:
+        """Rich renderable for a reply's Markdown, with ```mermaid fences drawn as diagrams.
+
+        `draw_diagrams=False` keeps them as code: the live streaming preview passes it, because
+        it closes a still-open fence itself and its diagram is only half written.
+        """
         width = max(int(self.console.width or 80), 40)
         adapted = _adapt_wide_tables(text.strip(), width)
         theme = "none" if self._is_plain() else self.theme.code_theme
-        return Markdown(adapted, code_theme=theme)
+        if not draw_diagrams or not self._draws_diagrams():
+            return Markdown(adapted, code_theme=theme)
+        parts = split_mermaid_blocks(adapted)
+        if not any(part.is_mermaid for part in parts):
+            return Markdown(adapted, code_theme=theme)
+        renderables: list[RenderableType] = []
+        for part in parts:
+            if not part.is_mermaid:
+                renderables.append(Markdown(part.text, code_theme=theme))
+                continue
+            drawing = self._draw_diagram(part.text, width)
+            caption_style = "none" if self._is_plain() else "dim"
+            if drawing is None:
+                renderables.append(Markdown(part.raw, code_theme=theme))
+                if not self._diagram_install_hint_shown and not termaid_installed():
+                    self._diagram_install_hint_shown = True  # once per session
+                    renderables.append(Text(DIAGRAM_INSTALL_HINT, style=caption_style))
+                continue
+            caption = DIAGRAM_CAPTION if self._use_unicode() else DIAGRAM_CAPTION_ASCII
+            renderables.extend([Text(""), drawing, Text(caption, style=caption_style)])
+            renderables.append(Text(""))
+        return Group(*renderables)
+
+    def _draws_diagrams(self) -> bool:
+        """Draw Mermaid only for a terminal: piped and headless output keep the source."""
+        return self.render_diagrams and bool(self.console.is_terminal)
+
+    def _draw_diagram(self, source: str, width: int) -> Text | None:
+        plain = self._is_plain()
+        # termaid's colours suit dark backgrounds; light themes get the terminal's text colour.
+        color = not plain and self.theme.code_theme != "ansi_light"
+        return draw_mermaid(
+            source, width=width - 2, use_ascii=not self._use_unicode(), color=color
+        )
 
     def render_markdown(self, text: str) -> None:
         cleaned = text.strip()

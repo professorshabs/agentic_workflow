@@ -23,10 +23,13 @@ HELP_ALL = "Usage: agy\n  --model <m>\n  --add-dir <dir>\n  --settings <file>\n"
 OK_JSON = json.dumps({"status": "SUCCESS", "response": "done", "model": "g"})
 
 
-def test_no_approvals_means_no_settings_file() -> None:
-    assert agy_permission_settings(
-        allowed_commands=[], auto_run_commands=False, allow_web=False
-    ) is None
+def test_no_approvals_still_allows_read_only_commands() -> None:
+    """Without session approvals agy still gets its read-only commands (`ls`, `cat` …) and
+    the high-risk deny rules (tests/test_agy_read_only_commands.py)."""
+    rules = agy_permission_settings(allowed_commands=[], auto_run_commands=False, allow_web=False)
+    assert "command(ls)" in rules["permissions"]["allow"]
+    assert "command(*)" not in rules["permissions"]["allow"]
+    assert "read_url(*)" not in rules["permissions"]["allow"]
 
 
 def test_session_approvals_become_agy_rules() -> None:
@@ -35,11 +38,10 @@ def test_session_approvals_become_agy_rules() -> None:
         auto_run_commands=False,
         allow_web=True,
     )
-    assert rules == {
-        "permissions": {
-            "allow": ["command(git status)", "command(python -m pytest)", "read_url(*)"]
-        }
-    }
+    allow = rules["permissions"]["allow"]
+    for rule in ("command(git status)", "command(python -m pytest)", "read_url(*)"):
+        assert allow.count(rule) == 1
+    assert allow[-1] == "read_url(*)"
 
 
 def test_all_commands_still_denies_high_risk_ones() -> None:

@@ -35,6 +35,19 @@ invisible and was lost when a turn timed out. Everyday chat edits stay in the fo
 6. **Not passing:** nothing touches the folder. The sandbox stays; `/sandbox status | diff |
    apply | discard` manage it, and further messages keep working in it.
 
+## Later changes (2026-12-09)
+- A check part that starts a server or watcher (`npm run dev`, `npm start`, bare `vite`,
+  `python -m http.server` …) is left out of the check with a notice: it never exits, so the
+  check could only time out. The plan prompt asks for a check that exits.
+- In the sandbox, `agy` may run any command but the high-risk ones (sudo, `rm -rf`, force
+  pushes, hard resets): headless agy can't ask, and a refused `find` or `npm` stopped the
+  build. Read-only mode stays read-only, and leaving the sandbox restores the session's rules
+  (`AtlasInteractiveSession._agy_settings`). Its build turn is told so, and not to start a dev
+  server. Claude Code still asks before every command (approved live), and its edits in the
+  sandbox don't ask.
+- Risk: those agy commands are not reviewed one by one; a command can still reach files
+  outside the sandbox. The deny list stops only the high-risk prefixes.
+
 ## Not done / risks
 - The check runs model-written shell (approved with the plan and the card); the policy rail
   blocks the worst patterns only.

@@ -249,7 +249,7 @@ def test_input_line_has_a_border_below_it_in_the_toolbar(monkeypatch, tmp_path):
         monkeypatch.setattr(sess.renderer, "_use_unicode", lambda ok=unicode_ok: ok)
         border, status = sess._prompt_toolbar_text().split("\n", 1)
         assert set(border) == {char} and len(border) >= 10
-        assert "gemma" in status and "?" in status
+        assert "Gemma 4" in status and "?" in status
 
 
 def test_menu_space_is_reserved_only_while_completions_are_open(tmp_path):

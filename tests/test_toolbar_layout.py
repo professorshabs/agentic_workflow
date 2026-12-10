@@ -103,5 +103,5 @@ def test_the_session_toolbar_ends_with_mode_model_effort(tmp_path: Path) -> None
         brand=BrandIdentity(), renderer=TUIRenderer(BrandIdentity(), Console(width=120)),
     )
     line = re.sub(r" [·|] ", " · ", sess._prompt_toolbar_text().splitlines()[-1])
-    assert line.rstrip().endswith("ask · sonnet · medium")
+    assert line.rstrip().endswith("ask · Claude Sonnet 5.5 · medium")
     assert line.lstrip().startswith("proj")

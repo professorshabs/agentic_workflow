@@ -40,7 +40,7 @@ from .handoff import (
     combined_diff,
     copy_folders,
 )
-from .models import format_model_display, resolve_harness_model
+from .models import format_supervisor_display, resolve_harness_model
 
 _WORD_RE = re.compile(r"[a-z0-9_]{4,}")
 # CLI warnings that `agy` puts before the real error, e.g. "warning: --mode plan has no
@@ -169,7 +169,7 @@ def format_supervisors_label(supervisors: list[str] | None = None) -> str:
     labels: list[str] = []
     seen: set[str] = set()
     for raw in items:
-        lbl = format_model_display(raw)
+        lbl = format_supervisor_display(raw)
         if lbl and lbl not in seen:
             seen.add(lbl)
             labels.append(lbl)
@@ -355,7 +355,9 @@ async def consult_supervisors_parallel(
 
     if mutated:
         notices.append(
-            f"Warning: workspace changed during read-only Neon Medium call: {', '.join(mutated)}"
+            "Warning: workspace changed during the read-only "
+            f"{format_supervisors_label([n for h, _, n in selected if h == 'agy'])} call: "
+            f"{', '.join(mutated)}"
         )
 
     valid = [r for r in reports if r.advice is not None]
@@ -394,7 +396,8 @@ async def consult_supervisors_parallel(
         merged = ConflictMergeOutput.model_validate(extract_json_object(arbiter_res.text))
     except Exception as exc:
         notices.append(
-            f"Neon Medium consolidation failed ({short_error(exc)}); falling back to Sonnet."
+            f"{format_supervisor_display('neon-medium')} consolidation failed "
+            f"({short_error(exc)}); falling back to {format_supervisor_display('sonnet')}."
         )
         try:
             arbiter_res = await claude.run_structured(
@@ -413,7 +416,8 @@ async def consult_supervisors_parallel(
             merged = ConflictMergeOutput.model_validate(extract_json_object(arbiter_res.text))
         except Exception as exc2:
             notices.append(
-                f"Sonnet consolidation also failed ({short_error(exc2)}); using merged summary."
+                f"{format_supervisor_display('sonnet')} consolidation also failed "
+                f"({short_error(exc2)}); using merged summary."
             )
             return merge_consensus_advice(reports, mutated=mutated, notices=notices)
 
@@ -436,7 +440,7 @@ async def consult_supervisors_parallel(
 def format_guidance_for_gemma(guidance: ConsolidatedGuidance, *, max_tokens: int = 2000) -> str:
     """Format consolidated guidance as compact Markdown capped at ~`max_tokens`."""
     sup_names = [r.name for r in guidance.individual_reports]
-    sup_label = format_supervisors_label(sup_names) if sup_names else "Sonnet || Neon Medium"
+    sup_label = format_supervisors_label(sup_names or None)
     lines = [
         f"SUPERVISOR GUIDANCE (from {sup_label}):",
         f"Diagnosis: {guidance.diagnosis}",
@@ -562,7 +566,7 @@ async def apply_supervisor_edits(
         for edit in edits:
             if not edit.changes:
                 continue
-            who = format_model_display(edit.name)
+            who = format_supervisor_display(edit.name)
             files = ", ".join(f for c in edit.changes for f in c.files)
             if permission_mode == "read-only":
                 notices.append(f"{who} changed {files} in its copy; read-only mode discarded it.")
@@ -917,7 +921,9 @@ async def review_answer_parallel(
     # The chosen merger first; if it fails, the other of Sonnet / Neon Medium.
     chosen = resolve_harness_model(merger)
     if chosen is None:
-        notices.append(f"Unknown merge model '{merger}'; Sonnet merges instead.")
+        notices.append(
+            f"Unknown merge model '{merger}'; {format_supervisor_display('sonnet')} merges instead."
+        )
         chosen = ("claude_code", "sonnet", "sonnet")
     if not allow_agy_merge_fallback and chosen[0] != "claude_code":
         chosen = ("claude_code", "sonnet", "sonnet")
@@ -964,10 +970,10 @@ async def review_answer_parallel(
             break
         except Exception as exc:
             arbiter_res = None
-            who = format_model_display(m_name)
+            who = format_supervisor_display(m_name)
             nxt = merge_order.index((m_harness, m_model, m_name)) + 1
             then = (
-                f"trying {format_model_display(merge_order[nxt][2])}"
+                f"trying {format_supervisor_display(merge_order[nxt][2])}"
                 if nxt < len(merge_order)
                 else "showing the most confident review"
             )
@@ -977,7 +983,7 @@ async def review_answer_parallel(
             valid,
             key=lambda r: _CONFIDENCE_RANK.get(r.review.confidence if r.review else "", 0),
         )
-        notices.append(f"Showing {format_model_display(best.name)}'s answer unmerged.")
+        notices.append(f"Showing {format_supervisor_display(best.name)}'s answer unmerged.")
         return _from_single(best, "best_single_review")
 
     return ReviewedAnswer(

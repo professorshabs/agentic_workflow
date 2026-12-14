@@ -34,7 +34,9 @@ Decision: option 1 (owner's choice).
   `mermaid diagram · /copy has the source` caption), Markdown… A diagram that can't be drawn
   stays as its original code block.
 - Drawn only when the console is a terminal: piped and headless output keep the Mermaid source.
-  `NO_COLOR` / `TERM=dumb` get an uncoloured drawing (ASCII when the terminal isn't UTF-8).
+  `NO_COLOR` / `TERM=dumb` get an uncoloured ASCII drawing, like the rest of the plain UI
+  (`TUIRenderer._use_unicode` is off in plain mode); otherwise ASCII only when the terminal
+  isn't UTF-8. (Corrected 2026-12-14: the note used to say plain mode kept Unicode.)
   Dark themes use termaid's colours; `lungisi-light` gets the terminal's own text colour.
 - Setting: `chat.render_diagrams: true` (validated as a boolean). `/copy` still copies the raw
   Markdown, Mermaid source included.

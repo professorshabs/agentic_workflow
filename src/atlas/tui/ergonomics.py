@@ -77,7 +77,13 @@ from atlas.skills import SkillMatch, rank_skills_for_text, skills_named_in_text
 from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
 from .effort import bar_model_label
-from .models import GEMMA_DESCRIPTION, GEMMA_LABEL, is_harness_model, resolve_harness_model
+from .models import (
+    GEMMA_DESCRIPTION,
+    GEMMA_LABEL,
+    harness_qualified_name,
+    is_harness_model,
+    resolve_harness_model,
+)
 from .pickers import PickerOption
 from .plan_review import (
     MAX_REQUIREMENTS_CHARS,
@@ -331,6 +337,19 @@ def _count_plan_steps(text: str) -> int:
     if match is None:
         return 0
     return len(re.findall(r"^\s*\d+[.)]\s", match.group(1), flags=re.MULTILINE))
+
+
+def plan_file_header(topic: str) -> str:
+    """PLAN.md's first lines: `# Plan: <request>`. A request of several lines is quoted under
+    a title taken from its first line, so its own headings (a pasted spec's `## Requirements`
+    or `## Check`) are not read as the plan's sections by the lint, the gate or the build."""
+    lines = topic.strip("\n").splitlines()
+    if len(lines) <= 1:
+        return f"# Plan: {topic}"
+    titles = (ln.strip().lstrip("#").strip() for ln in lines)
+    title = next((t for t in titles if t), "request")
+    quoted = "\n".join(f"> {ln}" if ln.strip() else ">" for ln in lines)
+    return f"# Plan: {title}\n\n{quoted}"
 
 
 def _quoted_start(text: str, limit: int = 80) -> str:
@@ -814,8 +833,10 @@ class SessionErgonomics:
         the plan gets a targeted revision listing every open item (at most
         `MAX_PLAN_GATE_REVISIONS`, each checked again); medium and low items alone never
         cause another round. The outcome goes into PLAN.md under `## Review status`."""
-        verifier = review.answered[0]
-        label = format_supervisors_label([verifier])
+        answered = next(r for r in review.reviewers if r.advice is not None)
+        # Ask on the harness that answered (an agy-run `claude-…-high` is not Claude Code's).
+        verifier = harness_qualified_name(answered.name, answered.harness)
+        label = format_supervisors_label([answered.name])
         revisions = 0
         current = plan_text
         last_found = ""  # the previous check's open items, kept if a later check fails
@@ -1095,7 +1116,7 @@ class SessionErgonomics:
         writes one (`review_status=True`), for the plan it checked."""
         if not review_status:
             plan_text = _REVIEW_STATUS_RE.sub("", plan_text).rstrip()
-        content = f"# Plan: {topic}\n\n{plan_text}\n"
+        content = f"{plan_file_header(topic)}\n\n{plan_text}\n"
         store = self.artifacts
         target: Path | None = self.s._real_workspace / PLAN_FILE
         assert target is not None

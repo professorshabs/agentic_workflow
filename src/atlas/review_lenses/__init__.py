@@ -12,7 +12,15 @@ Selection: a lens is triggered when one of its `metadata.triggers` appears in th
 requirements (whole words, plurals allowed). Long requirements (a system, not a small change)
 also get the always-include lenses (analyst, system-architect, test-engineer). Platform
 lenses come first, then roles by number of trigger hits; a lens that conflicts with one
-already picked is skipped; at most `cap` lenses.
+already picked is skipped; at most `cap` lenses, and a cap too small for everything keeps
+the platform lenses and drops roles from the end.
+
+Some platform triggers are ordinary words (`workflows`, `shortcuts`, `composer`, `snapshot`):
+alone they say nothing about the platform ("fix our GitHub workflows"), so one of them alone
+does not pick its platform lens, and neither do several of them together. They count next to
+a distinctive trigger of the lens ("Databricks workflows") or in a qualified form
+("Vertex AI"). The lens files stay as vendored; this rule
+lives here.
 """
 
 from __future__ import annotations
@@ -96,13 +104,44 @@ def load_lenses() -> tuple[ReviewLens, ...]:
     return tuple(sorted(lenses, key=lambda lens: lens.name))
 
 
+COMMON_WORD_TRIGGERS = frozenset({
+    # databricks-platform
+    "workflows", "photon", "dab",
+    # microsoft-fabric-platform
+    "shortcuts", "mirroring", "f2", "f64", "semantic model", "capacity unit",
+    # gcp-platform
+    "composer", "vertex", "cloud storage", "pub/sub", "pubsub",
+    # snowflake-platform
+    "time travel", "fail-safe", "data sharing", "search optimization",
+    # dbt-analytics-engineer
+    "snapshot", "exposures", "semantic layer",
+})
+"""Platform triggers that are also ordinary words ("keyboard shortcuts", "GitHub workflows",
+"a vertex shader"). Ordinary words alone, however many, don't pick a platform lens; they
+count next to a distinctive trigger of the same lens, or in a qualified form
+(`QUALIFIED_FORMS`)."""
+
+QUALIFIED_FORMS: dict[str, tuple[str, ...]] = {
+    "vertex": ("vertex ai",),
+    "composer": ("cloud composer",),
+    "workflows": ("databricks workflows", "lakeflow jobs"),
+}
+
+
+def _mentions(phrase: str, text: str) -> bool:
+    pattern = r"(?<![\w-])" + re.escape(phrase) + r"(?:s|es)?(?![\w-])"
+    return re.search(pattern, text) is not None
+
+
 def _trigger_hits(lens: ReviewLens, text: str) -> int:
-    hits = 0
-    for trigger in lens.triggers:
-        pattern = r"(?<![\w-])" + re.escape(trigger) + r"(?:s|es)?(?![\w-])"
-        if re.search(pattern, text):
-            hits += 1
-    return hits
+    hits = [trigger for trigger in lens.triggers if _mentions(trigger, text)]
+    if lens.kind == "platform" and all(hit in COMMON_WORD_TRIGGERS for hit in hits):
+        qualified = any(
+            _mentions(form, text) for hit in hits for form in QUALIFIED_FORMS.get(hit, ())
+        )
+        if not qualified:
+            return 0
+    return len(hits)
 
 
 def select_lenses(
@@ -132,7 +171,18 @@ def select_lenses(
         if lens.name in names or clashes:
             continue
         picked.append(lens)
-    return picked[:cap]
+    if len(picked) <= cap:
+        return picked
+    # Too many: keep the platform lenses, then fill with roles in their order.
+    platform_count = sum(1 for lens in picked if lens.kind == "platform")
+    role_slots = max(cap - platform_count, 0)
+    kept: list[ReviewLens] = []
+    for lens in picked:
+        if lens.kind == "platform" or role_slots > 0:
+            if lens.kind != "platform":
+                role_slots -= 1
+            kept.append(lens)
+    return kept[:cap]
 
 
 def lenses_prompt_block(lenses: list[ReviewLens]) -> str:

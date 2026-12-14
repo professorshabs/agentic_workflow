@@ -644,7 +644,26 @@ class AtlasInteractiveSession:
                 style="yellow",
             )
             return False
-        note = sandbox.apply(changes)
+        # Look again right before writing: the questions above can stay open for a long time,
+        # and an edit you made meanwhile must not be overwritten without asking.
+        # Any edit to a file the build changes (one you already agreed to overwrite included)
+        # shows up as a different state; the diff text alone is cut for long builds.
+        fresh = sandbox.changes()
+        if fresh.files != changes.files or fresh.state != changes.state:
+            changed = (
+                [c for c in fresh.conflicts if c not in changes.conflicts]
+                or sorted(set(fresh.files) ^ set(changes.files))
+                or fresh.conflicts
+                or ["the build's files"]
+            )
+            self.renderer.render_notice(
+                f"Nothing applied: {', '.join(changed[:12])} changed while Atlas was asking. "
+                "The sandbox stays; `/sandbox diff` shows the build and `/sandbox apply` asks "
+                "again.",
+                style="yellow",
+            )
+            return False
+        note = sandbox.apply(fresh)
         self.renderer.render_notice(
             f"Applied the sandbox build to {sandbox.real}: {len(changes.files)} file(s)."
             + note,

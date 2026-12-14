@@ -214,3 +214,54 @@ fixes".
 - Fresh reviews: phase 1 had 4 Important findings, then 1 more on re-review; phase 2 had three
   rounds (2 Important, then 1, then none) and its Minor `make -C` point. All were fixed with
   tests.
+
+## Fixes after the code review (2026-12-14)
+
+A two-axis review (standards and spec) of the unpushed work found these; each has a test in
+`tests/test_code_review_fixes.py` that failed before the fix.
+
+- **`missing_check_tests` counted tests that don't run.** A plain text match on the path
+  decided first, so `test -f tests/test_api.py`, `ls …` and `pytest --ignore=…` all "ran" the
+  file (this also masked the phase 2 `test -f` fix). Now a test counts only when a runner is
+  given it (or a folder holding it), when it is run directly (`python tests/test_a.py`,
+  `python -m unittest …`, `./tests/test_a.py`, `node --test`), or when a whole-suite command
+  covers it. Runners are language-aware: `pytest -q` covers `.py` tests only, `go test` Go
+  tests, vitest/jest/mocha/playwright/cypress/`node --test`/`bun test` JS/TS tests; `npm test`,
+  `npm run test:unit`, `make test` and test scripts may run anything. `--ignore` and a
+  whole-file `--deselect` exclude. Wrappers are looked through: `uv run`, `uvx`, `pipx run`,
+  `conda run`, `npx`, `pnpm exec` / `dlx` / `pnpm vitest`, `xvfb-run`, `timeout`,
+  `bash -c '…'`. (The fresh review caught the first version dropping these forms.)
+- **`~~~` fences** are read like ```` ``` ```` fences (the check, the section reader and the
+  structure lint).
+- **The lint looks through `VAR=value` prefixes** (`AWS_PROFILE=dev aws s3 ls` is flagged),
+  and still reads them for the real-environment rule (`DEPLOY_ENV=prod pytest …` is flagged).
+- **A pasted spec's headings were read as the plan's.** PLAN.md starts with
+  `# Plan: {request}`; a spec with its own `## Requirements` or `## Check` came first, so the
+  pre-build lint and the build's check read the spec. A request of several lines is now quoted
+  under a title from its first line (`plan_file_header`); one-line requests are unchanged.
+- **Ordinary words picked platform lenses** ("keyboard shortcuts" → Microsoft Fabric, "GitHub
+  workflows" → Databricks, "composer" → GCP), and their design heuristics went into the first
+  draft. A trigger in `review_lenses.COMMON_WORD_TRIGGERS` alone no longer picks its platform
+  lens; it counts next to any other trigger of that lens or in a qualified form ("Vertex AI").
+  The set holds only words that are ambiguous in ordinary requests; product names such as
+  Cloud Run, Looker, Synapse or Purview still pick their lens alone. The vendored lens files
+  are unchanged. The data_dev spec still gets the same 7 lenses.
+- **A cap smaller than the core lenses dropped the platform lens.** Roles are dropped first;
+  the order is unchanged when everything fits.
+- **The coverage check could switch harness.** A reply records the bare model name; an
+  agy-run `claude-opus-6-high` was then asked again on Claude Code.
+  `models.harness_qualified_name` adds `agy:` / `claude:` when the bare name would resolve
+  elsewhere.
+
+- **The sandbox apply** (`apply_plan_sandbox`, not a `/plan` review item but found in the same
+  pass) looked at your folder before the approval card and wrote after it. It now takes the
+  changes again right before writing and applies nothing if the file set or the diff changed
+  (an edit to a file you already agreed to overwrite included).
+
+Fresh review (AGENTS.md step 6): round 1 found 3 Important (wrapper and package-manager forms
+no longer counted, the ordinary-word list holding product names, `ENV=prod` no longer flagged)
+and 4 Minor; all fixed with tests.
+
+Not changed (owner's call, or needs real-harness evidence): the prompt and lens changes still
+need the data_dev rerun on the Mac; the `/plan` review has no verify-commands field (the
+escalation report has one).

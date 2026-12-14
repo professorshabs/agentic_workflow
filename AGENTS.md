@@ -52,7 +52,7 @@ The spec-to-app pipeline was removed on 2026-12-03; older plans in `docs/` are h
 Run from the repo root (in a sandbox, keep caches off):
 
 ```bash
-ruff check .                                  # ruff --no-cache check . in a sandbox
+ruff check .                                  # ruff check --no-cache . in a sandbox
 mypy src/ --ignore-missing-imports            # add --no-incremental --cache-dir=/dev/null
 PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider
 ```

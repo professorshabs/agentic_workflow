@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from rich.console import Console
 
 from atlas.router import ModelRouter
 from atlas.tui.app import AtlasInteractiveSession, build_command_palette_options
 from atlas.tui.branding import BrandIdentity
+from atlas.tui.models import AGY_FALLBACK_MODELS, CLAUDE_CODE_MODELS
 from atlas.tui.pickers import PickerOption, PickerState, select_option
 from atlas.tui.renderer import TUIRenderer
 from atlas.tui.session import SessionStore
@@ -39,6 +41,16 @@ def _session(tmp_path: Path, *, width: int = 100) -> tuple[AtlasInteractiveSessi
         renderer=renderer,
     )
     return sess, console
+
+
+@pytest.fixture(autouse=True)
+def _offline_model_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `/model` picker lists the harness models (`agy models`): never run the real CLI."""
+
+    async def fake_discover(**_kwargs: Any) -> list[Any]:
+        return [*CLAUDE_CODE_MODELS, *AGY_FALLBACK_MODELS]
+
+    monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", fake_discover)
 
 
 def test_picker_state_navigation_filtering_and_hotkeys():

@@ -22,10 +22,13 @@ def _rules(**kw: object) -> dict:
 
 def test_reading_and_listing_need_no_session_approval() -> None:
     allow = _rules()["permissions"]["allow"]
-    for cmd in ("ls", "pwd", "cat", "head", "tail", "wc", "grep", "git status", "git log",
+    for cmd in ("ls", "pwd", "cat", "head", "tail", "wc", "grep", "git status",
                 "node --version", "npm --version"):
         assert f"command({cmd})" in allow
     assert "command(*)" not in allow
+    # `git log` left the list on 2026-12-14: a prefix rule also allows `git log --output=F`,
+    # which writes a file (tests/test_code_review_fixes.py).
+    assert "command(git log)" not in allow
 
 
 def test_commands_that_change_things_or_run_programs_are_not_on_the_list() -> None:

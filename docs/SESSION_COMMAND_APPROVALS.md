@@ -54,3 +54,31 @@ Edits already have "Auto-edit (session)"; commands had no session option.
 
 ## Evidence
 `tests/test_session_command_approvals.py`; full suite, ruff, mypy.
+
+## As built for `agy` (recorded 2026-12-14)
+The agy part was built on 2026-12-09/10 without its own note; this records what the code does.
+
+- **Why:** headless `agy -p` can't ask before a command, so without a rule even `ls` is
+  skipped and agy often stops with no reply.
+- **Rules file:** `agy_permission_settings` (`tui/tools.py`) writes the session approvals as an
+  `agy --settings` file.
+  - Allowed: `AGY_READ_ONLY_COMMANDS` always, `chat.agy_allow_commands` (plain commands only,
+    validated in `config_loader.py`; the owner's config allows `brain context`), and the
+    session's allowed commands. "All commands" becomes `command(*)`.
+  - Denied: `AGY_HIGH_RISK_PREFIXES` (deny beats allow in agy, so `ls && rm -rf x` stays
+    blocked).
+- **The read-only list:** `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `stat`, `which`, `du`,
+  `grep`, `git status` and version checks. agy matches a rule as a token prefix, so a rule
+  also allows every option.
+  - On 2026-12-14 `git log`, `tree` and `file` were removed: `git log --output=F`,
+    `tree -o F` and `file -C` write files.
+  - Test: `tests/test_code_review_fixes.py::test_read_only_agy_commands_cannot_write_files`.
+- **"Carry on" retry:** when agy stops with no reply after refused commands
+  (`_AgyStoppedForApproval`), `run_chat_turn` (`harnesses/antigravity.py`) asks once, in the
+  same conversation, to carry on without them, naming them, and to finish by naming any that
+  is essential.
+  - Both runs' tokens are counted.
+  - It is one retry, never a loop, and it can't grant anything: the rules file is the same.
+- **Open:** whether agy treats shell redirections (`cat a > b`) as matching the `cat` rule is
+  not verified. A live check on the Mac (`ATLAS_AGY_CONTRACT=1`) should settle it; until then,
+  treat it as a possible gap.

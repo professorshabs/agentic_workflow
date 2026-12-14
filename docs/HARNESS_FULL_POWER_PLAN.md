@@ -365,6 +365,46 @@ Measured directly on 2026-12-07 (before → after Phase 1):
 
 ## 9. Codebase Architecture Deepening Candidates (`improve-codebase-architecture`)
 
+> **Second pass (2026-12-14, Claude, `improve-codebase-architecture`).** Checked against the
+> working tree at `7d6f1eb` plus the then-uncommitted `/plan` upgrade; an HTML report with
+> before/after diagrams was given to the owner. What the code showed:
+> - **#3 regressed.** `tui/app.py` grew from 3,143 lines right after the 12-07 split to 3,551
+>   (94 methods), and `tui/ergonomics.py` from 1,299 to 2,009. Trust, sandbox, effort,
+>   `/supervise` and approvals landed back in `AtlasInteractiveSession`.
+> - **#1 half held.** Checkpoints and worktrees held; copy → diff → apply was copied again
+>   into `plan_sandbox.py` and `drivers.py`.
+> - **#2 reshaped.** The process half is in `process_group.py`; what remains is each caller
+>   turning "read-only" or "full access in a copy" into vendor flags (new #6 below).
+> - **#4 unchanged; #5 and #6 held.** New dead code since #6: `HarnessChatDriver.MODEL_MAP`,
+>   test-only `PresetPolicy`, and unreachable `copy` / `export` entries in
+>   `SessionErgonomics.handle`.
+>
+> New candidates, strongest first. Interfaces wait until the owner picks one.
+> 1. **Working-copy module** (Strong, local-substitutable). Four flows copy, diff and apply
+>    with three conflict rules. The sandbox apply checked your edits before the approval card
+>    and wrote after it; that gap was fixed on 2026-12-14 in `apply_plan_sandbox`, but the
+>    shape that allowed it remains. **Top recommendation.** Research on how other coding
+>    agents isolate and apply edits (2026-12-14) is in the owner's brain vault:
+>    `machine/projects/atlas/claude-research/coding-agent-edit-isolation.md` (summary:
+>    `machine/wiki/syntheses/atlas-edit-isolation.md`).
+> 2. **Chat turn module behind one driver seam** (Strong). `handle_chat_turn` (~340 lines)
+>    calls three drivers with three keyword sets; `/plan` and `/goal` read the answer back
+>    from history; tests patch driver classes 34 times in 14 files.
+> 3. **Session workspace and permission policy** (Strong). `_real_workspace` is read in 25
+>    places and the checkpoint store is rebuilt in 6. Approval answers are interpreted twice.
+>    ADR 0002 B8's `ConfirmationPolicy` / `PresetPolicy` exist but chat passes
+>    `NeverConfirm()`: adopt B8 as this seam or delete it.
+> 4. **`/plan` flow module behind a narrow session interface** (Strong). It makes 245 `self.s.`
+>    references, touching 17 private session members, and switches model through
+>    `handle_slash("model")`.
+> 5. **Chat model identity and selection** (Worth exploring). A positional tuple is read at 23
+>    call sites, `"gemma"` is compared in 17 places, and effort levels are defined in 4 places
+>    (see [MODEL_NAMES_DESIGN.md](MODEL_NAMES_DESIGN.md)).
+> 6. **Harness role calls by access level** (Worth exploring). `supervisors.py` alone has
+>    7 provider switches, and the agy settings file is written in 2 places.
+> 7. **Typed chat settings** (Speculative). About 50 raw `chat_config().get()` reads restate
+>    the YAML defaults (`[sonnet, neon-medium]` 4 times in `app.py`).
+
 Largest files in `src/atlas/` today: `tui/app.py` (3,414 L; `AtlasInteractiveSession` = 2,757 L, 68 methods), `harnesses/antigravity.py` (1,512 L), `harnesses/acp.py` (1,383 L), `tui/ergonomics.py` (1,282 L), `tui/drivers.py` (1,198 L), `tui/tools.py` (1,140 L), `harnesses/local_openai.py` (1,078 L), `knowledge.py` (1,034 L), `router.py` (1,020 L), `tui/supervisors.py` (1,016 L), `local_bootstrap.py` (949 L), `harnesses/claude_code.py` (920 L).
 
 | # | Deepening Candidate | Strength | Dependency Category | Modules & Files Involved | ADR Notes |

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 from prompt_toolkit.document import Document
 from rich.console import Console
 
@@ -32,6 +33,16 @@ CFG = (
 )
 
 _EFFORT_IN_NAME_RE = re.compile(r"\b(low|medium|high|xhigh|max)\b", re.IGNORECASE)
+
+
+@pytest.fixture(autouse=True)
+def _offline_model_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/model` may list the harness models (`agy models`): never run the real CLI here."""
+
+    async def fake_discover(**_kwargs: Any) -> list[Any]:
+        return [*CLAUDE_CODE_MODELS, *AGY_FALLBACK_MODELS]
+
+    monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", fake_discover)
 
 
 def _session(tmp_path: Path, driver: str = "gemma") -> tuple[AtlasInteractiveSession, Console]:

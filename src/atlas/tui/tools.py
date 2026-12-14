@@ -1187,7 +1187,8 @@ AGY_HIGH_RISK_PREFIXES = (
 # even `ls` is skipped. agy matches a rule as a token prefix (`ls` covers `ls -la src`), and
 # `$(...)` or backticks need an exact rule. Left out on purpose: anything that can change files
 # or run another program (`find -exec`, `rg --pre`, `git diff` with an external diff tool,
-# `sed -i`, bare `node` / `npm` / `python`).
+# `sed -i`, bare `node` / `npm` / `python`), including through an option, since a prefix rule
+# also allows every option: `git log --output=F`, `tree -o F` and `file -C` write files.
 AGY_READ_ONLY_COMMANDS = (
     "ls",
     "pwd",
@@ -1196,13 +1197,10 @@ AGY_READ_ONLY_COMMANDS = (
     "tail",
     "wc",
     "stat",
-    "file",
     "which",
     "du",
-    "tree",
     "grep",
     "git status",
-    "git log",
     "node --version",
     "npm --version",
     "python3 --version",

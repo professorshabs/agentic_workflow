@@ -88,8 +88,9 @@ def agy_model_for_effort(driver: str, level: str) -> str | None:
 
 def nearest_effort(target: str, offered: Sequence[str]) -> str:
     """`target` if `offered` supports it, else the closest level in `offered` along
-    `EFFORT_LEVELS` (e.g. `max` -> `xhigh` on Neon, `xhigh` -> `high` on Carbon)."""
-    if target in offered:
+    `EFFORT_LEVELS` (e.g. `max` -> `xhigh` on Neon, `xhigh` -> `high` on Carbon); `target`
+    unchanged when nothing is offered."""
+    if target in offered or not offered:
         return target
     if target in EFFORT_LEVELS:
         target_idx = EFFORT_LEVELS.index(target)

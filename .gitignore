@@ -22,3 +22,4 @@ build/
 answers.json
 .worktrees/
 .t3code_ref/
+uv.lock

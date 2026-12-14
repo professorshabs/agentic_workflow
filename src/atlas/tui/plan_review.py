@@ -414,42 +414,66 @@ async def verify_plan_revision(
 
 _HEADING_LINE_RE = re.compile(r"^#{1,3}\s")
 _CHECK_HEADING_RE = re.compile(r"^#{1,3}\s*check\b", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
-def _check_section(plan_text: str) -> str | None:
-    """The text under the plan's `## Check` heading, up to the next heading outside a fenced
-    block (a `# comment` line inside the block is not a heading)."""
+def _fence_after(line: str, fence: str | None) -> str | None:
+    """The open code fence after `line` (None outside one): a ``` or ~~~ line opens a fence,
+    and only a line starting with the same marker closes it."""
+    match = _FENCE_RE.match(line)
+    if match is None:
+        return fence
+    marker = match.group(1)
+    if fence is None:
+        return marker
+    closes = (
+        marker[0] == fence[0] and len(marker) >= len(fence)
+        and not line.strip()[len(marker):].strip()  # a closing fence has no info string
+    )
+    return None if closes else fence
+
+
+def _section_body(plan_text: str, heading_re: re.Pattern[str]) -> str | None:
+    """Body lines under the first heading matching `heading_re` outside fenced code, up to
+    the next heading outside a fence (a `# comment` line inside a fence is not a heading)."""
     lines = plan_text.splitlines()
     start: int | None = None
-    in_fence = False
+    fence: str | None = None
     for idx, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-        elif not in_fence and _CHECK_HEADING_RE.match(line):
+        was_open = fence is not None
+        fence = _fence_after(line, fence)
+        if not was_open and fence is None and heading_re.match(line):
             start = idx
             break
     if start is None:
         return None
     body: list[str] = []
-    in_fence = False
+    fence = None
     for line in lines[start + 1 :]:
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-        elif not in_fence and _HEADING_LINE_RE.match(line):
+        was_open = fence is not None
+        fence = _fence_after(line, fence)
+        if not was_open and fence is None and _HEADING_LINE_RE.match(line):
             break
         body.append(line)
-    return "\n".join(body) + "\n"
+    return "\n".join(body)
+
+
+def _check_section(plan_text: str) -> str | None:
+    """The text under the plan's `## Check` heading (see `_section_body`)."""
+    body = _section_body(plan_text, _CHECK_HEADING_RE)
+    return None if body is None else body + "\n"
 
 
 def plan_check_command(plan_text: str) -> str | None:
     """The shell command under the plan's `## Check` heading: a code block's lines joined
-    with `&&`, else the first inline code span, else the first line ("$ " dropped)."""
+    with `&&` (``` or ~~~ fences), else the first inline code span, else the first line
+    ("$ " dropped)."""
     body = _check_section(plan_text)
     if body is None:
         return None
-    fence = re.search(r"```[^\n]*\n(.*?)```", body, re.DOTALL)
+    fence = re.search(r"(`{3,}|~{3,})[^\n]*\n(.*?)\1", body, re.DOTALL)
     if fence is not None:
-        return _join_shell_lines(fence.group(1)) or None
+        return _join_shell_lines(fence.group(2)) or None
     inline = re.search(r"`([^`\n]+)`", body)
     if inline is not None:
         return inline.group(1).strip() or None
@@ -539,33 +563,40 @@ def _has_unquoted_pipe(part: str) -> bool:
     return False
 
 
+_ENV_PREFIX_RE = re.compile(
+    r"""^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+)+"""
+)
+
+
 def lint_check_command(check: str) -> list[str]:
     """Problems with a plan's check command that need no model to see: a bare `grep` that
     passes only when it finds a match, a command that changes a real environment, and one
-    that needs cloud credentials (the check runs from a clean folder without them)."""
+    that needs cloud credentials (the check runs from a clean folder without them).
+    Leading `VAR=value` assignments (and `env`) are looked through."""
     issues: list[str] = []
     for raw in check.split("&&"):
         part = raw.strip()
         if not part:
             continue
-        if _NEGATED_GREP_RE.match(part):
+        cmd = _ENV_PREFIX_RE.sub("", part)
+        if _NEGATED_GREP_RE.match(cmd):
             issues.append(
                 f"`{part}` also passes on a missing or empty folder, and fails on code that "
                 "names the thing in order to deny it: assert the property with a test instead "
                 "(a test on the output, or a policy test on the generated config)."
             )
-        elif _GREP_RE.match(part) and not _has_unquoted_pipe(part):
+        elif _GREP_RE.match(cmd) and not _has_unquoted_pipe(cmd):
             issues.append(
                 f"`{part}` passes only when it finds a match, and `! grep` also passes on a "
                 "missing or empty folder: assert the property with a test instead (a test on "
                 "the output, or a policy test on the generated config)."
             )
-        elif _REAL_ENV_RE.search(part):
+        elif _REAL_ENV_RE.search(part):  # the original: `DEPLOY_ENV=prod …` targets prod
             issues.append(
                 f"`{part}` changes or targets a real environment; the check must not "
                 "(plan and validate only, against a synthetic or dev target)."
             )
-        elif _CREDENTIALS_RE.match(part):
+        elif _CREDENTIALS_RE.match(cmd):
             issues.append(
                 f"`{part}` needs cloud credentials, which the check (run from a clean "
                 "folder) does not have; run it in CI instead and keep the check offline."
@@ -615,6 +646,18 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _REDIRECT_RE = re.compile(r"^\d*[<>]")
 _RUN_WRAPPERS = {"uv", "poetry", "pdm", "hatch", "pipenv", "rye", "coverage"}  # `<tool> run`
 _PREFIX_WRAPPERS = {"npx", "bunx", "pnpx", "time", "env", "exec", "nice"}
+# `<tool> [flags] <command>`, with the flags that take a value.
+_FLAG_WRAPPERS = {
+    "uvx": {"--with", "--from", "--python", "-p"},
+    "xvfb-run": {"-s", "--server-args", "-n", "--server-num", "-e", "--error-file",
+                 "-f", "--auth-file", "-w", "--wait"},
+}
+# `<tool> run [flags] <command>`.
+_RUN_FLAG_WRAPPERS = {
+    "pipx": {"--spec", "--python"},
+    "conda": {"-n", "--name", "-p", "--prefix"},
+    "micromamba": {"-n", "--name", "-p", "--prefix"},
+}
 _WRAPPER_VALUE_FLAGS = {"--with", "--python", "-p", "--extra", "--group", "--package",
                         "--directory", "--env", "-e", "--source", "--rcfile"}
 _PYTEST_VALUE_FLAGS = {
@@ -625,6 +668,24 @@ _PYTEST_VALUE_FLAGS = {
 }
 _GO_VALUE_FLAGS = {"-run", "-timeout", "-count", "-p", "-tags", "-coverprofile", "-bench", "-cpu"}
 _JS_VALUE_FLAGS = {"--config", "-c", "--reporter", "--project", "--testNamePattern", "-t"}
+_NODE_VALUE_FLAGS = {
+    "--import", "--require", "-r", "--loader", "--experimental-loader", "--test-reporter",
+    "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern",
+    "--test-concurrency", "--test-timeout", "--env-file", "--conditions", "-C",
+    # bun test / deno test
+    "--timeout", "--preload", "--rerun-each", "--coverage-dir", "--coverage-reporter",
+    "--filter", "--reporter", "--config", "-c",
+}
+_PLAYWRIGHT_VALUE_FLAGS = {
+    "--project", "--config", "-c", "--grep", "-g", "--grep-invert", "--reporter",
+    "--workers", "-j", "--retries", "--timeout", "--shard", "--repeat-each", "--output",
+}
+_PM_SUBCOMMANDS = {  # npm/pnpm/yarn/bun words that are not a program to run
+    "install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "up", "upgrade",
+    "build", "start", "dev", "lint", "init", "create", "publish", "pack", "link", "audit",
+    "outdated", "why", "list", "ls", "config", "set", "store", "cache", "prune", "dedupe",
+    "rebuild", "version", "login", "logout", "whoami", "info", "view", "help",
+}
 _NPM_DIR_FLAGS = {"--prefix", "-C", "--dir", "--cwd"}
 _MAKE_TEST_TARGET_RE = re.compile(r"(?:test|tests|check)(?:[-_:][\w-]+)?")
 _TEST_SCRIPT_RE = re.compile(r"(?:^|[_-])(?:test|tests|check|checks)(?:\.sh)?$")
@@ -659,10 +720,11 @@ def _skip_flags(words: list[str], value_flags: set[str]) -> list[str]:
     return w
 
 
-def _bare_command(words: list[str]) -> tuple[list[str], bool]:
+def _bare_command(words: list[str]) -> tuple[list[str], str]:
     """The command without `VAR=value`, `uv run` / `poetry run` / `coverage run` (and their
-    flags), `npx`, `timeout 600`, `python -m` and a path before the program; plus whether the
-    program was called by path (`./scripts/run_tests`). `.venv/bin/pytest -q` -> `pytest -q`."""
+    flags), `npx`, `timeout 600`, `python -m` and a path before the program; plus the program
+    as written when it was called by path (`./scripts/run_tests`), else "".
+    `.venv/bin/pytest -q` -> `pytest -q`."""
     w = list(words)
     changed = True
     while changed and w:
@@ -681,6 +743,12 @@ def _bare_command(words: list[str]) -> tuple[list[str], bool]:
         elif head in _PREFIX_WRAPPERS:
             w = w[1:]
             changed = True
+        elif head in _FLAG_WRAPPERS:
+            w = _skip_flags(w[1:], _FLAG_WRAPPERS[head])
+            changed = True
+        elif head in _RUN_FLAG_WRAPPERS and len(w) >= 2 and w[1] == "run":
+            w = _skip_flags(w[2:], _RUN_FLAG_WRAPPERS[head])
+            changed = True
         elif head == "timeout":
             w = _skip_flags(w[1:], {"-s", "--signal", "-k", "--kill-after"})
             w = w[1:]  # the duration
@@ -689,10 +757,10 @@ def _bare_command(words: list[str]) -> tuple[list[str], bool]:
             w = w[2:]
             changed = True
     if not w:
-        return [], False
-    by_path = "/" in w[0]
+        return [], ""
+    program = w[0] if "/" in w[0] else ""
     w[0] = w[0].rsplit("/", 1)[-1]
-    return w, by_path
+    return w, program
 
 
 def _join_path(cwd: str, path: str) -> str:
@@ -718,37 +786,133 @@ def _positional(args: list[str], value_flags: set[str]) -> list[str]:
     return out
 
 
-def _npm_runs_tests(args: list[str], cwd: str) -> tuple[bool, str]:
-    """(runs the test script, folder) for `npm|pnpm|yarn|bun [--prefix dir] [run] test`."""
+_PYTHON_RE = re.compile(r"^python[\d.]*$")
+_JS_INTERPRETERS = {"node", "deno", "tsx", "ts-node", "bun"}
+
+
+def _test_language(test_file: str) -> str:
+    """`py`, `go` or `js`: the language of a test file `_TEST_FILE_RE` found."""
+    if test_file.endswith(".py"):
+        return "py"
+    if test_file.endswith(".go"):
+        return "go"
+    return "js"
+
+
+def _names(test_file: str, cwd: str, path: str) -> bool:
+    """Whether `path`, written in a command run from `cwd`, is `test_file` or a folder holding
+    it (a path in the plan may be written from either folder)."""
+    path = path.split("::", 1)[0]
+    return _under(test_file, _join_path(cwd, path)) or bool(
+        cwd and _under(test_file, _join_path("", path))
+    )
+
+
+def _pytest_excludes(args: list[str]) -> list[str]:
+    """Paths a pytest command leaves out: `--ignore` values, and `--deselect` values that name
+    a whole file or folder (a `file::test` deselects one test, not the file)."""
+    out: list[str] = []
+    for idx, arg in enumerate(args):
+        flag, eq, value = arg.partition("=")
+        if flag not in {"--ignore", "--deselect"}:
+            continue
+        if not eq:
+            value = args[idx + 1] if idx + 1 < len(args) else ""
+        if value and (flag == "--ignore" or "::" not in value):
+            out.append(value)
+    return out
+
+
+def _unittest_runs(args: list[str], cwd: str, test_file: str) -> bool:
+    """`python -m unittest [discover -s DIR | paths | dotted.modules]` (bare: discovery)."""
+    if args[:1] == ["discover"] or not _positional(args, set()):
+        start = "."
+        for idx, arg in enumerate(args):
+            if arg in {"-s", "--start-directory"} and idx + 1 < len(args):
+                start = args[idx + 1]
+        return _under(test_file, _join_path(cwd, start))
+    for target in _positional(args, set()):
+        path = target if target.endswith(".py") or "/" in target else (
+            target.replace(".", "/")
+        )
+        if _names(test_file, cwd, path) or _names(test_file, cwd, path + ".py"):
+            return True
+    return False
+
+
+def _package_manager_runs(head: str, args: list[str], cwd: str, test_file: str) -> bool:
+    """`npm|pnpm|yarn|bun [--prefix dir] …`: a test script (`test`, `run test:unit`) runs the
+    folder's suite; `exec`/`dlx`/`x <tool>` and pnpm/yarn's `<tool>` run that tool."""
     folder = cwd
     rest: list[str] = []
-    i = 0
-    while i < len(args):
-        if args[i] in _NPM_DIR_FLAGS and i + 1 < len(args):
-            folder = _join_path(cwd, args[i + 1])
-            i += 2
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in _NPM_DIR_FLAGS and idx + 1 < len(args):
+            folder = _join_path(cwd, args[idx + 1])
+            idx += 2
             continue
-        if not args[i].startswith("-"):
-            rest.append(args[i])
-        i += 1
-    runs = rest[:1] == ["test"] or rest[:2] == ["run", "test"]
-    return runs, folder
+        if not arg.startswith("-"):
+            rest = args[idx:]
+            break
+        idx += 1
+    if not rest:
+        return False
+    word = rest[0]
+    if word == "test" or _MAKE_TEST_TARGET_RE.fullmatch(word) and head != "npm":
+        return _under(test_file, folder)  # `npm test`, `yarn test:unit`
+    if word == "run":
+        script = _positional(rest[1:], set())[:1]
+        return bool(script) and bool(_MAKE_TEST_TARGET_RE.fullmatch(script[0])) and _under(
+            test_file, folder
+        )
+    if word in {"exec", "dlx", "x"}:
+        tool = rest[1:]
+    elif head in {"pnpm", "yarn", "bun"} and word not in _PM_SUBCOMMANDS:
+        tool = rest  # `pnpm vitest run`: a local binary
+    else:
+        return False
+    tool = [t for t in tool if t != "--"] if tool[:1] == ["--"] else tool
+    words, program = _bare_command(_skip_flags(tool, set()))
+    if not words:
+        return False
+    rest_args = [a for a in words[1:] if a != "--"]
+    return _command_runs([words[0], *rest_args], program, folder, test_file)
 
 
-def _command_runs(words: list[str], by_path: bool, cwd: str, test_file: str) -> bool:
-    """Whether one command (already bare) runs `test_file` from folder `cwd`."""
+def _command_runs(words: list[str], program: str, cwd: str, test_file: str) -> bool:
+    """Whether one command (already bare) runs `test_file` from folder `cwd`. A runner runs
+    only its own language's tests (`pytest -q` does not run `app.test.ts`); a build tool or a
+    test script (`npm test`, `make check`, `./scripts/run_tests`) may run anything. Naming a
+    file is not running it: `test -f`, `ls`, `cat` and `--ignore` don't count."""
     head, args = words[0], words[1:]
+    lang = _test_language(test_file)
+    if program and _names(test_file, cwd, program):
+        return True  # the test file itself, run by path (`./tests/test_a.py`)
     if head in {"test", "["}:
         return False  # the shell's file test (`test -f dist/index.html`), not a test run
     if head in {"pytest", "py.test"}:
+        if lang != "py" or any(_names(test_file, cwd, p) for p in _pytest_excludes(args)):
+            return False
         paths = [a.split("::", 1)[0] for a in _positional(args, _PYTEST_VALUE_FLAGS)]
+    elif head == "unittest":
+        return lang == "py" and _unittest_runs(args, cwd, test_file)
+    elif _PYTHON_RE.match(head):
+        script = _positional(args, {"-W", "-X"})
+        return lang == "py" and bool(script) and "-c" not in args and _names(
+            test_file, cwd, script[0]
+        )
     elif head in {"vitest", "jest", "mocha"}:
+        if lang != "js":
+            return False
         if head == "vitest" and args and args[0] in {"run", "watch", "related"}:
             args = args[1:]
         paths = _positional(args, _JS_VALUE_FLAGS)
         if any(p in test_file for p in paths if "/" not in p and "." not in p):
             return True  # vitest/jest treat a bare word as a file-name filter
     elif head == "go" and args[:1] == ["test"]:
+        if lang != "go":
+            return False
         packages = _positional(args[1:], _GO_VALUE_FLAGS) or ["."]
         for package in packages:
             folder = _join_path(cwd, package.removesuffix("...").rstrip("/"))
@@ -757,9 +921,35 @@ def _command_runs(words: list[str], by_path: bool, cwd: str, test_file: str) -> 
             if (recursive and _under(test_file, folder)) or directory == folder:
                 return True
         return False
-    elif head in {"npm", "pnpm", "yarn", "bun"}:
-        runs, folder = _npm_runs_tests(args, cwd)
-        return runs and _under(test_file, folder)
+    elif head in {"npm", "pnpm", "yarn"} or (head == "bun" and args[:1] != ["test"]):
+        return _package_manager_runs(head, args, cwd, test_file)
+    elif head == "playwright" and args[:1] == ["test"]:
+        if lang != "js":
+            return False
+        paths = _positional(args[1:], _PLAYWRIGHT_VALUE_FLAGS)
+    elif head == "cypress" and args[:1] == ["run"]:
+        if lang != "js":
+            return False
+        specs = [
+            spec
+            for idx, arg in enumerate(args)
+            if arg.startswith("--spec") or arg == "-s"
+            for spec in (
+                arg.partition("=")[2] if "=" in arg
+                else (args[idx + 1] if idx + 1 < len(args) else "")
+            ).split(",")
+            if spec
+        ]
+        return any(_names(test_file, cwd, spec) for spec in specs) if specs else _under(
+            test_file, cwd
+        )
+    elif head in _JS_INTERPRETERS:
+        if lang != "js":
+            return False
+        testing = args[:1] == ["test"] or "--test" in args  # deno/bun test, node --test
+        paths = _positional(args[1:] if args[:1] == ["test"] else args, _NODE_VALUE_FLAGS)
+        if not testing:
+            return bool(paths) and _names(test_file, cwd, paths[0])  # `node a.test.js`
     elif head == "make":
         folder = cwd
         for flag, value in zip(args, args[1:], strict=False):
@@ -768,47 +958,24 @@ def _command_runs(words: list[str], by_path: bool, cwd: str, test_file: str) -> 
         targets = _positional(args, {"-C", "--directory", "-f", "--file", "-j", "--jobs"})
         runs = any(_MAKE_TEST_TARGET_RE.fullmatch(a) for a in targets)
         return runs and _under(test_file, folder)
-    elif (head == "cargo" and args[:1] == ["test"]) or head in {"tox", "nox"}:
-        return _under(test_file, cwd)
+    elif head in {"tox", "nox"}:
+        return lang == "py" and _under(test_file, cwd)
+    elif head in {"bash", "sh", "zsh"} and "-c" in args:
+        idx = args.index("-c")
+        inner = args[idx + 1] if idx + 1 < len(args) else ""
+        prefix = f"cd {shlex.quote(cwd)} && " if cwd else ""
+        return bool(inner) and _runs_test_file(prefix + inner, test_file)
     elif head in {"bash", "sh", "zsh"}:
         script = _positional(args, set())
         name = script[0].rsplit("/", 1)[-1] if script else ""
         return bool(_TEST_SCRIPT_RE.search(name)) and _under(test_file, cwd)
-    elif (by_path or head.endswith(".sh")) and _TEST_SCRIPT_RE.search(head):
+    elif (program or head.endswith(".sh")) and _TEST_SCRIPT_RE.search(head):
         return _under(test_file, cwd)  # a test script: assume it runs the suite
     else:
-        return False
+        return False  # `cargo test` runs Rust tests only; `ls`, `cat`, `echo` run nothing
     if not paths:
         return _under(test_file, cwd)  # a runner with no paths runs the whole suite
-    # A path given to a runner after `cd` may be written from either folder in the plan.
-    return any(
-        _under(test_file, _join_path(cwd, p)) or (cwd and _under(test_file, _join_path("", p)))
-        for p in paths
-    )
-
-
-def _section_body(plan_text: str, heading_re: re.Pattern[str]) -> str | None:
-    """Body lines under the first heading matching `heading_re` outside fenced code."""
-    lines = plan_text.splitlines()
-    start: int | None = None
-    in_fence = False
-    for idx, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-        elif not in_fence and heading_re.match(line):
-            start = idx
-            break
-    if start is None:
-        return None
-    body: list[str] = []
-    in_fence = False
-    for line in lines[start + 1 :]:
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-        elif not in_fence and _HEADING_LINE_RE.match(line):
-            break
-        body.append(line)
-    return "\n".join(body)
+    return any(_names(test_file, cwd, p) for p in paths)
 
 
 def _requirements_section(plan_text: str) -> str | None:
@@ -824,20 +991,19 @@ def _risks_section(plan_text: str) -> str | None:
 
 
 def _runs_test_file(check: str, test_file: str) -> bool:
-    """Whether the check command runs `test_file`: named in it, inside a folder a test runner
-    is given, or covered by a whole-suite run (`pytest -q`, `uv run pytest`, `npm test`,
-    `go test ./...`, `make check`), following `cd` between commands."""
-    if test_file in check:
-        return True
+    """Whether the check command runs `test_file`: given to a runner of its language (as a
+    file or a folder holding it), run directly, or covered by a whole-suite run (`pytest -q`,
+    `uv run pytest`, `npm test`, `go test ./...`, `make check`), following `cd` between
+    commands. A path that only appears in the check (`test -f`, `ls`, `--ignore=`) is not run."""
     cwd = ""
     for part in _COMMAND_SPLIT_RE.split(check):
-        words, by_path = _bare_command(_shell_tokens(part.strip()))
+        words, program = _bare_command(_shell_tokens(part.strip()))
         if not words:
             continue
         if words[0] == "cd":
             cwd = _join_path(cwd, words[1]) if len(words) > 1 else ""
             continue
-        if _command_runs(words, by_path, cwd, test_file):
+        if _command_runs(words, program, cwd, test_file):
             return True
     return False
 
@@ -909,12 +1075,11 @@ def lint_plan_structure(plan_text: str, *, today_year: int | None = None) -> lis
     seen_headings: dict[tuple[int, str], str] = {}
     dup_reported: set[tuple[int, str]] = set()
     last_phase: int | None = None
-    in_fence = False
+    fence: str | None = None
     for line in plan_text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        was_open = fence is not None
+        fence = _fence_after(line, fence)
+        if was_open or fence is not None:
             continue
         m = _ANY_MD_HEADING_RE.match(line)
         if not m:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import difflib
 import json
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -51,6 +51,9 @@ class SandboxChanges:
     deleted: list[str]
     conflicts: list[str]  # also changed in the start folder since the sandbox was made
     diff: str
+    # Per changed file: (hash in the start folder, hash in the sandbox), None when absent.
+    # The diff is cut at `_MAX_DIFF_CHARS`; this is what says nothing changed since.
+    state: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
 
     @property
     def files(self) -> list[str]:
@@ -164,7 +167,8 @@ class PlanSandbox:
         diff = "".join(chunks)
         if len(diff) > _MAX_DIFF_CHARS:
             diff = diff[:_MAX_DIFF_CHARS] + "\n... [diff truncated]"
-        return SandboxChanges(created, modified, deleted, conflicts, diff)
+        state = {rel: (now_real.get(rel), now_sandbox.get(rel)) for rel in changed}
+        return SandboxChanges(created, modified, deleted, conflicts, diff, state)
 
     def apply(self, changes: SandboxChanges) -> str:
         """Copy the build into the start folder; returns a note about moved folders."""

@@ -257,7 +257,8 @@ def resolve_harness_model(
     if "/" in cleaned:
         return None
 
-    # Plain `claude-*` names always belong to Claude Code (use `agy:claude-*` for AGY).
+    # Other plain `claude-*` names belong to Claude Code (use `agy:claude-*` for AGY). The
+    # level ids agy lists for its Claude models (`claude-opus-5-5-high`) matched above.
     if low.startswith("claude-"):
         return ("claude_code", cleaned, cleaned)
 
@@ -353,6 +354,17 @@ def format_model_display(raw: str) -> str:
 
 
 _LEVEL_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+def harness_qualified_name(name: str, harness: str) -> str:
+    """`name` as a supervisor id that resolves to `harness` again: bare when it already does,
+    else prefixed `agy:` / `claude:`. A reply records the bare model name, and an agy-run
+    `claude-opus-6-high` would otherwise go to Claude Code when asked again."""
+    spec = resolve_harness_model(name)
+    if spec is not None and spec[0] == harness:
+        return name
+    prefix = {"agy": "agy", "claude_code": "claude"}.get(harness)
+    return f"{prefix}:{name}" if prefix else name
 
 
 def format_supervisor_display(raw: str) -> str:

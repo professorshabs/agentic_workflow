@@ -108,3 +108,31 @@ def test_quote_aware_check_splitter_handles_compound_bash_and_sh_commands() -> N
         "```\n"
     )
     assert missing_check_tests(plan) == []
+
+
+async def test_scripted_ui_drives_sandbox_apply_end_to_end_and_legacy_hooks_removed(
+    tmp_path: Path,
+) -> None:
+    from atlas.tui.drivers import HarnessChatDriver
+
+    pw_src = (
+        Path(__file__).resolve().parents[1] / "src" / "atlas" / "tui" / "plan_workflow.py"
+    ).read_text(encoding="utf-8")
+    assert "_ergonomics_hook" not in pw_src
+    assert not hasattr(HarnessChatDriver, "MODEL_MAP")
+
+    # ScriptedUI drives app.py's apply_plan_sandbox (conflict confirm + diff approval picker).
+    ui = ScriptedUI(picks=["yes"], confirms=[True])
+    sess, _ = _session(tmp_path, CFG + "  plan_review: false\n")
+    sess.meta.permissions = "ask"
+    sess.ui = ui
+    (sess.real_workspace / "hello.txt").write_text("v0\n", encoding="utf-8")
+    sandbox = sess.enter_plan_sandbox("test -f hello.txt")
+    (sandbox.root / "hello.txt").write_text("v1\n", encoding="utf-8")
+    (sess.real_workspace / "hello.txt").write_text("user\n", encoding="utf-8")
+
+    applied = await sess.apply_plan_sandbox(checked=True)
+    assert applied is True
+    assert (sess.real_workspace / "hello.txt").read_text(encoding="utf-8") == "v1\n"
+    assert any("Overwrite your version?" in q for q in ui.confirm_questions)
+    assert any("Apply the sandbox build" in t for t in ui.pick_titles)

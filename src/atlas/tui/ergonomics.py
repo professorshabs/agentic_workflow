@@ -56,7 +56,6 @@ from atlas.harnesses import (
     HarnessError,
 )
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
-from atlas.knowledge import playbook_context_block as playbook_context_block
 from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_rel_path
 from atlas.rules import discover_hierarchy_rules, render_rules_block
 
@@ -64,15 +63,7 @@ from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
 from .models import is_harness_model, resolve_harness_model
 from .pickers import PickerOption
-from .plan_review import (
-    plan_check_command as plan_check_command,
-)
-from .plan_review import (
-    review_plan_parallel as review_plan_parallel,
-)
-from .plan_review import (
-    verify_plan_revision as verify_plan_revision,
-)
+from .plan_review import plan_check_command as plan_check_command
 from .plan_workflow import (
     PLAN_FILE as PLAN_FILE,
 )
@@ -388,8 +379,6 @@ class SessionErgonomics:
             "btw": self.btw,
             "diff": self.diff,
             "artifact": self.artifact,
-            "copy": self.copy,
-            "export": self.export,
         }[name]
         try:
             await handler(args, raw_arg)

@@ -20,7 +20,7 @@ from atlas.harnesses import HarnessInvocationResult
 from atlas.review_lenses import lenses_prompt_block, load_lenses, select_lenses
 from atlas.router import ModelRouter
 from atlas.tui import drivers as drivers_module
-from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui import plan_workflow as plan_workflow_module
 from atlas.tui.drivers import DriverTurnResult
 from atlas.tui.ergonomics import plan_check_command
 from atlas.tui.plan_review import (
@@ -114,8 +114,8 @@ def _stub_review(
         nxt = queue.pop(0) if queue else PlanVerification(unaddressed=[])
         return nxt if isinstance(nxt, VerificationRun) else VerificationRun(verification=nxt)
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
-    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", fake_verify)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_review)
+    monkeypatch.setattr(plan_workflow_module, "verify_plan_revision", fake_verify)
     return seen
 
 
@@ -1038,7 +1038,7 @@ async def test_review_status_when_the_check_raises_keeps_what_was_found(monkeypa
         PlanFinding(severity="high", issue="No lockout", fix="Lock after 5")])),
         [PlanVerification(unaddressed=[UnaddressedItem(item="Lockout", missing="no step")])])
 
-    original = ergonomics_module.verify_plan_revision
+    original = plan_workflow_module.verify_plan_revision
 
     async def second_raises(**kwargs: Any) -> Any:
         if seen["verifies"]:
@@ -1046,7 +1046,7 @@ async def test_review_status_when_the_check_raises_keeps_what_was_found(monkeypa
             raise RuntimeError("claude exited 1")
         return await original(**kwargs)
 
-    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", second_raises)
+    monkeypatch.setattr(plan_workflow_module, "verify_plan_revision", second_raises)
     _answers(monkeypatch, sess, ["c"])
     await sess.handle_slash("plan", ["login"], "login")
     status = (sess.workspace / "PLAN.md").read_text("utf-8").split("## Review status", 1)[1]

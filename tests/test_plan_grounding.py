@@ -18,12 +18,13 @@ from atlas.router import ModelRouter
 from atlas.skills import rank_skills_for_text
 from atlas.tui import app as app_module
 from atlas.tui import drivers as drivers_module
-from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui import plan_workflow as plan_workflow_module
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
 from atlas.tui.drivers import DriverTurnResult
 from atlas.tui.renderer import TUIRenderer
 from atlas.tui.session import SessionStore
+from atlas.tui.ui_port import ScriptedUI
 
 TOPIC = "Build a three.js horse racing game with a responsive frontend UI"
 PLAN = "## Goal\nHorse game\n## Practices\nTest first\n## Steps\n1. Scene"
@@ -108,15 +109,12 @@ def _stand_ins(
         seen["reviews"].append(kwargs)
         return None
 
-    async def fake_ask(_message: str, *, default: str = "") -> str:
-        return "c"  # cancel after the plan is written
-
     monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "__init__", lambda self, **kw: None)
     monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "run_turn", fake_run_turn)
     monkeypatch.setattr(app_module, "auto_knowledge_block", fake_auto)
-    monkeypatch.setattr(ergonomics_module, "playbook_context_block", fake_playbook)
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
-    monkeypatch.setattr(sess, "_ask", fake_ask)
+    monkeypatch.setattr(plan_workflow_module, "playbook_context_block", fake_playbook)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_review)
+    sess.ui = ScriptedUI(picks=["c"], answers=["c"])
     return seen
 
 

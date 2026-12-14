@@ -184,7 +184,7 @@ def test_plan_verification_promotes_broken_invariants_and_contradictions():
 async def test_gate_revises_on_broken_invariant_even_when_unaddressed_is_empty(
     tmp_path: Path, monkeypatch
 ):
-    from atlas.tui import ergonomics as ergonomics_module
+    from atlas.tui import plan_workflow as plan_workflow_module
     from atlas.tui.plan_review import (
         PlanFinding,
         PlanReviewResult,
@@ -248,8 +248,8 @@ async def test_gate_revises_on_broken_invariant_even_when_unaddressed_is_empty(
     async def fake_verify(**kwargs):
         return next(verifications)
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
-    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", fake_verify)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_review)
+    monkeypatch.setattr(plan_workflow_module, "verify_plan_revision", fake_verify)
 
     await sess.ergonomics.plan([], "Build fraud labels")
     final_plan = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
@@ -278,7 +278,7 @@ async def test_gate_escalates_to_plan_escalate_model_on_stall_and_restores(
     tmp_path: Path, monkeypatch
 ):
     from atlas.tui import drivers as drivers_module
-    from atlas.tui import ergonomics as ergonomics_module
+    from atlas.tui import plan_workflow as plan_workflow_module
     from atlas.tui.plan_review import (
         PlanFinding,
         PlanReviewAdvice,
@@ -352,8 +352,8 @@ async def test_gate_escalates_to_plan_escalate_model_on_stall_and_restores(
     async def fake_verify(**kwargs):
         return next(verifications)
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
-    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", fake_verify)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_review)
+    monkeypatch.setattr(plan_workflow_module, "verify_plan_revision", fake_verify)
 
     await sess.ergonomics.plan([], "Build system")
     assert switched_to == ["sonnet", "openrouter/test-model"]

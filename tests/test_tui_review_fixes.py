@@ -657,7 +657,7 @@ async def test_neon_medium_consolidates_even_when_supervisors_agree(tmp_path):
 def test_shipped_config_uses_neon_medium_everywhere_and_always_neon():
     import yaml
 
-    from atlas.tui.drivers import HarnessChatDriver
+    from atlas.tui.models import resolve_harness_model
 
     for name in ("harness.yaml", "models.yaml"):
         cfg_router = ModelRouter(REPO / "config" / name)
@@ -670,7 +670,8 @@ def test_shipped_config_uses_neon_medium_everywhere_and_always_neon():
     assert chat_cfg.get("supervisors") == ["sonnet", "neon-medium"]
     assert chat_cfg.get("consolidator") == "always_neon"
     assert chat_cfg.get("handoff") == ["sonnet", "neon-medium"]
-    assert HarnessChatDriver.MODEL_MAP["neon-medium"] == ("agy", "gemini-4-neon-medium")
+    resolved = resolve_harness_model("neon-medium")
+    assert resolved is not None and resolved[:2] == ("agy", "gemini-4-neon-medium")
 
 
 async def test_live_streaming_does_not_duplicate_reply_but_renders_handoff_summary(

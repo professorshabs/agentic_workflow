@@ -18,7 +18,7 @@ from rich.console import Console
 from atlas.lessons import LESSONS_REL, LessonStore
 from atlas.router import ModelRouter
 from atlas.tui import drivers as drivers_module
-from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui import plan_workflow as plan_workflow_module
 from atlas.tui import tools as tui_tools
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
@@ -102,7 +102,7 @@ def _no_review(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         seen.append(kwargs)
         return None
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_consult)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_consult)
     return seen
 
 

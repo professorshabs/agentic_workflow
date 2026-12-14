@@ -20,7 +20,7 @@ from atlas.artifacts import ArtifactStore, workspace_artifacts_dir
 from atlas.engine.edit import atomic_write_text
 from atlas.engine.policy import PolicyRailSecurityAnalyzer
 from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter
-from atlas.knowledge import embed_query_gemini, wrap_untrusted_knowledge
+from atlas.knowledge import embed_query_gemini, playbook_context_block, wrap_untrusted_knowledge
 from atlas.review_lenses import (
     LARGE_REQUIREMENTS_WORDS,
     lenses_by_name,
@@ -54,6 +54,8 @@ from .plan_review import (
     format_plan_review,
     format_plan_review_reports,
     plan_review_calls,
+    review_plan_parallel,
+    verify_plan_revision,
 )
 from .supervisors import format_supervisors_label, short_error
 
@@ -262,13 +264,6 @@ class PlanRunState:
         self.previous_driver = None
         self.previous_effort = None
         self.plan_md_declined = False
-
-
-def _ergonomics_hook(name: str) -> Any:
-    """Resolve review/grounding hooks via `atlas.tui.ergonomics` so test stubs keep working."""
-    from . import ergonomics as ergonomics_mod
-
-    return getattr(ergonomics_mod, name)
 
 
 class PlanWorkflow:
@@ -508,7 +503,6 @@ class PlanWorkflow:
         revisions = 0
         current = plan_text
         last_found = ""
-        verify_fn = _ergonomics_hook("verify_plan_revision")
         while True:
             rel = self._rel(plan_path)
             self.s.renderer.render_notice(
@@ -516,7 +510,7 @@ class PlanWorkflow:
                 style="cyan",
             )
             try:
-                run = await verify_fn(
+                run = await verify_plan_revision(
                     plan_file=rel,
                     workspace=self.s.workspace,
                     requirements=topic,
@@ -669,10 +663,9 @@ class PlanWorkflow:
         self.state.skills_named = False
         cfg = self.s.knowledge_cfg
         if cfg.playbook_collections:
-            playbook_fn = _ergonomics_hook("playbook_context_block")
             self.s.working_indicator.start("Searching the playbooks...")
             try:
-                block, notices = await playbook_fn(topic, cfg)
+                block, notices = await playbook_context_block(topic, cfg)
             finally:
                 self.s.working_indicator.stop()
             self.state.playbook = block
@@ -874,9 +867,8 @@ class PlanWorkflow:
             style="cyan",
         )
         fallbacks = self._supervisor_fallbacks()
-        review_fn = _ergonomics_hook("review_plan_parallel")
         try:
-            review = await review_fn(
+            review = await review_plan_parallel(
                 question=_PLAN_REVIEW_QUESTION.format(path=rel),
                 workspace=self.s.workspace,
                 context_summary=self._review_context(topic),

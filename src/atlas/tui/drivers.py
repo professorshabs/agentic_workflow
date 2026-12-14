@@ -900,19 +900,6 @@ def prune_harness_workspaces(sessions_root: Path, *, keep_session: str | None = 
 class HarnessChatDriver:
     """Direct Claude Code or Antigravity CLI chat driver supporting all harness models."""
 
-    MODEL_MAP = {
-        "sonnet": ("claude_code", "sonnet"),
-        "opus": ("claude_code", "opus"),
-        "haiku": ("claude_code", "haiku"),
-        "fable": ("claude_code", "fable"),
-        "neon-medium": ("agy", "gemini-4-neon-medium"),
-        "neon": ("agy", "gemini-4-neon-medium"),
-        "neon-high": ("agy", "gemini-4-neon-high"),
-        "neon-xhigh": ("agy", "gemini-4-neon-xhigh"),
-        "neon-low": ("agy", "gemini-4-neon-low"),
-        **{m.id: (m.provider, m.model) for m in AGY_FALLBACK_MODELS},
-    }
-
     def __init__(
         self,
         *,

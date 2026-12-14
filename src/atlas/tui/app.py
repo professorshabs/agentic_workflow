@@ -523,7 +523,7 @@ class AtlasInteractiveSession:
             return False
         self._trust_asked = True
         folder = self._real_workspace
-        if not await self._confirm_yes_no(
+        if not await self.ui.confirm_yes_no(
             f"Trust {folder}? Claude Code and agy then work directly in it, with this "
             f"session's permissions ({self.meta.permissions}), instead of in a copy that comes "
             "back at the end of each turn. `/trust off` undoes it."
@@ -602,7 +602,7 @@ class AtlasInteractiveSession:
             "xhigh": "much more thinking",
             "max": "no limit on thinking",
         }
-        picked = await self._pick_option(
+        picked = await self.ui.pick_option(
             f"Effort for {bar_model_label(driver)}",
             [PickerOption(level, level, notes[level]) for level in offered],
             allow_filter=False,
@@ -698,7 +698,7 @@ class AtlasInteractiveSession:
             self.renderer.render_notice("The sandbox build changed nothing; dropping it.")
             self.leave_plan_sandbox(discard=True)
             return False
-        if changes.conflicts and not await self._confirm_yes_no(
+        if changes.conflicts and not await self.ui.confirm_yes_no(
             f"You changed {', '.join(changes.conflicts[:12])} in {sandbox.real} while the "
             "sandbox was building, and the build changed them too. Overwrite your version?"
         ):
@@ -1280,7 +1280,7 @@ class AtlasInteractiveSession:
 
     async def open_command_palette(self) -> str:
         """Open `Ctrl+P` command palette and execute the chosen command or quick action."""
-        chosen = await self._pick_option(
+        chosen = await self.ui.pick_option(
             "Command Palette",
             build_command_palette_options(),
             allow_filter=True,
@@ -1495,7 +1495,7 @@ class AtlasInteractiveSession:
                 **({"w": "web"} if is_web else {}),
             }
             while True:
-                picked = await self._pick_option(
+                picked = await self.ui.pick_option(
                     title,
                     cards,
                     allow_filter=False,
@@ -1524,13 +1524,13 @@ class AtlasInteractiveSession:
             prompt = "Allow? [y]es / [n]o / [w]eb access (session): "
         else:
             prompt = "Allow? [y]es / [n]o: "
-        ans = await self._ask(prompt, default="n")
+        ans = await self.ui.ask(prompt, default="n")
         return self._apply_policy_choice(action, ans, session_keys=session_keys)
 
     async def _diff_approval_cb(self, title: str, diff_text: str) -> bool:
         self.renderer.render_diff(diff_text, title=title)
-        if self._use_interactive_picker():
-            picked = await self._pick_option(
+        if self.ui.use_interactive_picker():
+            picked = await self.ui.pick_option(
                 title,
                 [
                     PickerOption("no", "Discard", "leave workspace unchanged"),
@@ -1542,14 +1542,14 @@ class AtlasInteractiveSession:
                 shortcuts={"y": "yes", "n": "no"},
             )
             return picked is not None and picked.value == "yes"
-        return await self._confirm_yes_no(title)
+        return await self.ui.confirm_yes_no(title)
 
     async def _opt_in_openrouter_cb(self, prompt_msg: str) -> bool:
-        return await self._confirm_yes_no(prompt_msg)
+        return await self.ui.confirm_yes_no(prompt_msg)
 
     async def _switch_profile_cb(self, profile: str, reason: str) -> bool:
         why = f" ({reason.strip()})" if reason.strip() else ""
-        if not await self._confirm_yes_no(f"Switch active model profile to `{profile}`{why}?"):
+        if not await self.ui.confirm_yes_no(f"Switch active model profile to `{profile}`{why}?"):
             return False
         self.meta.driver = profile
         self.store.save_metadata(self.meta)
@@ -1609,7 +1609,7 @@ class AtlasInteractiveSession:
             return "Supervisor consultation requires interactive approval."
         sup_label = ", ".join(format_supervisor_display(m) for m in sups)
         topic = (focus or question).strip().replace("\n", " ")[:80]
-        if not await self._confirm_yes_no(f"Consult supervisor(s) ({sup_label}) on: {topic}?"):
+        if not await self.ui.confirm_yes_no(f"Consult supervisor(s) ({sup_label}) on: {topic}?"):
             return "Supervisor consultation declined by user."
         self._mcp_supervisor_calls_this_turn += 1
         default_merger = self.meta.auto_supervise_merger or self._default_review_merger()
@@ -2254,7 +2254,7 @@ class AtlasInteractiveSession:
                     PickerOption("gemma", GEMMA_LABEL, GEMMA_DESCRIPTION),
                     *harness_opts,
                 ]
-                picked = await self._pick_option(
+                picked = await self.ui.pick_option(
                     f"Switch Model (current: {bar_model_label(self.meta.driver)})", model_opts
                 )
                 if picked is None:
@@ -2401,7 +2401,7 @@ class AtlasInteractiveSession:
             task_parts = list(args)
             if args and args[0] == "--select":
                 opts = await self._harness_model_options()
-                picked = await self._pick_option("Select Hand-off Target", opts)
+                picked = await self.ui.pick_option("Select Hand-off Target", opts)
                 if picked is None:
                     return "continue"
                 target = [picked.value]
@@ -2485,7 +2485,7 @@ class AtlasInteractiveSession:
                             search_text=snippet,
                         )
                     )
-                picked = await self._pick_option("Resume Session", resume_opts)
+                picked = await self.ui.pick_option("Resume Session", resume_opts)
                 if picked is None:
                     return "continue"
                 meta, entries = self.store.load_session(picked.value)
@@ -2678,7 +2678,7 @@ class AtlasInteractiveSession:
             )
             return
         if verdict.risk is SecurityRisk.HIGH:
-            if not await self._confirm_yes_no(f"Run high-risk command `{cmd}`?"):
+            if not await self.ui.confirm_yes_no(f"Run high-risk command `{cmd}`?"):
                 self.renderer.render_notice("Command cancelled.")
                 return
         self._bg_detach_event.clear()
@@ -2793,9 +2793,9 @@ class AtlasInteractiveSession:
         if skill_intent is not None:
             await self._handle_generate_skill(skill_intent.target)
             return
-        if self._interactive and not self._empty_folder_offered and self._workspace_is_empty():
+        if self.ui.interactive and not self._empty_folder_offered and self._workspace_is_empty():
             self._empty_folder_offered = True  # ask once per session
-            if await self._confirm_yes_no(
+            if await self.ui.confirm_yes_no(
                 "This folder is empty. Turn your requirements into a plan (PLAN.md), have "
                 "the supervisors review it, then build?"
             ):

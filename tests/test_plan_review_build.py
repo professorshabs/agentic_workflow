@@ -17,7 +17,7 @@ from rich.console import Console
 from atlas.harnesses import HarnessInvocationResult
 from atlas.router import ModelRouter
 from atlas.tui import drivers as drivers_module
-from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui import plan_workflow as plan_workflow_module
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
 from atlas.tui.drivers import DriverTurnResult
@@ -157,8 +157,8 @@ def _review(monkeypatch: pytest.MonkeyPatch, guidance: Any = "default") -> list[
     async def fake_verify(**_kwargs: Any) -> VerificationRun:
         return VerificationRun(verification=PlanVerification(unaddressed=[]))
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
-    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", fake_verify)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", fake_review)
+    monkeypatch.setattr(plan_workflow_module, "verify_plan_revision", fake_verify)
     return seen
 
 

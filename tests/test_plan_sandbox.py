@@ -15,7 +15,7 @@ from rich.console import Console
 
 from atlas.router import ModelRouter
 from atlas.tui import drivers as drivers_module
-from atlas.tui import ergonomics as ergonomics_module
+from atlas.tui import plan_workflow as plan_workflow_module
 from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
 from atlas.tui.drivers import DriverTurnResult
@@ -94,7 +94,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, builder: _Builder) -> None:
     async def no_review(**_kwargs: Any) -> None:
         return None
 
-    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", no_review)
+    monkeypatch.setattr(plan_workflow_module, "review_plan_parallel", no_review)
 
 
 def _answers(monkeypatch: pytest.MonkeyPatch, sess: AtlasInteractiveSession,

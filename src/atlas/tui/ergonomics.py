@@ -55,7 +55,7 @@ from atlas.engine.critics import (
 )
 from atlas.engine.edit import atomic_write_text
 from atlas.engine.goal import GoalController
-from atlas.engine.policy import PolicyRailSecurityAnalyzer
+from atlas.engine.policy import PolicyRailSecurityAnalyzer, is_sensitive_relative_path
 from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
 from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter, HarnessError
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
@@ -430,13 +430,13 @@ def _strip_dot_slash(raw: str) -> str:
 
 
 def _is_sensitive_or_unsafe_path(clean: str) -> bool:
-    """True for absolute paths, parent traversals, and `.git` / `.env` files at any depth."""
+    """True for absolute paths, parent traversals, `.git`, and sensitive credential files."""
     if not clean or clean.startswith("/"):
         return True
     parts = PurePosixPath(clean).parts
-    if ".." in parts:
+    if ".." in parts or ".git" in parts:
         return True
-    return any(part == ".git" or part == ".env" or part.startswith(".env.") for part in parts)
+    return is_sensitive_relative_path(clean)
 
 
 def _matches_scope(rel: str, raw_pat: str) -> bool:

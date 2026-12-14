@@ -9,17 +9,23 @@ even `turbo`) and no "never confirm" policy can allow it.
 
 from __future__ import annotations
 
+import difflib
+import json
 import os
 import re
 import shlex
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import Field
 
 from atlas.engine.base import EngineModel
+
+if TYPE_CHECKING:
+    from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
 
 
 class SecurityRisk(StrEnum):
@@ -74,6 +80,80 @@ _SENSITIVE_SUBPATHS = (
     ".docker/config.json", ".netrc", "Library/Keychains", "Documents/brain/personal",
 )
 _SENSITIVE_ABSOLUTE = ("/etc/shadow", "/etc/sudoers", "/etc/master.passwd")
+
+# Single source of truth for workspace-relative sensitive/credential paths, shared by
+# isolated workspace copies, tool guards, `/goal` scope checks, and Claude `--disallowedTools`.
+SENSITIVE_DIR_NAMES = frozenset(
+    {
+        ".aws",
+        ".ssh",
+        "certs",
+        "certificates",
+        "credentials",
+        "private",
+        "secrets",
+    }
+)
+SENSITIVE_FILE_NAMES = frozenset(
+    {
+        ".env",
+        ".envrc",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "aws_credentials",
+        "credentials",
+        "credentials.json",
+        "id_ed25519",
+        "id_rsa",
+        "secrets.json",
+    }
+)
+SAFE_ENV_EXAMPLE_NAMES = frozenset(
+    {".env.example", ".env.sample", ".env.template", ".env.dist"}
+)
+SENSITIVE_FILE_SUFFIXES = (
+    ".cer",
+    ".crt",
+    ".der",
+    ".jks",
+    ".key",
+    ".keystore",
+    ".p12",
+    ".pfx",
+    ".pem",
+    ".tfstate",
+    ".token",
+)
+
+# Claude Code permission rules for a trusted folder: its `Read` doesn't ask, and isolated
+# copies elsewhere leave these files out via `is_sensitive_relative_path`.
+CLAUDE_SENSITIVE_READ_RULES: tuple[str, ...] = (
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(**/.envrc)",
+    "Read(**/.netrc)",
+    "Read(**/*.pem)",
+    "Read(**/*.key)",
+    "Read(**/id_rsa)",
+    "Read(**/id_ed25519)",
+    "Read(**/credentials.json)",
+    "Read(**/secrets.json)",
+)
+
+
+def is_sensitive_relative_path(rel: Path | str) -> bool:
+    """True when a workspace-relative path names a common credential/secret file or folder."""
+    path = rel if isinstance(rel, Path) else Path(rel)
+    parts = {part.casefold() for part in path.parts}
+    name = path.name.casefold()
+    if parts & SENSITIVE_DIR_NAMES:
+        return True
+    if name in SAFE_ENV_EXAMPLE_NAMES:
+        return False
+    if name in SENSITIVE_FILE_NAMES or name.startswith(".env."):
+        return True
+    return name.endswith(SENSITIVE_FILE_SUFFIXES)
 _DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$", re.IGNORECASE)
 _SUBST_RE = re.compile(r"\$\(([^()]*(?:\([^()]*\)[^()]*)*)\)|`([^`]*)`|<\(([^()]*)\)")
 _RAW_DISK_RE = re.compile(r"(?:^|\s)of=/dev/(?:r?disk|sd|nvme|hd|mmcblk)", re.IGNORECASE)
@@ -506,18 +586,6 @@ def _floor(assessment: PolicyAssessment) -> Decision | None:
     return "deny" if assessment.hard_deny else None
 
 
-class AlwaysConfirm:
-    def decision(
-        self,
-        tool_name: str,
-        args: dict[str, Any],
-        assessment: PolicyAssessment,
-        *,
-        in_sandbox: bool,
-    ) -> Decision:
-        return _floor(assessment) or ("allow" if tool_name in READ_ONLY_TOOLS else "ask")
-
-
 class NeverConfirm:
     """Allow everything except the `hard_deny` floor."""
 
@@ -532,53 +600,120 @@ class NeverConfirm:
         return _floor(assessment) or "allow"
 
 
-class ConfirmRisky:
-    def __init__(self, threshold: SecurityRisk = SecurityRisk.MEDIUM) -> None:
-        self.threshold = threshold
-
-    def decision(
-        self,
-        tool_name: str,
-        args: dict[str, Any],
-        assessment: PolicyAssessment,
-        *,
-        in_sandbox: bool,
-    ) -> Decision:
-        if _floor(assessment):
-            return "deny"
-        return "ask" if _RISK_RANK[assessment.risk] >= _RISK_RANK[self.threshold] else "allow"
-
-
 _RULE_RE = re.compile(r"^(?:(allow|ask|deny):)?command\((regex:)?(.+)\)$")
+PermissionMode = Literal["ask", "auto-edit", "read-only"]
+
+# High-risk commands that "all commands" never covers. Headless `agy` can't ask, so for agy they
+# become deny rules (agy matches a rule as a command prefix).
+AGY_HIGH_RISK_PREFIXES: tuple[str, ...] = (
+    "sudo",
+    "doas",
+    "rm -rf",
+    "rm -fr",
+    "rm -r",
+    "git push --force",
+    "git push -f",
+    "git reset --hard",
+    "git clean",
+)
+
+# Commands that only look (list, read, search, versions), allowed for `agy` without a session
+# approval, like Claude Code's read-only commands. Left out on purpose: anything that can write
+# files or run another program through a flag (`git log --output=F`, `tree -o F`, `file -C`).
+AGY_READ_ONLY_COMMANDS: tuple[str, ...] = (
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "stat",
+    "which",
+    "du",
+    "grep",
+    "git status",
+    "node --version",
+    "npm --version",
+    "python3 --version",
+    "python --version",
+)
+
+# Claude Code's file-changing tools. They reach the approval tool only when not pre-allowed:
+# in a trusted folder in `ask` mode (docs/FOLDER_TRUST_DESIGN.md).
+HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
 
 
-class PresetPolicy:
-    """agy-style presets plus per-command rules such as `deny:command(git push)`.
+def agy_permission_settings(
+    *,
+    allowed_commands: Iterable[str],
+    auto_run_commands: bool,
+    allow_web: bool,
+    always_allowed: Iterable[str] = (),
+) -> dict[str, Any]:
+    """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`)."""
+    deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
+    if auto_run_commands:
+        allow = ["command(*)"]
+    else:
+        keys = dict.fromkeys([*AGY_READ_ONLY_COMMANDS, *always_allowed, *allowed_commands])
+        allow = [f"command({key})" for key in keys]
+    if allow_web:
+        allow.append("read_url(*)")
+    return {"permissions": {"allow": allow, "deny": deny}}
 
-    - `request-review`: ask before every write and command (reads are free);
-    - `default`: inside the sandbox, edits and low-risk commands run; otherwise ask;
-    - `auto`: low/medium risk runs, high/unknown asks;
-    - `turbo`: everything runs except the `hard_deny` floor.
+
+@dataclass(frozen=True)
+class ClaudeTurnPolicy:
+    """Concrete Claude Code CLI permission flags projected from `SessionPolicy`."""
+
+    in_folder: bool
+    tools: list[str]
+    allowed_tools: list[str] | None
+    permission_mode: str
+    disallowed_tools: list[str]
+
+
+def _parse_command_rules(command_rules: Sequence[str]) -> list[tuple[Decision, bool, str]]:
+    parsed: list[tuple[Decision, bool, str]] = []
+    for raw in command_rules:
+        match = _RULE_RE.match(raw.strip())
+        if not match:
+            raise ValueError(
+                f"Bad command rule {raw!r}: use command(prefix) or "
+                "command(regex:pattern), optionally prefixed allow:/ask:/deny:"
+            )
+        action = match.group(1) or "ask"
+        parsed.append((action, bool(match.group(2)), match.group(3)))  # type: ignore[arg-type]
+    return parsed
+
+
+@dataclass
+class SessionPolicy:
+    """Single in-process source of truth for session permissions and harness projections.
+
+    Implements `ConfirmationPolicy` for `GuardedToolExecutor` while projecting identical
+    invariants onto Claude Code flags/live approvals and `agy --settings`.
     """
 
-    PRESETS = ("request-review", "default", "auto", "turbo")
+    permission_mode: PermissionMode = "ask"
+    allowed_commands: list[str] = field(default_factory=list)
+    auto_run_commands: bool = False
+    allow_web: bool = False
+    always_allowed_agy_commands: tuple[str, ...] = ()
+    command_rules: list[str] = field(default_factory=list)
+    workspace_root: Path | None = None
+    _parsed_rules: list[tuple[Decision, bool, str]] = field(init=False, repr=False)
 
-    def __init__(self, preset: str = "request-review", command_rules: list[str] | None = None):
-        if preset not in self.PRESETS:
-            raise ValueError(f"Unknown confirmation preset {preset!r}")
-        self.preset = preset
-        self.rules: list[tuple[Decision, bool, str]] = []
-        for raw in command_rules or []:
-            match = _RULE_RE.match(raw.strip())
-            if not match:
-                raise ValueError(f"Bad command rule {raw!r}: use command(prefix) or "
-                                 "command(regex:pattern), optionally prefixed allow:/ask:/deny:")
-            action = (match.group(1) or "ask")
-            self.rules.append((action, bool(match.group(2)), match.group(3)))  # type: ignore[arg-type]
+    def __post_init__(self) -> None:
+        normalized = (self.permission_mode or "ask").strip().lower()
+        if normalized not in ("ask", "auto-edit", "read-only"):
+            raise ValueError(f"Unknown permission mode {self.permission_mode!r}")
+        self.permission_mode = normalized  # type: ignore[assignment]
+        self._parsed_rules = _parse_command_rules(self.command_rules)
 
     def _rule_for(self, command: str) -> Decision | None:
         stripped = command.strip()
-        for action, is_regex, pattern in self.rules:
+        for action, is_regex, pattern in self._parsed_rules:
             if (is_regex and re.search(pattern, stripped)) or (
                 not is_regex and (stripped == pattern or stripped.startswith(pattern + " "))
             ):
@@ -595,55 +730,240 @@ class PresetPolicy:
     ) -> Decision:
         if assessment.hard_deny:
             return "deny"
+        if self.permission_mode == "read-only":
+            return "allow" if tool_name in READ_ONLY_TOOLS else "deny"
         if tool_name in SHELL_TOOLS:
-            ruled = self._rule_for(str(args.get("command") or ""))
+            cmd = str(args.get("command") or "")
+            ruled = self._rule_for(cmd)
             if ruled is not None:
                 return ruled
-        if tool_name in READ_ONLY_TOOLS:
-            return "allow"
-        rank = _RISK_RANK[assessment.risk]
-        if self.preset == "turbo":
-            return "allow"
-        if self.preset == "auto":
-            return "allow" if rank <= _RISK_RANK[SecurityRisk.MEDIUM] else "ask"
-        if self.preset == "default":
-            if in_sandbox and rank == _RISK_RANK[SecurityRisk.LOW]:
+            if (
+                self.workspace_root is not None
+                and session_allows_command(
+                    cmd,
+                    allowed=self.allowed_commands,
+                    allow_all=self.auto_run_commands,
+                    workspace_root=self.workspace_root,
+                )
+            ):
                 return "allow"
             return "ask"
+        if tool_name in READ_ONLY_TOOLS:
+            return "allow"
+        if tool_name in WRITE_TOOLS and self.permission_mode == "auto-edit":
+            return "allow" if assessment.risk is SecurityRisk.LOW else "ask"
         return "ask"
 
-
-def policy_for_permission_mode(mode: str, command_rules: list[str] | None = None) -> PresetPolicy:
-    """Map Atlas's `/permissions` modes (and the agy preset names) onto a policy."""
-    normalized = (mode or "ask").strip().lower()
-    mapping = {
-        "ask": "request-review",
-        "request-review": "request-review",
-        "auto-edit": "default",
-        "default": "default",
-        "auto": "auto",
-        "turbo": "turbo",
-    }
-    if normalized == "read-only":
-        return _ReadOnlyPolicy()
-    return PresetPolicy(mapping.get(normalized, "request-review"), command_rules)
-
-
-class _ReadOnlyPolicy(PresetPolicy):
-    def __init__(self) -> None:
-        super().__init__("request-review")
-
-    def decision(
+    def record_approval_choice(
         self,
-        tool_name: str,
-        args: dict[str, Any],
-        assessment: PolicyAssessment,
+        action: str,
+        choice: str,
         *,
-        in_sandbox: bool,
-    ) -> Decision:
-        if assessment.hard_deny:
-            return "deny"
-        return "allow" if tool_name in READ_ONLY_TOOLS else "deny"
+        session_keys: Sequence[str] | None = None,
+    ) -> tuple[str, bool]:
+        """Apply a user's approval choice to session policy state.
+
+        Returns `(normalized_decision, state_changed)` with zero UI side effects.
+        """
+        low = choice.strip().lower()
+        is_edit = action in ("write_file", "edit_file")
+        is_command = action == "run_command"
+        is_web = action == "web_fetch"
+        if low in ("a", "auto", "always") and is_edit:
+            changed = self.permission_mode != "auto-edit"
+            self.permission_mode = "auto-edit"
+            return "auto", changed
+        if low in ("s", "session") and is_command and session_keys:
+            added = False
+            for key in session_keys:
+                if key not in self.allowed_commands:
+                    self.allowed_commands.append(key)
+                    added = True
+            return "session", added
+        if low in ("a", "all") and is_command:
+            changed = not self.auto_run_commands
+            self.auto_run_commands = True
+            return "all", changed
+        if low in ("w", "web") and is_web:
+            changed = not self.allow_web
+            self.allow_web = True
+            return "web", changed
+        if low in ("y", "yes"):
+            return "yes", False
+        return "no", False
+
+    def claude_turn_policy(self, *, direct: bool, has_approver: bool) -> ClaudeTurnPolicy:
+        """Project this session policy onto Claude Code CLI flags."""
+        read_only = self.permission_mode == "read-only"
+        in_folder = direct and (has_approver or self.permission_mode != "ask")
+        allowed: list[str] | None = None
+        if has_approver:
+            edits_ask = in_folder and self.permission_mode == "ask"
+            allowed = ["Read", "Grep", "Glob"] + (
+                [] if read_only or edits_ask else ["Edit", "Write"]
+            )
+            tools = (
+                ["Read", "Grep", "Glob"]
+                + ([] if read_only else ["Edit", "Write", "Bash"])
+                + ["WebFetch", "WebSearch"]
+            )
+            perm = "default"
+        else:
+            tools = (
+                ["Read", "Grep", "Glob"]
+                if read_only
+                else ["Read", "Grep", "Glob", "Edit", "Write"]
+            )
+            perm = "plan" if read_only else "acceptEdits"
+        disallowed = list(CLAUDE_SENSITIVE_READ_RULES) if in_folder else []
+        return ClaudeTurnPolicy(
+            in_folder=in_folder,
+            tools=tools,
+            allowed_tools=allowed,
+            permission_mode=perm,
+            disallowed_tools=disallowed,
+        )
+
+    def agy_turn_policy(self, *, direct: bool) -> tuple[bool, str]:
+        """Return `(in_folder, agy_mode)` for an `agy` chat turn."""
+        in_folder = direct and self.permission_mode == "auto-edit"
+        mode = "plan" if self.permission_mode == "read-only" else "accept-edits"
+        return in_folder, mode
+
+    def agy_settings(self) -> dict[str, Any]:
+        """Project session command/web approvals onto an `agy --settings` payload."""
+        return agy_permission_settings(
+            allowed_commands=self.allowed_commands,
+            auto_run_commands=self.auto_run_commands,
+            allow_web=self.allow_web,
+            always_allowed=self.always_allowed_agy_commands,
+        )
+
+
+class ApprovalTarget(Protocol):
+    """Narrow public seam `make_harness_approver` uses (implemented by `WorkspaceToolkit`)."""
+
+    permission_mode: str
+    workspace: Path
+    commands_run: list[str]
+
+    def resolve_edit_target(self, raw_path: str) -> tuple[Path, Path, str]: ...
+    async def confirm_action(self, action: str, title: str, preview: str) -> bool: ...
+    async def confirm_command(self, cmd: str, *, title: str | None = None) -> bool: ...
+    async def confirm_web(self, title: str, target: str) -> bool: ...
+    def record_mutation(self, label: str) -> None: ...
+
+
+def _proposed_edit_content(tool: str, data: dict[str, Any], current: str) -> str | None:
+    """The file after a Claude `Edit` / `MultiEdit` / `Write`, or None when unresolvable."""
+    if tool == "Write":
+        content = data.get("content")
+        return content if isinstance(content, str) else None
+    edits = data.get("edits") if tool == "MultiEdit" else [data]
+    if not isinstance(edits, list):
+        return None
+    text = current
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return None
+        old = edit.get("old_string")
+        new = edit.get("new_string")
+        if not isinstance(old, str) or not old or not isinstance(new, str) or old not in text:
+            return None
+        text = text.replace(old, new) if edit.get("replace_all") else text.replace(old, new, 1)
+    return text
+
+
+def _edit_diff_preview(label: str, before: str, after: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+            n=3,
+        )
+    )
+
+
+async def _approve_harness_edit(
+    target_host: ApprovalTarget, who: str, tool: str, data: dict[str, Any]
+) -> ApprovalDecision:
+    from atlas.harnesses.approval_bridge import ApprovalDecision
+
+    raw = str(data.get("file_path") or "").strip()
+    if not raw:
+        return ApprovalDecision(False, f"{tool} needs a file_path.")
+    if target_host.permission_mode == "read-only":
+        return ApprovalDecision(False, "The user's session is read-only: edits are off.")
+    try:
+        root, target, label = target_host.resolve_edit_target(raw)
+    except ValueError as exc:
+        return ApprovalDecision(False, f"Atlas only allows edits inside the folder ({exc}).")
+    verdict = PolicyRailSecurityAnalyzer().analyze(
+        "write_file", {"path": str(target)}, workspace_root=root
+    )
+    if verdict.hard_deny:
+        reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+        return ApprovalDecision(False, f"Atlas never allows this edit ({reason}).")
+    current = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+    proposed = _proposed_edit_content(tool, data, current)
+    preview = (
+        _edit_diff_preview(label, current, proposed)
+        if proposed is not None
+        else f"{tool} {label}\n{json.dumps(data, ensure_ascii=False)[:4000]}"
+    )
+    verb = "write" if tool == "Write" else "edit"
+    action = "write_file" if tool == "Write" else "edit_file"
+    if await target_host.confirm_action(action, f"{who} wants to {verb} {label}", preview):
+        target_host.record_mutation(label)
+        return ApprovalDecision(True)
+    return ApprovalDecision(False, f"The user declined the {verb} to {label}.")
+
+
+def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandler:
+    """Answer a Claude Code tool use with Atlas's approvals via the public `ApprovalTarget` seam."""
+    from atlas.harnesses.approval_bridge import ApprovalDecision
+
+    async def approve(request: ApprovalRequest) -> ApprovalDecision:
+        tool = request.tool_name
+        data = request.input
+        if tool in HARNESS_EDIT_TOOLS:
+            return await _approve_harness_edit(toolkit, who, tool, data)
+        if tool == "Bash":
+            cmd = str(data.get("command") or "").strip()
+            if not cmd:
+                return ApprovalDecision(False, "Empty command.")
+            if toolkit.permission_mode == "read-only":
+                return ApprovalDecision(
+                    False, "The user's session is read-only: commands are off."
+                )
+            verdict = PolicyRailSecurityAnalyzer().analyze(
+                "run_command", {"command": cmd}, workspace_root=toolkit.workspace
+            )
+            if verdict.hard_deny:
+                reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+                return ApprovalDecision(False, f"Atlas never runs this command ({reason}).")
+            ok = await toolkit.confirm_command(
+                cmd, title=f"{who} wants to run a command in its copy of the folder"
+            )
+            if ok:
+                toolkit.commands_run.append(cmd)
+                return ApprovalDecision(True)
+            return ApprovalDecision(False, f"The user declined the command `{cmd}`.")
+        if tool in ("WebFetch", "WebSearch"):
+            if tool == "WebFetch":
+                target = str(data.get("url") or "")
+                title = f"{who} wants to read a web page"
+            else:
+                target = f"search: {data.get('query') or ''}"
+                title = f"{who} wants to search the web"
+            if await toolkit.confirm_web(title, target):
+                return ApprovalDecision(True)
+            return ApprovalDecision(False, "The user declined web access for this.")
+        return ApprovalDecision(False, f"Atlas does not allow the {tool or 'unknown'} tool here.")
+
+    return approve
 
 
 # --- Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md) -------------
@@ -787,18 +1107,29 @@ def session_allows_command(
 
 
 __all__ = [
+    "AGY_HIGH_RISK_PREFIXES",
+    "AGY_READ_ONLY_COMMANDS",
+    "CLAUDE_SENSITIVE_READ_RULES",
+    "HARNESS_EDIT_TOOLS",
     "READ_ONLY_TOOLS",
-    "AlwaysConfirm",
-    "ConfirmRisky",
+    "SAFE_ENV_EXAMPLE_NAMES",
+    "SENSITIVE_DIR_NAMES",
+    "SENSITIVE_FILE_NAMES",
+    "SENSITIVE_FILE_SUFFIXES",
+    "ApprovalTarget",
+    "ClaudeTurnPolicy",
     "ConfirmationPolicy",
     "EnsembleSecurityAnalyzer",
     "NeverConfirm",
+    "PermissionMode",
     "PolicyAssessment",
     "PolicyRailSecurityAnalyzer",
-    "PresetPolicy",
     "SecurityAnalyzer",
     "SecurityRisk",
-    "policy_for_permission_mode",
+    "SessionPolicy",
+    "agy_permission_settings",
+    "is_sensitive_relative_path",
+    "make_harness_approver",
     "session_allows_command",
     "session_command_keys",
     "session_rule_offer",

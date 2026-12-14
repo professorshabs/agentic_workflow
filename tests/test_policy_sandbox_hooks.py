@@ -14,15 +14,12 @@ import pytest
 from atlas.engine import sandbox
 from atlas.engine.hooks import HookCommand, HookDispatcher, HookEventType
 from atlas.engine.policy import (
-    AlwaysConfirm,
-    ConfirmRisky,
     EnsembleSecurityAnalyzer,
     NeverConfirm,
     PolicyAssessment,
     PolicyRailSecurityAnalyzer,
-    PresetPolicy,
     SecurityRisk,
-    policy_for_permission_mode,
+    SessionPolicy,
 )
 from atlas.engine.sandbox import SeatbeltConfig, build_seatbelt_profile, wrap_command_with_sandbox
 
@@ -61,7 +58,10 @@ def _cmd(rail, command: str, ws: Path) -> PolicyAssessment:
 def test_hard_deny_rules(rail, tmp_path, command, rule):
     result = _cmd(rail, command, tmp_path)
     assert result.hard_deny and result.rule_id == rule, result
-    for policy in (NeverConfirm(), PresetPolicy("turbo"), PresetPolicy("auto")):
+    for policy in (
+        NeverConfirm(),
+        SessionPolicy(permission_mode="auto-edit", auto_run_commands=True),
+    ):
         assert policy.decision("run_command", {"command": command}, result,
                                in_sandbox=True) == "deny"
 
@@ -116,42 +116,35 @@ def test_ensemble_takes_the_worst_case(tmp_path):
     assert bad.hard_deny and bad.rule_id == "fetch-to-exec"
 
 
-def test_presets_and_command_rules():
+def test_session_policy_and_command_rules(tmp_path):
     low = PolicyAssessment(risk=SecurityRisk.LOW)
     med = PolicyAssessment(risk=SecurityRisk.MEDIUM)
-    high = PolicyAssessment(risk=SecurityRisk.HIGH)
     args = {"command": "npm test"}
-    assert PresetPolicy("request-review").decision("run_command", args, low,
-                                                   in_sandbox=True) == "ask"
-    assert PresetPolicy("request-review").decision("read_file", {}, low, in_sandbox=False) == (
-        "allow"
+    assert SessionPolicy("ask").decision("run_command", args, low, in_sandbox=True) == "ask"
+    assert SessionPolicy("ask").decision("read_file", {}, low, in_sandbox=False) == "allow"
+    assert SessionPolicy("auto-edit").decision("write_file", {}, low, in_sandbox=True) == "allow"
+    assert SessionPolicy("auto-edit").decision("write_file", {}, med, in_sandbox=True) == "ask"
+    ruled = SessionPolicy(
+        "auto-edit",
+        auto_run_commands=True,
+        command_rules=["deny:command(git push)", "ask:command(regex:^npm publish)"],
+        workspace_root=tmp_path,
     )
-    assert PresetPolicy("default").decision("write_file", {}, low, in_sandbox=True) == "allow"
-    assert PresetPolicy("default").decision("write_file", {}, low, in_sandbox=False) == "ask"
-    assert PresetPolicy("auto").decision("run_command", args, med, in_sandbox=False) == "allow"
-    assert PresetPolicy("auto").decision("run_command", args, high, in_sandbox=False) == "ask"
-    assert PresetPolicy("turbo").decision("run_command", args, high, in_sandbox=False) == "allow"
-    ruled = PresetPolicy("turbo", ["deny:command(git push)", "ask:command(regex:^npm publish)"])
     assert ruled.decision("run_command", {"command": "git push origin"}, low,
                           in_sandbox=True) == "deny"
     assert ruled.decision("run_command", {"command": "npm publish"}, low,
                           in_sandbox=True) == "ask"
-    assert ruled.decision("run_command", {"command": "git pushx"}, low,
+    assert ruled.decision("run_command", {"command": "pytest"}, low,
                           in_sandbox=True) == "allow"
     with pytest.raises(ValueError):
-        PresetPolicy("yolo")
+        SessionPolicy("yolo")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        PresetPolicy("auto", ["git push"])
-    assert AlwaysConfirm().decision("write_file", {}, low, in_sandbox=True) == "ask"
-    assert ConfirmRisky().decision("write_file", {}, low, in_sandbox=True) == "allow"
-    assert ConfirmRisky().decision("write_file", {}, med, in_sandbox=True) == "ask"
+        SessionPolicy("ask", command_rules=["git push"])
 
 
-def test_atlas_permission_modes_map_to_presets():
+def test_read_only_session_policy_blocks_mutations():
     low = PolicyAssessment(risk=SecurityRisk.LOW)
-    assert policy_for_permission_mode("ask").preset == "request-review"
-    assert policy_for_permission_mode("auto-edit").preset == "default"
-    ro = policy_for_permission_mode("read-only")
+    ro = SessionPolicy("read-only")
     assert ro.decision("write_file", {}, low, in_sandbox=True) == "deny"
     assert ro.decision("read_file", {}, low, in_sandbox=True) == "allow"
 

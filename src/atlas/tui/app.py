@@ -35,6 +35,8 @@ from atlas.engine.middleware import claims_changes
 from atlas.engine.policy import (
     PolicyRailSecurityAnalyzer,
     SecurityRisk,
+    SessionPolicy,
+    make_harness_approver,
     session_command_keys,
     session_rule_offer,
 )
@@ -172,9 +174,7 @@ from .terminal_restore import TerminalGuard
 from .tool_blocks import describe_tool_call, describe_tool_start
 from .tools import (
     WorkspaceToolkit,
-    agy_permission_settings,
     command_from_preview,
-    make_harness_approver,
 )
 from .ui_helpers import (
     _HINT_SECONDS,
@@ -423,6 +423,38 @@ class AtlasInteractiveSession:
     def folder_trusted(self) -> bool:
         return self.trust.is_trusted(self._real_workspace)
 
+    def _session_policy(self, *, in_build_sandbox: bool = False) -> SessionPolicy:
+        extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []
+        return SessionPolicy(
+            permission_mode=self.effective_permissions(),  # type: ignore[arg-type]
+            allowed_commands=list(self.meta.allowed_commands),
+            auto_run_commands=self.meta.auto_run_commands or in_build_sandbox,
+            allow_web=self.meta.allow_web,
+            always_allowed_agy_commands=tuple(str(c) for c in extra),
+            workspace_root=self.workspace,
+        )
+
+    def _apply_policy_choice(
+        self, action: str, choice: str, *, session_keys: list[str] | None = None
+    ) -> str:
+        policy = self._session_policy()
+        decision, changed = policy.record_approval_choice(
+            action, choice, session_keys=session_keys
+        )
+        if changed:
+            if decision == "auto":
+                self.meta.permissions = "auto-edit"
+                self.store.save_metadata(self.meta)
+            elif decision == "session" and session_keys:
+                self._remember_session_commands(session_keys)
+            elif decision == "all":
+                self.meta.auto_run_commands = True
+                self.store.save_metadata(self.meta)
+            elif decision == "web":
+                self.meta.allow_web = True
+                self.store.save_metadata(self.meta)
+        return decision
+
     def _agy_settings(self) -> dict[str, Any]:
         """agy's permission rules: read-only commands, `chat.agy_allow_commands` (such as
         `brain context`), and what this session allowed (headless agy can't ask).
@@ -431,14 +463,8 @@ class AtlasInteractiveSession:
         so build tools (`find`, `npm`, `node`, `pytest`, ...) don't stall headless agy; high-risk
         commands stay denied, and leaving the sandbox immediately restores strict session rules.
         """
-        extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []
         in_build_sandbox = self._sandbox is not None and self.meta.permissions != "read-only"
-        return agy_permission_settings(
-            allowed_commands=self.meta.allowed_commands,
-            auto_run_commands=self.meta.auto_run_commands or in_build_sandbox,
-            allow_web=self.meta.allow_web,
-            always_allowed=[str(c) for c in extra],
-        )
+        return self._session_policy(in_build_sandbox=in_build_sandbox).agy_settings()
 
     async def _harness_works_in_folder(self) -> bool:
         """True when Claude Code / agy should work in the folder itself, not a copy: a trusted
@@ -1446,22 +1472,7 @@ class AtlasInteractiveSession:
                     else:
                         self.renderer.render_notice(f"{title}\n{preview}", style="cyan")
                     continue
-                if choice == "auto" and is_edit:
-                    self.meta.permissions = "auto-edit"
-                    self.store.save_metadata(self.meta)
-                    return "auto"
-                if choice == "session" and session_keys:
-                    self._remember_session_commands(session_keys)
-                    return "session"
-                if choice == "all" and is_command:
-                    self.meta.auto_run_commands = True
-                    self.store.save_metadata(self.meta)
-                    return "all"
-                if choice == "web" and is_web:
-                    self.meta.allow_web = True
-                    self.store.save_metadata(self.meta)
-                    return "web"
-                return "yes" if choice == "yes" else "no"
+                return self._apply_policy_choice(action, choice, session_keys=session_keys)
 
         if is_edit:
             prompt = "Apply this edit? [y]es / [n]o / [a]uto-edit (session): "
@@ -1476,23 +1487,7 @@ class AtlasInteractiveSession:
         else:
             prompt = "Allow? [y]es / [n]o: "
         ans = await self._ask(prompt, default="n")
-        low = ans.lower()
-        if low in ("a", "auto", "always") and is_edit:
-            self.meta.permissions = "auto-edit"
-            self.store.save_metadata(self.meta)
-            return "auto"
-        if low in ("s", "session") and session_keys:
-            self._remember_session_commands(session_keys)
-            return "session"
-        if low in ("a", "all") and is_command:
-            self.meta.auto_run_commands = True
-            self.store.save_metadata(self.meta)
-            return "all"
-        if low in ("w", "web") and is_web:
-            self.meta.allow_web = True
-            self.store.save_metadata(self.meta)
-            return "web"
-        return "yes" if low in ("y", "yes") else "no"
+        return self._apply_policy_choice(action, ans, session_keys=session_keys)
 
     async def _diff_approval_cb(self, title: str, diff_text: str) -> bool:
         self.renderer.render_diff(diff_text, title=title)

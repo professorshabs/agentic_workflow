@@ -18,9 +18,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from atlas.engine.policy import is_sensitive_relative_path
 from atlas.harnesses.base import (
     _WORKSPACE_IGNORED_DIRS,
-    _is_sensitive_snapshot_path,
     snapshot_file_hashes,
 )
 from atlas.workspace_checkpoints import clone_file_fast
@@ -55,7 +55,7 @@ def filtered_workspace_hashes(
     return {
         rel: digest
         for rel, digest in hashes.items()
-        if (not exclude_sensitive or not _is_sensitive_snapshot_path(Path(rel)))
+        if (not exclude_sensitive or not is_sensitive_relative_path(Path(rel)))
         and (not prefixes or not rel.startswith(prefixes))
     }
 
@@ -80,7 +80,7 @@ def copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) ->
             for d in dirnames
             if d not in _WORKSPACE_IGNORED_DIRS
             and not (Path(dirpath) / d).is_symlink()
-            and not _is_sensitive_snapshot_path(rel_dir / d)
+            and not is_sensitive_relative_path(rel_dir / d)
         ]
         (dst / rel_dir).mkdir(parents=True, exist_ok=True)
         for fname in filenames:
@@ -89,7 +89,7 @@ def copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) ->
                 sfile.is_symlink()
                 or not sfile.is_file()
                 or fname in _WORKSPACE_IGNORED_DIRS
-                or _is_sensitive_snapshot_path(rel_dir / fname)
+                or is_sensitive_relative_path(rel_dir / fname)
             ):
                 continue
             clone_file_fast(sfile, dst / rel_dir / fname)
@@ -225,7 +225,7 @@ def apply_workspace_changes(
             or any(p in (".", "..") for p in relative.parts)
         ):
             raise ValueError(f"Unsafe workspace change path: {rel}")
-        if _is_sensitive_snapshot_path(relative):
+        if is_sensitive_relative_path(relative):
             raise ValueError(f"Refusing to apply a sensitive workspace path: {rel}")
         target = root / relative
         current = root

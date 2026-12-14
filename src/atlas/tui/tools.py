@@ -23,15 +23,30 @@ from atlas.engine.edit import EditError, FileHistoryManager, atomic_write_text, 
 from atlas.engine.escape_filter import strip_pty_queries
 from atlas.engine.middleware import is_verify_command
 from atlas.engine.policy import (
+    AGY_HIGH_RISK_PREFIXES as AGY_HIGH_RISK_PREFIXES,
+)
+from atlas.engine.policy import (
+    AGY_READ_ONLY_COMMANDS as AGY_READ_ONLY_COMMANDS,
+)
+from atlas.engine.policy import (
+    HARNESS_EDIT_TOOLS as HARNESS_EDIT_TOOLS,
+)
+from atlas.engine.policy import (
     PolicyRailSecurityAnalyzer,
     SecurityRisk,
+    is_sensitive_relative_path,
     session_allows_command,
     session_rule_offer,
 )
+from atlas.engine.policy import (
+    agy_permission_settings as agy_permission_settings,
+)
+from atlas.engine.policy import (
+    make_harness_approver as make_harness_approver,
+)
 from atlas.engine.tools import coerce_and_normalize_args
 from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
-from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
-from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS, _is_sensitive_snapshot_path
+from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.harnesses.local_openai import (
     _list_files_tool,
     _read_file_tool,
@@ -118,7 +133,7 @@ async def grep_search_workspace(
         target_rel = target.relative_to(root)
     except ValueError:
         return "Error: search target escapes workspace directory."
-    if _is_sensitive_snapshot_path(target_rel):
+    if is_sensitive_relative_path(target_rel):
         return "(no matches: sensitive files are excluded)"
 
     rg_bin = shutil.which("rg")
@@ -167,7 +182,7 @@ async def grep_search_workspace(
                         match_rel = real_path.relative_to(root)
                     except (OSError, ValueError):
                         continue
-                    if _is_sensitive_snapshot_path(match_rel):
+                    if is_sensitive_relative_path(match_rel):
                         continue
                     text = (data.get("lines") or {}).get("text", "").rstrip("\r\n")
                     lines.append(
@@ -214,7 +229,7 @@ async def grep_search_workspace(
             rel = fpath.resolve().relative_to(root)
         except (OSError, ValueError):
             continue
-        if _is_sensitive_snapshot_path(rel):
+        if is_sensitive_relative_path(rel):
             continue
         try:
             if fpath.stat().st_size > 512_000:
@@ -689,6 +704,24 @@ class WorkspaceToolkit:
         if not rel_posix.lower().endswith((".md", ".markdown", ".txt", ".rst", ".adoc")):
             self.mutated_since_last_verify = True
 
+    def record_mutation(self, label: str) -> None:
+        """Public mutation hook for the `ApprovalTarget` seam."""
+        self._note_mutation(label)
+
+    def resolve_edit_target(self, raw_path: str) -> tuple[Path, Path, str]:
+        """Resolve an edit target inside the workspace or an added root: `(root, target, label)`."""
+        root, relative_raw = self._root_for(raw_path)
+        target, rel_posix = _resolve_workspace_path(root, relative_raw, for_write=True)
+        return root, target, self._label(root, rel_posix)
+
+    async def confirm_action(self, action: str, title: str, preview: str) -> bool:
+        """Public action confirmation hook for the `ApprovalTarget` seam."""
+        return await self._confirm(action, title, preview)
+
+    async def confirm_command(self, cmd: str, *, title: str | None = None) -> bool:
+        """Public shell-command confirmation hook for the `ApprovalTarget` seam."""
+        return await self._confirm_command(cmd, title=title)
+
     async def _confirm(self, action: str, title: str, preview: str) -> bool:
         if self.permission_mode == "read-only":
             return False
@@ -856,7 +889,7 @@ class WorkspaceToolkit:
                 sensitive_rel = target.resolve().relative_to(root)
             except ValueError:
                 return "Error: read target escapes workspace directory."
-            if _is_sensitive_snapshot_path(sensitive_rel):
+            if is_sensitive_relative_path(sensitive_rel):
                 if not await self._confirm(
                     "read_sensitive",
                     f"Read sensitive file {sensitive_rel.as_posix()}?",
@@ -1053,182 +1086,3 @@ class WorkspaceToolkit:
             except ValueError as exc:
                 return f"Error: {exc}"
         return f"Error: unknown tool '{name}'."
-
-
-# Claude Code's file-changing tools. They reach the approval tool only when not pre-allowed:
-# in a trusted folder in `ask` mode (docs/FOLDER_TRUST_DESIGN.md).
-HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
-
-
-def _proposed_content(tool: str, data: dict[str, Any], current: str) -> str | None:
-    """The file after a Claude `Edit` / `MultiEdit` / `Write`, or None if it can't be worked
-    out (the text to replace isn't there)."""
-    if tool == "Write":
-        content = data.get("content")
-        return content if isinstance(content, str) else None
-    edits = data.get("edits") if tool == "MultiEdit" else [data]
-    if not isinstance(edits, list):
-        return None
-    text = current
-    for edit in edits:
-        if not isinstance(edit, dict):
-            return None
-        old = edit.get("old_string")
-        new = edit.get("new_string")
-        if not isinstance(old, str) or not old or not isinstance(new, str) or old not in text:
-            return None
-        text = text.replace(old, new) if edit.get("replace_all") else text.replace(old, new, 1)
-    return text
-
-
-async def _approve_harness_edit(
-    toolkit: WorkspaceToolkit, who: str, tool: str, data: dict[str, Any]
-) -> ApprovalDecision:
-    raw = str(data.get("file_path") or "").strip()
-    if not raw:
-        return ApprovalDecision(False, f"{tool} needs a file_path.")
-    if toolkit.permission_mode == "read-only":
-        return ApprovalDecision(False, "The user's session is read-only: edits are off.")
-    root, raw_path = toolkit._root_for(raw)
-    try:
-        target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
-    except ValueError as exc:
-        return ApprovalDecision(False, f"Atlas only allows edits inside the folder ({exc}).")
-    verdict = PolicyRailSecurityAnalyzer().analyze(
-        "write_file", {"path": str(target)}, workspace_root=root
-    )
-    if verdict.hard_deny:
-        reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
-        return ApprovalDecision(False, f"Atlas never allows this edit ({reason}).")
-    label = toolkit._label(root, rel_posix)
-    current = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-    proposed = _proposed_content(tool, data, current)
-    preview = (
-        _unified_diff(label, current, proposed)
-        if proposed is not None
-        else f"{tool} {label}\n{json.dumps(data, ensure_ascii=False)[:4000]}"
-    )
-    verb = "write" if tool == "Write" else "edit"
-    action = "write_file" if tool == "Write" else "edit_file"
-    if await toolkit._confirm(action, f"{who} wants to {verb} {label}", preview):
-        toolkit._note_mutation(label)
-        return ApprovalDecision(True)
-    return ApprovalDecision(False, f"The user declined the {verb} to {label}.")
-
-
-def make_harness_approver(toolkit: WorkspaceToolkit, *, who: str) -> ApprovalHandler:
-    """Answer a Claude Code tool use with Atlas's approvals (docs/SUPERVISE_SESSION_DESIGN.md).
-
-    `toolkit.workspace` is where Claude works: its copy of the folder, or the folder itself
-    when it is trusted (docs/FOLDER_TRUST_DESIGN.md). Commands follow the permission mode, the
-    policy rail and the session approvals; web pages follow the session's web approval; file
-    edits (asked only in a trusted folder in `ask` mode) show their diff and follow the
-    permission mode. Anything else is refused.
-    """
-
-    async def approve(request: ApprovalRequest) -> ApprovalDecision:
-        tool = request.tool_name
-        data = request.input
-        if tool in HARNESS_EDIT_TOOLS:
-            return await _approve_harness_edit(toolkit, who, tool, data)
-        if tool == "Bash":
-            cmd = str(data.get("command") or "").strip()
-            if not cmd:
-                return ApprovalDecision(False, "Empty command.")
-            if toolkit.permission_mode == "read-only":
-                return ApprovalDecision(
-                    False, "The user's session is read-only: commands are off."
-                )
-            verdict = PolicyRailSecurityAnalyzer().analyze(
-                "run_command", {"command": cmd}, workspace_root=toolkit.workspace
-            )
-            if verdict.hard_deny:
-                reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
-                return ApprovalDecision(False, f"Atlas never runs this command ({reason}).")
-            ok = await toolkit._confirm_command(
-                cmd, title=f"{who} wants to run a command in its copy of the folder"
-            )
-            if ok:
-                toolkit.commands_run.append(cmd)
-                return ApprovalDecision(True)
-            return ApprovalDecision(False, f"The user declined the command `{cmd}`.")
-        if tool in ("WebFetch", "WebSearch"):
-            if tool == "WebFetch":
-                target = str(data.get("url") or "")
-                title = f"{who} wants to read a web page"
-            else:
-                target = f"search: {data.get('query') or ''}"
-                title = f"{who} wants to search the web"
-            if await toolkit.confirm_web(title, target):
-                return ApprovalDecision(True)
-            return ApprovalDecision(False, "The user declined web access for this.")
-        return ApprovalDecision(False, f"Atlas does not allow the {tool or 'unknown'} tool here.")
-
-    return approve
-
-
-# High-risk commands that "all commands" never covers. Headless `agy` can't ask, so for agy they
-# become deny rules (agy matches a rule as a command prefix).
-AGY_HIGH_RISK_PREFIXES = (
-    "sudo",
-    "doas",
-    "rm -rf",
-    "rm -fr",
-    "rm -r",
-    "git push --force",
-    "git push -f",
-    "git reset --hard",
-    "git clean",
-)
-
-
-# Commands that only look (list, read, search, versions), allowed for `agy` without a session
-# approval, like Claude Code's read-only commands: headless agy can't ask, so without a rule
-# even `ls` is skipped. agy matches a rule as a token prefix (`ls` covers `ls -la src`), and
-# `$(...)` or backticks need an exact rule. Left out on purpose: anything that can change files
-# or run another program (`find -exec`, `rg --pre`, `git diff` with an external diff tool,
-# `sed -i`, bare `node` / `npm` / `python`), including through an option, since a prefix rule
-# also allows every option: `git log --output=F`, `tree -o F` and `file -C` write files.
-AGY_READ_ONLY_COMMANDS = (
-    "ls",
-    "pwd",
-    "cat",
-    "head",
-    "tail",
-    "wc",
-    "stat",
-    "which",
-    "du",
-    "grep",
-    "git status",
-    "node --version",
-    "npm --version",
-    "python3 --version",
-    "python --version",
-)
-
-
-def agy_permission_settings(
-    *,
-    allowed_commands: Iterable[str],
-    auto_run_commands: bool,
-    allow_web: bool,
-    always_allowed: Iterable[str] = (),
-) -> dict[str, Any]:
-    """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`).
-
-    Headless `agy` can't ask while it runs, so what the user allowed for the session is
-    allowed up front and everything else is skipped. Read-only commands
-    (`AGY_READ_ONLY_COMMANDS`) are always allowed and high-risk ones always denied (deny
-    wins over allow in agy, so `ls && rm -rf x` stays blocked). `always_allowed` adds the
-    commands in `chat.agy_allow_commands` (e.g. `brain context`).
-    """
-    deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
-    if auto_run_commands:
-        allow = ["command(*)"]
-    else:
-        keys = dict.fromkeys([*AGY_READ_ONLY_COMMANDS, *always_allowed, *allowed_commands])
-        allow = [f"command({key})" for key in keys]
-    if allow_web:
-        allow.append("read_url(*)")
-    return {"permissions": {"allow": allow, "deny": deny}}

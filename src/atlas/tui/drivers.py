@@ -42,7 +42,11 @@ from atlas.engine.middleware import (
     TurnMiddleware,
     VerifyOnStopMiddleware,
 )
-from atlas.engine.policy import NeverConfirm
+from atlas.engine.policy import (
+    CLAUDE_SENSITIVE_READ_RULES,
+    NeverConfirm,
+    SessionPolicy,
+)
 from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
 from atlas.engine.tools import check_local_tool_budget
 from atlas.engine.transport import LiteLLMTransport, TransportResponse
@@ -844,20 +848,7 @@ def _format_recent_transcript_summary(
 
 
 HARNESS_WORKSPACES_DIR = "harness-workspaces"
-# Claude Code permission rules for a trusted folder: its `Read` doesn't ask, and the copy used
-# elsewhere leaves these files out (`_is_sensitive_snapshot_path`).
-SENSITIVE_READ_RULES = (
-    "Read(**/.env)",
-    "Read(**/.env.*)",
-    "Read(**/.envrc)",
-    "Read(**/.netrc)",
-    "Read(**/*.pem)",
-    "Read(**/*.key)",
-    "Read(**/id_rsa)",
-    "Read(**/id_ed25519)",
-    "Read(**/credentials.json)",
-    "Read(**/secrets.json)",
-)
+SENSITIVE_READ_RULES = CLAUDE_SENSITIVE_READ_RULES
 
 
 def _short_list(items: Sequence[str], limit: int = 12) -> str:
@@ -1023,10 +1014,15 @@ class HarnessChatDriver:
         chat_cfg = self.router.chat_config() or {}
         turn_limit = 60.0 * float(chat_cfg.get("turn_timeout_minutes", DEFAULT_TURN_MINUTES))
         idle_limit = 60.0 * float(chat_cfg.get("turn_idle_minutes", DEFAULT_TURN_IDLE_MINUTES))
-        in_folder = direct and (
-            (self.provider == "claude_code"
-             and (approver_factory is not None or permission_mode != "ask"))
-            or (self.provider == "agy" and permission_mode == "auto-edit")
+        turn_policy = SessionPolicy(permission_mode=permission_mode)  # type: ignore[arg-type]
+        claude_policy = turn_policy.claude_turn_policy(
+            direct=direct, has_approver=approver_factory is not None
+        )
+        agy_in_folder, agy_mode = turn_policy.agy_turn_policy(direct=direct)
+        in_folder = (
+            claude_policy.in_folder
+            if self.provider == "claude_code"
+            else (agy_in_folder if self.provider == "agy" else False)
         )
         # Where the harness runs: the folder itself (trusted) or this turn's copy.
         work_ws = resolved_ws if in_folder else resolved_session_ws
@@ -1118,35 +1114,13 @@ class HarnessChatDriver:
                 extra_dir_kw["add_dirs"] = add_dirs
             try:
                 if self.provider == "claude_code":
-                    read_only = permission_mode == "read-only"
                     approver = (
                         approver_factory(work_ws) if approver_factory is not None else None
                     )
-                    allowed: list[str] | None = None
-                    if approver is not None:
-                        # In the copy, edits come back as one diff; in a trusted folder they
-                        # land as made, so in `ask` mode each one goes to the user first.
-                        # Commands and web pages always go to the user live
-                        # (`--permission-prompt-tool`).
-                        edits_ask = in_folder and permission_mode == "ask"
-                        allowed = ["Read", "Grep", "Glob"] + (
-                            [] if read_only or edits_ask else ["Edit", "Write"]
-                        )
-                        tools = (
-                            ["Read", "Grep", "Glob"]
-                            + ([] if read_only else ["Edit", "Write", "Bash"])
-                            + ["WebFetch", "WebSearch"]
-                        )
-                        perm = "default"
-                    else:
-                        tools = (
-                            ["Read", "Grep", "Glob"]
-                            if read_only
-                            else ["Read", "Grep", "Glob", "Edit", "Write"]
-                        )
-                        perm = "plan" if read_only else "acceptEdits"
                     approval_kw: dict[str, Any] = (
-                        {"approver": approver, "allowed_tools": allowed} if approver else {}
+                        {"approver": approver, "allowed_tools": claude_policy.allowed_tools}
+                        if approver
+                        else {}
                     )
                     fallback_ctx = (
                         _format_recent_transcript_summary(recent_history)
@@ -1158,9 +1132,9 @@ class HarnessChatDriver:
                         extra_mcp_kw["extra_mcp_servers"] = claude_mcp_servers
                     if on_event is not None:
                         extra_mcp_kw["on_event"] = on_event
-                    if in_folder:
+                    if claude_policy.disallowed_tools:
                         # The copy left credential files out; in the folder, deny reading them.
-                        extra_mcp_kw["disallowed_tools"] = list(SENSITIVE_READ_RULES)
+                        extra_mcp_kw["disallowed_tools"] = list(claude_policy.disallowed_tools)
                     if effort is not None:
                         # `--effort`; agy's level is part of its model id instead.
                         extra_mcp_kw["effort"] = effort
@@ -1171,8 +1145,8 @@ class HarnessChatDriver:
                         session_id=harness_session_id,
                         timeout_seconds=turn_limit,
                         idle_timeout_seconds=idle_limit,
-                        tools=tools,
-                        permission_mode=perm,
+                        tools=claude_policy.tools,
+                        permission_mode=claude_policy.permission_mode,
                         sandbox=True,
                         auth="subscription",
                         on_text_delta=on_text_delta,
@@ -1210,7 +1184,7 @@ class HarnessChatDriver:
                     text = inv.text
                     next_sid = getattr(acp_adapter, "last_session_id", None) or harness_session_id
                 else:
-                    mode = "plan" if permission_mode == "read-only" else "accept-edits"
+                    mode = agy_mode
                     settings_kw: dict[str, Any] = {}
                     if agy_settings:
                         fd = os.open(

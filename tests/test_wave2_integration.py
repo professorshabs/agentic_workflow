@@ -15,7 +15,7 @@ from atlas.engine.condenser import (
 )
 from atlas.engine.hooks import HookCommand, HookDispatcher, HookEventType
 from atlas.engine.loop import DispatchToolExecutor, GuardedToolExecutor, LoopEngine
-from atlas.engine.policy import NeverConfirm, PresetPolicy
+from atlas.engine.policy import NeverConfirm, SessionPolicy
 from atlas.engine.trajectory import ExecutionStatus, TrajectoryLog
 from atlas.engine.view import ContextView
 from atlas.testing import ScriptedTurn, TestLLM, TestLLMTransport
@@ -107,7 +107,7 @@ async def test_confirmation_policy_asks_and_respects_the_answer(tmp_path):
 
     executor = GuardedToolExecutor(
         DispatchToolExecutor(dispatch), workspace_root=tmp_path,
-        policy=PresetPolicy("request-review"), confirm=confirm,
+        policy=SessionPolicy("ask"), confirm=confirm,
     )
     from atlas.engine.tools import ToolCallRequest
 

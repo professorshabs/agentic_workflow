@@ -1,6 +1,8 @@
 # ADR 0002: Harness Engineering Upgrades for Atlas (Nuggets & Architecture Backlog)
 
 > **Note (2026-12-03).** Decisions here that concern the spec-to-app pipeline (`atlas run/build`, workflow UI, pipeline roles) no longer apply; that pipeline was removed. The engine, harness and chat decisions still stand.
+>
+> **Addendum (2026-12-14, Architecture Deepening Phases 3–4).** Under B8, the unused `PresetPolicy`, `ConfirmRisky`, and `AlwaysConfirm` classes were retired into `SessionPolicy` (`src/atlas/engine/policy.py`), which now serves as the single in-process source of truth for sensitive paths, session approvals, and Claude Code / `agy` permission projections while preserving `PolicyRail`'s non-overridable `hard_deny` floor and `command(...)` rules.
 
 - **Status:** accepted — Waves 0–4 implemented & verified on macOS (skills parts of C4 paused; Wave 5 deferred)
 - **Date:** 2026-12-02

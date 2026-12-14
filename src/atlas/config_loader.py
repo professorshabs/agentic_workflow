@@ -145,6 +145,20 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
     plan_review = chat.get("plan_review")
     if plan_review is not None and not isinstance(plan_review, bool):
         raise ValueError("chat.plan_review must be true or false")
+    plan_verify = chat.get("plan_verify")
+    if plan_verify is not None and not isinstance(plan_verify, bool):
+        raise ValueError("chat.plan_verify must be true or false")
+    lenses = chat.get("plan_review_lenses")
+    if lenses is not None and (
+        isinstance(lenses, bool) or not isinstance(lenses, int) or lenses < 0
+    ):
+        raise ValueError("chat.plan_review_lenses must be an integer >= 0 (0 = no lenses)")
+    plan_model = chat.get("plan_model")
+    if plan_model is not None and (not isinstance(plan_model, str) or not plan_model.strip()):
+        raise ValueError(
+            "chat.plan_model must be a model name such as sonnet (leave it out to plan with "
+            "the current chat model)"
+        )
     effort = chat.get("effort")
     if effort is not None and effort not in ("low", "medium", "high", "xhigh", "max"):
         raise ValueError("chat.effort must be one of low, medium, high, xhigh, max")

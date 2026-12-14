@@ -16,7 +16,10 @@ invisible and was lost when a turn timed out. Everyday chat edits stay in the fo
    installs, tests and builds from a clean folder (e.g. `npm install && npm test -- --run &&
    npm run build`). Without one, Atlas uses its own `atlas verify` checks on the sandbox, and if
    those find nothing to run, it asks before applying unchecked work. A check the policy rail
-   hard-denies (`curl … | sh` …) is refused.
+   hard-denies (`curl … | sh` …) is refused. Since 2026-12-11 the command is read by
+   `plan_check_command` in `tui/plan_review.py`, which joins `\` continuations and lines ending
+   in `&&`, `||`, `|` or `;`, and skips comment lines inside the fence
+   ([PLAN_REVIEW_UPGRADE_DESIGN.md](PLAN_REVIEW_UPGRADE_DESIGN.md)).
 3. **Sandbox:** a copy of the start folder at `~/.atlas/sessions/<id>/plan-sandbox/` (credential
    files, `.git`, `node_modules`, `.venv`, `dist`, `build` left out; nothing linked back to the
    real folder). It is kept until applied or discarded, with `plan-sandbox.json` beside it

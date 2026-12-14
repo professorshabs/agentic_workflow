@@ -66,9 +66,10 @@ Install the hooks once per clone: `pre-commit install --hook-type pre-commit --h
   chat/plan/supervisor prompts in `src/atlas/tui/`, `config/*.yaml`, or skills need
   before/after evidence on real tasks (answers, escalations, hand-offs, tokens, cost), not
   just unit tests.
-- **Tests never call the real harnesses.** Stub `consult_supervisors_parallel`, the chat
-  drivers, `run_scratch_handoff` and `discover_available_harness_models` (it runs
-  `agy models`); see `tests/test_plan_review_build.py`.
+- **Tests never call the real harnesses.** Stub `consult_supervisors_parallel` (for `/plan`:
+  `review_plan_parallel` and `verify_plan_revision`), the chat drivers, `run_scratch_handoff`
+  and `discover_available_harness_models` (it runs `agy models`); see
+  `tests/test_plan_review_build.py` and `tests/test_plan_review_upgrade.py`.
 - **Tests never touch the owner's own files.** `tests/conftest.py` strips credential
   variables, stubs `atlas.cli._checkout_dotenv_path` (the checkout's real `.env` is never
   loaded) and points `ATLAS_TRUST_FILE` at a temp file (the real

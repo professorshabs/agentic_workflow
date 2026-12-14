@@ -36,3 +36,9 @@ playbooks and pick the relevant skills before it plans.
 - Skill descriptions are embedded once per 15 minutes (in-memory cache); about 17 small
   embedding calls on the first `/plan`.
 - Only `/plan` uses playbook collections on their own; ordinary chat keeps the merged search.
+
+## Later (2026-12-11/12)
+Grounding also picks the review lenses for the plan (`_ground_plan` sets `_plan_lenses`), and
+their design heuristics go into the first draft's prompt. The plan format gained
+`## Requirements`, `## Design` (requirements of 150 words or more) and `## Review status`. See
+[PLAN_REVIEW_UPGRADE_DESIGN.md](PLAN_REVIEW_UPGRADE_DESIGN.md).

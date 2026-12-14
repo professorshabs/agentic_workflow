@@ -9,10 +9,10 @@ Atlas is a terminal coding agent that works through the model harnesses you alre
 - any **Antigravity** model (`agy`: Neon, Carbon, Hydrogen and the rest that `agy models` lists);
 - an **OpenRouter** model, only when you choose one.
 
-In an empty folder, type what you want built. Atlas writes a plan to `PLAN.md` (grounded in your EE playbooks and the skills that fit), has supervisors review it, revises it once, and builds it with the model you pick, in a sandbox that moves into your folder once the plan's check passes.
+In an empty folder, type what you want built. Atlas writes a plan to `PLAN.md` (grounded in your EE playbooks and the skills that fit), has your supervisors review it, revises it, checks that the revision covers the review and every requirement, and builds it with the model you pick, in a sandbox that moves into your folder once the plan's check passes.
 
 ```text
-requirements -> playbooks + skills -> PLAN.md -> supervisors review (read-only) -> one revision -> build / revise / not now -> build in a sandbox with the model you pick -> check passes -> your folder
+requirements -> playbooks + skills -> PLAN.md -> supervisors review (read-only, with role/platform review lenses) -> revision -> coverage check -> build / revise / not now -> build in a sandbox with the model you pick -> check passes -> your folder
 ```
 
 The command is `atlas`; the interface is branded Lungisi.
@@ -147,13 +147,13 @@ The input line is `❯` between two thin borders, with the status line underneat
 
 Type your requirements. Atlas asks once whether to turn them into a plan, then:
 
-1. **Plans.** Atlas searches the EE playbooks and picks the chat skills that fit (see `/plan` below), then the chat model writes the plan read-only, with a `## Practices` section (the guidance it follows) and a `## Check` command. It is saved to `PLAN.md` in the folder you started Atlas in, with a hashed copy in `.atlas/artifacts/plan.md`. If you already have a `PLAN.md` that Atlas didn't write, it asks before overwriting it.
-2. **Reviews.** Your active supervisors read `PLAN.md`, read-only. Their review goes to `.atlas/artifacts/review.md`, and its token use goes into the session's totals.
-3. **Revises once.** The planner applies the review. It doesn't loop.
+1. **Plans.** Atlas searches the EE playbooks and picks the chat skills that fit (see `/plan` below), then the chat model writes the plan read-only, with the design guidance of the review lenses that fit your requirements. The plan has a `## Requirements` table (every requirement, the step that meets it and the test that proves it), a `## Design` section when your requirements run to 150 words or more, a `## Practices` section (the guidance it follows) and a `## Check` command. It is saved to `PLAN.md` in the folder you started Atlas in, with a hashed copy in `.atlas/artifacts/plan.md`. If you already have a `PLAN.md` that Atlas didn't write, it asks before overwriting it.
+2. **Reviews.** Your active supervisors read `PLAN.md`, read-only, each with the checklists of the review lenses that fit. They return findings by severity (critical, high, medium, low), the requirements the plan misses, problems with its `## Check` and open decisions. Their review goes to `.atlas/artifacts/review.md`, and its token use goes into the session's totals.
+3. **Revises and checks.** The planner applies the whole review (a review that finds nothing means no revision). A reviewer then checks that the revision covers the review and every requirement. Up to two targeted revisions follow, but only while something critical or high is open. What stays open is written into `PLAN.md` under `## Review status`.
 4. **Asks** with a card: `b  Build it`, `r  Revise` or `c  Not now` (arrow keys and Enter, or the letter). On build, it asks which model to use: Gemma, any Claude Code model or any `agy` model, starting on your current model. You can edit `PLAN.md` first: the approval is bound to the file's hash at that moment.
 5. **Builds** with that model, in a sandbox by default (below). It stays the chat model afterwards; `/model` switches back.
 
-`/plan <requirements>` runs the same flow in any folder. First it searches the playbook collections (`knowledge.playbook_collections`, the EE playbooks) for your requirements and picks up to two chat skills that fit them (`chat.plan_skills`); it prints what it found. Name a skill in the request to choose it yourself. Turn the review off with `chat.plan_review: false`.
+`/plan <requirements>` runs the same flow in any folder. First it searches the playbook collections (`knowledge.playbook_collections`, the EE playbooks) for your requirements and picks up to two chat skills that fit them (`chat.plan_skills`); it prints what it found. Name a skill in the request to choose it yourself. The supervisors then review `PLAN.md` read-only against your requirements, guided by the role and platform review lenses that fit them (`chat.plan_review_lenses`, default 7): the data, platform and role specialists your requirements' words point to, platform lenses first, plus the analyst, system architect and test engineer whenever the requirements run to 150 words or more. Each finding has a severity, and they also list requirements the plan misses, problems with its `## Check` and open decisions. The first draft also follows those lenses' design guidance. The planner gets the whole review, and a reviewer then checks that the revision covers it and every requirement. Atlas also checks, without a model, that `## Check` runs every test file named in `## Requirements`. Up to two targeted revisions follow, but only while something critical or high is open (`chat.plan_verify`). What stays open is written into `PLAN.md` under `## Review status`, so the plan says what it doesn't cover yet. `chat.plan_model` makes the planning turns use another model (for example `sonnet` while you chat with Gemma). Turn the review off with `chat.plan_review: false`. Design: [docs/PLAN_REVIEW_UPGRADE_DESIGN.md](docs/PLAN_REVIEW_UPGRADE_DESIGN.md).
 
 A plan build runs **in a sandbox** by default: after `b  Build it` and the model, a card offers `s  In a sandbox` (apply to your folder when the plan's `## Check` command passes, e.g. `npm install && npm test -- --run && npm run build`) or `f  In this folder`. Atlas runs the check itself, sends failures back to the model up to 3 times (`chat.plan_build_attempts`), and only then applies the build to your folder (in `ask` mode after you approve the diff), moves `node_modules/` and `dist/` over, and runs the check once more there. A build that never passes leaves your folder untouched and waits in its sandbox: `/sandbox status | diff | apply | discard`, and `atlas -c` picks it up again. Designs: [docs/PLAN_GROUNDING_DESIGN.md](docs/PLAN_GROUNDING_DESIGN.md) (playbooks and skills) and [docs/PLAN_SANDBOX_DESIGN.md](docs/PLAN_SANDBOX_DESIGN.md) (sandbox builds).
 
@@ -163,7 +163,7 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 
 | Command | What it does |
 | :--- | :--- |
-| `/plan <what>` | Search the EE playbooks and pick the skills that fit, plan to `PLAN.md`, supervisor review, one revision, then build with a picked model. |
+| `/plan <what>` | Search the EE playbooks and pick the skills that fit, plan to `PLAN.md`, supervisor review with review lenses, revision and coverage check, then build with a picked model. |
 | `/model [name] [effort]` | Switch chat model (picker without a name, then an effort card with `medium` selected): `gemma`, any Claude Code or `agy` model, or an OpenRouter id. `/model sonnet high` sets both. |
 | `/effort [low\|medium\|high\|xhigh\|max]` | The chat model's effort, `medium` by default (`chat.effort`). Claude Code gets `--effort`; for agy the level picks the model variant (Neon High …). Shown next to the model in the bar under the prompt (`sonnet · medium`), and each reply's status line ends with the time the turn took. Gemma and OpenRouter models have no levels. |
 | `/supervisors [models\|reset]` | Pick the supervisor panel (any mix of Claude Code and `agy` models). `/effort` changes only the chat model, so supervisor names show their own level: `neon-high` is Gemini 4 Neon (high). Claude Code supervisors run at Claude Code's default, shown without a level. |
@@ -213,7 +213,7 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 5. Atlas's own `config/harness.yaml`.
 
 - [`config/harness.yaml`](config/harness.yaml), the everyday profile:
-  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance and plan reviews), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, the size of supervisor guidance (`guidance_max_tokens`), the live step checklist (`agent_tools`), theme, streaming, and Seatbelt for `!commands` (`shell_sandbox`). Every key is listed in [The `chat:` settings](docs/TESTING_AND_DEPLOYING.md#the-chat-settings);
+  - `chat:` holds the default driver (`gemma`), permissions, local start-up, supervisors, consolidator (merges Gemma's escalation guidance), `plan_review`, `plan_verify`, `plan_review_lenses` and `plan_model` (`/plan`), `review_merger` (merges `/supervise` reviews; `sonnet`), `supervise_access` (`full`: supervisors work in copies with approved commands, web and diffs; `read-only`), `plan_review`, hand-off order, OpenRouter fallback (`ask`/`never`), escalation thresholds, the size of supervisor guidance (`guidance_max_tokens`), the live step checklist (`agent_tools`), theme, streaming, and Seatbelt for `!commands` (`shell_sandbox`). Every key is listed in [The `chat:` settings](docs/TESTING_AND_DEPLOYING.md#the-chat-settings);
   - `backends.builder` holds the local Gemma choice (LM Studio first, then Ollama; 12B only; at least 49K context);
   - `knowledge:` and `skill_gen:` are also here.
 - [`config/models.yaml`](config/models.yaml) is a pure-OpenRouter profile.
@@ -237,7 +237,7 @@ Name a skill in your message ("use understanding-codebases to explain this repo"
 
 ## Tokens and cost
 
-`usage/ledger.jsonl` gets one line per chat session (`mode: chat`) and per skill-generator run. It counts every chat turn, supervisor and consolidator call, hand-off and plan review.
+`usage/ledger.jsonl` gets one line per chat session (`mode: chat`) and per skill-generator run. It counts every chat turn, supervisor and consolidator call, hand-off, plan review and plan coverage check.
 
 - `cost_usd` is real billed cost.
 - `api_cost_usd` estimates what your subscription calls (Claude Code, `agy`) would cost at pay-per-token prices. It is not a charge.
@@ -249,7 +249,7 @@ See `atlas tokens --all` and `/tokens`.
 
 ## Main files
 
-- `src/atlas/tui/`: the chat session (`app.py`); chat models (`drivers.py`); tools and approvals (`tools.py`); supervisors (`supervisors.py`); hand-off (`handoff.py`); `/plan` and other commands (`ergonomics.py`); the `/plan` sandbox (`plan_sandbox.py`); effort levels and turn time (`effort.py`); the model list (`models.py`); sessions in `~/.atlas/sessions/`.
+- `src/atlas/tui/`: the chat session (`app.py`); chat models (`drivers.py`); tools and approvals (`tools.py`); supervisors (`supervisors.py`); the `/plan` review and coverage check (`plan_review.py`, lenses in `src/atlas/review_lenses/`); hand-off (`handoff.py`); `/plan` and other commands (`ergonomics.py`); the `/plan` sandbox (`plan_sandbox.py`); effort levels and turn time (`effort.py`); the model list (`models.py`); sessions in `~/.atlas/sessions/`.
 - `src/atlas/trust.py`: trusted folders (`~/.atlas/trusted-folders.json`). `src/atlas/workspace_checkpoints.py`: per-turn checkpoints (`/rewind --files`) and session worktrees.
 - `src/atlas/harnesses/`: `claude_code`, `antigravity` (`agy`), `local_openai` (local tool loop), `acp`, `approval_bridge` and `approval_mcp` (live approvals for `claude -p`), plus `doctor` and conformance.
 - `src/atlas/engine/`: the inner coding engine (edits, policy and sandbox, secret masking, stuck detection, condensing, trajectory, goal critics).
@@ -257,4 +257,4 @@ See `atlas tokens --all` and `/tokens`.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it fits together. [docs/TESTING_AND_DEPLOYING.md](docs/TESTING_AND_DEPLOYING.md): testing Atlas locally. [ROADMAP.md](ROADMAP.md): what's next.
 - [AGENTS.md](AGENTS.md): rules for coding agents working on this repo.
 
-Current design notes in `docs/`: [FOLDER_TRUST_DESIGN.md](docs/FOLDER_TRUST_DESIGN.md) (trusted folders), [PLAN_GROUNDING_DESIGN.md](docs/PLAN_GROUNDING_DESIGN.md) and [PLAN_SANDBOX_DESIGN.md](docs/PLAN_SANDBOX_DESIGN.md) (`/plan`), [SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md) (`/supervise`, live approvals, web access, `/add-dir`), [SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md), [HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) (the next harness work; §6 is the 2026-12-05 research update), [HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md), [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) and the decision records in `docs/decisions/`. Older documents (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.
+Current design notes in `docs/`: [FOLDER_TRUST_DESIGN.md](docs/FOLDER_TRUST_DESIGN.md) (trusted folders), [PLAN_GROUNDING_DESIGN.md](docs/PLAN_GROUNDING_DESIGN.md), [PLAN_REVIEW_UPGRADE_DESIGN.md](docs/PLAN_REVIEW_UPGRADE_DESIGN.md) and [PLAN_SANDBOX_DESIGN.md](docs/PLAN_SANDBOX_DESIGN.md) (`/plan`), [SUPERVISE_SESSION_DESIGN.md](docs/SUPERVISE_SESSION_DESIGN.md) (`/supervise`, live approvals, web access, `/add-dir`), [SESSION_COMMAND_APPROVALS.md](docs/SESSION_COMMAND_APPROVALS.md), [HARNESS_FULL_POWER_PLAN.md](docs/HARNESS_FULL_POWER_PLAN.md) (the next harness work; §6 is the 2026-12-05 research update), [HARNESS_QUICK_WINS_DESIGN.md](docs/HARNESS_QUICK_WINS_DESIGN.md), [SKILL_GENERATOR_PLAN.md](docs/SKILL_GENERATOR_PLAN.md) and the decision records in `docs/decisions/`. Older documents (harness plan, workflow UI, superpowers alignment, harness upgrade build plan) describe the removed pipeline and are kept as history.

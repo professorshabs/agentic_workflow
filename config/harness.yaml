@@ -158,7 +158,10 @@ chat:
     ollama_context: 64000
     ollama_keep_alive: 15m         # auto-unload after 15m idle
   supervisors: [sonnet, neon-medium] # any Claude Code and/or AGY models, asked in parallel (read-only)
-  plan_review: true                # /plan: supervisors review PLAN.md, then one revision
+  plan_review: true                # /plan: supervisors review PLAN.md (lenses that fit), then a revision
+  plan_verify: true                # /plan: after the review's revision, a reviewer checks it covers the review and requirements
+  plan_review_lenses: 7            # /plan: role/platform review lenses given to the reviewers (0 = none)
+  # plan_model: sonnet             # /plan: draft and revise with this model, then switch back (default: current chat model)
   agy_allow_commands: [brain context]  # commands headless agy may always run (it can't ask); your vault's rules start with `brain context`
   turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
   turn_idle_minutes: 15            # ...and the longest it may go without any output

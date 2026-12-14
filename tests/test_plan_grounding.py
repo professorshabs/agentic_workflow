@@ -115,7 +115,7 @@ def _stand_ins(
     monkeypatch.setattr(drivers_module.OpenRouterChatDriver, "run_turn", fake_run_turn)
     monkeypatch.setattr(app_module, "auto_knowledge_block", fake_auto)
     monkeypatch.setattr(ergonomics_module, "playbook_context_block", fake_playbook)
-    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", fake_review)
+    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
     monkeypatch.setattr(sess, "_ask", fake_ask)
     return seen
 

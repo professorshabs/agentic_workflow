@@ -22,9 +22,16 @@ from atlas.tui.app import AtlasInteractiveSession
 from atlas.tui.branding import BrandIdentity
 from atlas.tui.drivers import DriverTurnResult
 from atlas.tui.models import AGY_FALLBACK_MODELS, CLAUDE_CODE_MODELS
+from atlas.tui.plan_review import (
+    PlanFinding,
+    PlanReviewAdvice,
+    PlanReviewerReport,
+    PlanVerification,
+    VerificationRun,
+    merge_plan_reviews,
+)
 from atlas.tui.renderer import TUIRenderer
 from atlas.tui.session import SessionStore
-from atlas.tui.supervisors import ConsolidatedGuidance, IndividualSupervisorReport
 
 CFG = (
     "roles:\n  parser: [m]\n  builder: [m]\n"
@@ -129,27 +136,29 @@ def _usage(model: str, harness: str) -> HarnessInvocationResult:
 def _review(monkeypatch: pytest.MonkeyPatch, guidance: Any = "default") -> list[dict[str, Any]]:
     seen: list[dict[str, Any]] = []
     if guidance == "default":
-        guidance = ConsolidatedGuidance(
-            diagnosis="The plan has no step that tests login failures",
-            steps=["Add a step: test a wrong password is rejected"],
-            target_files=["tests/test_login.py"],
-            consolidator="agy/gemini-4-neon-medium",
-            individual_reports=[
-                IndividualSupervisorReport(
-                    name="opus", model="opus", harness="claude_code",
-                    usage=_usage("opus", "claude_code"),
-                ),
-            ],
-            arbiter_usage=_usage("gemini-4-neon-medium", "agy"),
-        )
+        guidance = merge_plan_reviews([
+            PlanReviewerReport(
+                name="opus", model="opus", harness="claude_code",
+                advice=PlanReviewAdvice(verdict="needs_revision", findings=[PlanFinding(
+                    severity="high",
+                    issue="The plan has no step that tests login failures",
+                    fix="Add a step: test a wrong password is rejected",
+                )]),
+                usage=_usage("opus", "claude_code"),
+            ),
+        ])
 
-    async def fake_consult(**kwargs: Any) -> Any:
+    async def fake_review(**kwargs: Any) -> Any:
         seen.append(kwargs)
         if isinstance(guidance, Exception):
             raise guidance
         return guidance
 
-    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", fake_consult)
+    async def fake_verify(**_kwargs: Any) -> VerificationRun:
+        return VerificationRun(verification=PlanVerification(unaddressed=[]))
+
+    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_review)
+    monkeypatch.setattr(ergonomics_module, "verify_plan_revision", fake_verify)
     return seen
 
 
@@ -180,7 +189,7 @@ async def test_supervisors_review_plan_md_and_plan_is_revised_once(monkeypatch, 
     review_md = sess.workspace / ".atlas" / "artifacts" / "review.md"
     assert "no step that tests login failures" in review_md.read_text(encoding="utf-8")
     roles = [c["role"] for c in sess.session_calls]
-    assert "chat_supervisor" in roles and "chat_consolidator" in roles
+    assert "chat_supervisor" in roles  # (plan reviews have no consolidator call)
     out = console.export_text()
     assert "Revised the plan using the supervisors' review" in out
     assert "nothing changed" in out

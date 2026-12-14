@@ -94,7 +94,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, builder: _Builder) -> None:
     async def no_review(**_kwargs: Any) -> None:
         return None
 
-    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", no_review)
+    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", no_review)
 
 
 def _answers(monkeypatch: pytest.MonkeyPatch, sess: AtlasInteractiveSession,

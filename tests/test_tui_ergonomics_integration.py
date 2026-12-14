@@ -102,7 +102,7 @@ def _no_review(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         seen.append(kwargs)
         return None
 
-    monkeypatch.setattr(ergonomics_module, "consult_supervisors_parallel", fake_consult)
+    monkeypatch.setattr(ergonomics_module, "review_plan_parallel", fake_consult)
     return seen
 
 

@@ -39,7 +39,7 @@ lungisi = "atlas.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-atlas = ["prompts/*.md", "defaults/*.yaml"]
+atlas = ["prompts/*.md", "defaults/*.yaml", "review_lenses/*.md"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

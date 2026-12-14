@@ -18,7 +18,7 @@ import re
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import Field
 
@@ -221,6 +221,143 @@ def merge_consensus_advice(
     )
 
 
+ModelT = TypeVar("ModelT", bound=StrictModel)
+
+
+@dataclass
+class StructuredReply(Generic[ModelT]):
+    """One supervisor's structured answer (`data`), or why there is none (`error`)."""
+
+    name: str
+    model: str
+    harness: str
+    data: ModelT | None = None
+    error: str | None = None
+    usage: HarnessInvocationResult | None = None
+
+
+@dataclass
+class StructuredRun(Generic[ModelT]):
+    """Every reply of a parallel read-only call, plus notices and files agy changed."""
+
+    replies: list[StructuredReply[ModelT]] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+    mutated: list[str] = field(default_factory=list)
+
+
+async def run_supervisors_structured(
+    *,
+    supervisors: list[str],
+    system: str,
+    user_prompt: str,
+    output_model: type[ModelT],
+    workspace: Path,
+    timeout_seconds: float = 180.0,
+    claude_adapter: ClaudeCodeAdapter | None = None,
+    agy_adapter: AntigravityCLIAdapter | None = None,
+    max_budget_usd: float = 1.00,
+) -> StructuredRun[ModelT]:
+    """Ask `supervisors` in parallel, read-only, for JSON matching `output_model`.
+
+    Claude Code gets Read/Grep/Glob in `workspace`; agy runs in plan mode there, and any file
+    it changes is reported. A reply that is not valid `output_model` JSON counts as a failure
+    (its reason goes in `notices`)."""
+    resolved_ws = workspace.resolve()
+    claude = claude_adapter or ClaudeCodeAdapter()
+    agy = agy_adapter or AntigravityCLIAdapter()
+    schema = output_model.model_json_schema()
+    run: StructuredRun[ModelT] = StructuredRun()
+
+    selected: list[tuple[str, str, str]] = []
+    seen_names: set[str] = set()
+    for raw_sup in supervisors:
+        spec = resolve_harness_model(raw_sup)
+        if spec is None:
+            run.notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
+            continue
+        if spec[2].lower() in seen_names:
+            continue
+        seen_names.add(spec[2].lower())
+        selected.append(spec)
+    if not selected:
+        return run
+
+    has_agy = any(harness == "agy" for harness, _, _ in selected)
+    before_hashes = (
+        snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
+    )
+
+    async def _ask_claude(sup_name: str, model_id: str) -> StructuredReply[ModelT]:
+        res = await claude.run_structured(
+            role="chat_supervisor",
+            model=model_id,
+            system=system,
+            user=user_prompt,
+            json_schema=schema,
+            timeout_seconds=timeout_seconds,
+            auth="subscription",
+            max_budget_usd=max_budget_usd,
+            tools=["Read", "Grep", "Glob"],
+            cwd=resolved_ws,
+        )
+        data = output_model.model_validate(extract_json_object(res.text))
+        return StructuredReply(
+            name=sup_name, model=res.used_model, harness=res.harness, data=data, usage=res
+        )
+
+    async def _ask_agy(sup_name: str, model_id: str) -> StructuredReply[ModelT]:
+        res = await agy.run_structured(
+            role="chat_supervisor",
+            model=model_id,
+            system=system,
+            user=user_prompt,
+            json_schema=schema,
+            timeout_seconds=timeout_seconds,
+            cwd=resolved_ws,
+            mode="plan",
+        )
+        data = output_model.model_validate(extract_json_object(res.text))
+        return StructuredReply(
+            name=sup_name, model=res.used_model, harness=res.harness, data=data, usage=res
+        )
+
+    coros: list[Coroutine[Any, Any, StructuredReply[ModelT]]] = [
+        _ask_claude(sup_name, model_id)
+        if harness == "claude_code"
+        else _ask_agy(sup_name, model_id)
+        for harness, model_id, sup_name in selected
+    ]
+    raw_results = await asyncio.gather(*coros, return_exceptions=True)
+
+    if has_agy:
+        after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
+        run.mutated = sorted(
+            (set(after_hashes) ^ set(before_hashes))
+            | {
+                k
+                for k in (set(after_hashes) & set(before_hashes))
+                if after_hashes[k] != before_hashes[k]
+            }
+        )
+
+    for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
+        if isinstance(outcome, BaseException):
+            run.notices.append(f"Supervisor '{name}' unavailable: {short_error(outcome)}")
+            run.replies.append(
+                StructuredReply(name=name, model=model_id, harness=harness, error=str(outcome))
+            )
+        else:
+            run.replies.append(outcome)
+
+    if run.mutated:
+        run.notices.append(
+            "Warning: workspace changed during the read-only "
+            f"{format_supervisors_label([n for h, _, n in selected if h == 'agy'])} call: "
+            f"{', '.join(run.mutated)}"
+        )
+    return run
+
+
 async def consult_supervisors_parallel(
     *,
     question: str,
@@ -239,23 +376,7 @@ async def consult_supervisors_parallel(
     resolved_ws = workspace.resolve()
     claude = claude_adapter or ClaudeCodeAdapter()
     agy = agy_adapter or AntigravityCLIAdapter()
-    schema = SupervisorAdvice.model_json_schema()
-
     requested = list(supervisors) if supervisors is not None else ["sonnet", "neon-medium"]
-    selected: list[tuple[str, str, str]] = []
-    seen_names: set[str] = set()
-    notices: list[str] = []
-    for raw_sup in requested:
-        spec = resolve_harness_model(raw_sup)
-        if spec is None:
-            notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
-            continue
-        if spec[2].lower() in seen_names:
-            continue
-        seen_names.add(spec[2].lower())
-        selected.append(spec)
-    if not selected:
-        return None
 
     # Supervisors get a filtered rollout (C3): intent, files, failing checks, summary.
     rollout = FilteredRollout(
@@ -272,93 +393,27 @@ async def consult_supervisors_parallel(
         "context": context_summary[-4000:],
         "rollout": rollout.to_markdown(max_tokens=2000),
     }
-    user_prompt = json.dumps(brief, indent=2)
-
-    has_agy = any(harness == "agy" for harness, _, _ in selected)
-    before_hashes = (
-        snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
+    run = await run_supervisors_structured(
+        supervisors=requested,
+        system=_SUPERVISOR_SYSTEM,
+        user_prompt=json.dumps(brief, indent=2),
+        output_model=SupervisorAdvice,
+        workspace=resolved_ws,
+        timeout_seconds=timeout_seconds,
+        claude_adapter=claude,
+        agy_adapter=agy,
     )
-
-    async def _ask_claude(sup_name: str, model_id: str) -> IndividualSupervisorReport:
-        res = await claude.run_structured(
-            role="chat_supervisor",
-            model=model_id,
-            system=_SUPERVISOR_SYSTEM,
-            user=user_prompt,
-            json_schema=schema,
-            timeout_seconds=timeout_seconds,
-            auth="subscription",
-            max_budget_usd=1.00,
-            tools=["Read", "Grep", "Glob"],
-            cwd=resolved_ws,
+    if not run.replies:
+        return None
+    notices = run.notices
+    mutated = run.mutated
+    reports = [
+        IndividualSupervisorReport(
+            name=r.name, model=r.model, harness=r.harness, advice=r.data, error=r.error,
+            usage=r.usage,
         )
-        advice = SupervisorAdvice.model_validate(extract_json_object(res.text))
-        return IndividualSupervisorReport(
-            name=sup_name,
-            model=res.used_model,
-            harness=res.harness,
-            advice=advice,
-            usage=res,
-        )
-
-    async def _ask_agy(sup_name: str, model_id: str) -> IndividualSupervisorReport:
-        res = await agy.run_structured(
-            role="chat_supervisor",
-            model=model_id,
-            system=_SUPERVISOR_SYSTEM,
-            user=user_prompt,
-            json_schema=schema,
-            timeout_seconds=timeout_seconds,
-            cwd=resolved_ws,
-            mode="plan",
-        )
-        advice = SupervisorAdvice.model_validate(extract_json_object(res.text))
-        return IndividualSupervisorReport(
-            name=sup_name,
-            model=res.used_model,
-            harness=res.harness,
-            advice=advice,
-            usage=res,
-        )
-
-    coros: list[Coroutine[Any, Any, IndividualSupervisorReport]] = [
-        _ask_claude(sup_name, model_id)
-        if harness == "claude_code"
-        else _ask_agy(sup_name, model_id)
-        for harness, model_id, sup_name in selected
+        for r in run.replies
     ]
-    raw_results = await asyncio.gather(*coros, return_exceptions=True)
-
-    mutated: list[str] = []
-    if has_agy:
-        after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-        mutated = sorted(
-            (set(after_hashes) ^ set(before_hashes))
-            | {
-                k
-                for k in (set(after_hashes) & set(before_hashes))
-                if after_hashes[k] != before_hashes[k]
-            }
-        )
-
-    reports: list[IndividualSupervisorReport] = []
-    for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
-        if isinstance(outcome, BaseException):
-            notices.append(f"Supervisor '{name}' unavailable: {short_error(outcome)}")
-            reports.append(
-                IndividualSupervisorReport(
-                    name=name, model=model_id, harness=harness, error=str(outcome)
-                )
-            )
-        else:
-            reports.append(outcome)
-
-    if mutated:
-        notices.append(
-            "Warning: workspace changed during the read-only "
-            f"{format_supervisors_label([n for h, _, n in selected if h == 'agy'])} call: "
-            f"{', '.join(mutated)}"
-        )
 
     valid = [r for r in reports if r.advice is not None]
     if not valid:
@@ -483,6 +538,7 @@ def format_raw_reports(guidance: ConsolidatedGuidance) -> str:
             f"- **Root cause:** {adv.root_cause}\n"
             f"- **Files:** {', '.join(adv.target_files) or '(none)'}\n"
             f"- **Steps:**\n{steps_md}\n"
+            f"- **Verify:** {' ; '.join(adv.commands_to_verify) or '(none)'}\n"
             f"- **Risks:** {', '.join(adv.risks) or '(none)'}"
         )
     return "\n\n".join(chunks)

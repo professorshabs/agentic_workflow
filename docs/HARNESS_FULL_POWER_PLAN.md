@@ -7,6 +7,8 @@
 > - incorporates code-verified patterns from `pingdotgg/t3code` and `xai-org/grok-build` (§7),
 > - adds measured **Fast / More Reliable / Look Better** upgrades (§8), the `improve-codebase-architecture` deepening candidates (§9), and links the standalone `curl -fsSL` installer design in [docs/BINARY_DISTRIBUTION_DESIGN.md](BINARY_DISTRIBUTION_DESIGN.md) (§10).
 >
+> **Update (2026-12-12):** the `/plan` review upgrade is built (not committed yet): plan-shaped reviews with role and platform lenses, a `## Requirements` table in every plan, a coverage check after the revision and `## Review status` in `PLAN.md`. Design: [PLAN_REVIEW_UPGRADE_DESIGN.md](PLAN_REVIEW_UPGRADE_DESIGN.md).
+>
 > **Status (2026-12-09):** Phases 1–4 of §11 are built, plus Phase 5 below (work in the user's folder: trusted folders, sandbox `/plan` builds, effort levels, activity-based turn limits; commit `27a5ee2`). Still open: the Claude live session and a long-lived `agy acp` driver (§6.7 Phases 4–5), the Phase 0 Mac measurements, and the Mac checks listed in [ROADMAP.md](../ROADMAP.md).
 >
 > **Previous update (2026-12-05):** research checked this plan against current vendor docs and other orchestrators. The plan holds with five amendments; §6 has all the findings, corrects §1–§2 (agy modes, read-only supervisors), refines §4, and replaces the order in §5 (Phase 0 measure, Phase 1 ten quick fixes, then Phases 2–6).
@@ -403,6 +405,7 @@ Detailed design, 8 verified packaging blockers in `src/atlas/`, installer spec, 
   - *Effort:* `tui/effort.py`, `chat.effort: medium`, `/effort`, `/model <name> <level>`; Claude `--effort`, agy model variants; `sonnet · medium` in the toolbar and `took …` in each reply's status line.
   - *Policy rail:* a workspace inside a protected folder (`~/.atlas/...`) no longer blocks its own commands such as `npm install`.
   - Not yet run against the real `claude` / `agy`: the Read deny rules, edit cards, sandbox builds with real models, the `plan_skill_min_score` calibration.
+- **Later: the `/plan` review upgrade (`Built 2026-12-11/12`, not committed yet)** ([PLAN_REVIEW_UPGRADE_DESIGN.md](PLAN_REVIEW_UPGRADE_DESIGN.md)): `tui/plan_review.py` (plan review schema, merge without a model, coverage check `verify_plan_revision`, check lint, `missing_check_tests`, the check parser); 14 role and platform review lenses in `src/atlas/review_lenses/`; `chat.plan_verify`, `chat.plan_review_lenses`, `chat.plan_model`. Not yet run against the real `claude` / `agy`.
 
 ---
 

@@ -51,7 +51,7 @@ def guarded_chat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     async def approve(*_: Any) -> str:
         return "yes"
 
-    monkeypatch.setattr(tui_tools, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tui_tools, "run_command_in_workspace", fake_run)
     toolkit = WorkspaceToolkit(tmp_path, approval_cb=approve, permission_mode="auto-edit")
     guard = GuardedToolExecutor(
         DispatchToolExecutor(toolkit.dispatch),

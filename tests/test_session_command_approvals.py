@@ -142,7 +142,7 @@ def fake_shell(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         ran.append(cmd)
         return "exit_code=0\nok"
 
-    monkeypatch.setattr(tools_mod, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tools_mod, "run_command_in_workspace", fake_run)
     return ran
 
 

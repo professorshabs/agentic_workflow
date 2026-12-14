@@ -266,7 +266,7 @@ async def test_toolkit_strips_queries_and_records_verify_exit(monkeypatch, tmp_p
     async def approve(*_: Any) -> str:
         return "yes"
 
-    monkeypatch.setattr(tui_tools, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tui_tools, "run_command_in_workspace", fake_run)
     toolkit = WorkspaceToolkit(tmp_path, approval_cb=approve)
     out = await toolkit.dispatch("run_command", json.dumps({"command": "pytest -q"}))
     assert "\x1b[6n" not in out and "1 failed" in out

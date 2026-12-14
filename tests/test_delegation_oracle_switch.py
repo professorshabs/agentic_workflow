@@ -1,31 +1,15 @@
-"""Scope intersection, filtered rollouts, `ask_oracle` and `switch_llm` (C3, C6)."""
+"""Filtered rollouts, `ask_oracle` and `switch_llm` (C3, C6)."""
 
 from __future__ import annotations
 
 from atlas.engine.delegation import (
     AskOracleTool,
     FilteredRollout,
-    SubAgentScope,
     SwitchLLMTool,
     filter_rollout_for_escalation,
 )
 from atlas.engine.trajectory import TrajectoryLog
 from atlas.tui.drivers import _build_handoff_prompt
-
-
-def test_scope_intersection_never_widens_permissions():
-    parent = SubAgentScope(allowed_tools=frozenset({"read_file"}), read_only=True)
-    child = SubAgentScope(allowed_tools=frozenset({"read_file", "run_command"}), read_only=False,
-                          inherit_mcp_config=True)
-    got = parent.intersect(child)
-    assert got.allowed_tools == frozenset({"read_file"}) and got.read_only
-    assert got.inherit_mcp_config is False
-    writer = SubAgentScope(allowed_tools=frozenset({"read_file", "write_file"}), read_only=False)
-    assert writer.permits("write_file") and not writer.intersect(parent).permits("write_file")
-    ro = SubAgentScope(allowed_tools=frozenset({"read_file", "run_command"}))
-    assert not ro.permits("run_command")
-    schemas = [{"function": {"name": n}} for n in ("read_file", "run_command", "write_file")]
-    assert [s["function"]["name"] for s in ro.filter_schemas(schemas)] == ["read_file"]
 
 
 def test_filtered_rollout_drops_raw_output():

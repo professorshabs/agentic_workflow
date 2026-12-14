@@ -46,14 +46,14 @@ from atlas.engine.policy import (
 )
 from atlas.engine.tools import coerce_and_normalize_args
 from atlas.engine.truncate import maybe_truncate, wrap_untrusted_tool_result
-from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
-from atlas.harnesses.local_openai import (
-    _list_files_tool,
-    _read_file_tool,
-    _resolve_workspace_path,
-    _run_command_tool,
-    _write_file_tool,
+from atlas.engine.workspace_tools import (
+    list_files_in_workspace,
+    read_file_in_workspace,
+    resolve_workspace_path,
+    run_command_in_workspace,
+    write_file_in_workspace,
 )
+from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.knowledge import (
     KnowledgeConfig,
     format_brain_results,
@@ -124,7 +124,7 @@ async def grep_search_workspace(
     """Search files inside `workspace` via `rg` when installed, else Python regex."""
     if not pattern.strip():
         return "Error: search pattern must not be empty."
-    target, rel_posix = _resolve_workspace_path(workspace.resolve(), path or ".")
+    target, rel_posix = resolve_workspace_path(workspace.resolve(), path or ".")
     if not target.exists():
         return f"Path not found: {rel_posix}"
 
@@ -711,7 +711,7 @@ class WorkspaceToolkit:
     def resolve_edit_target(self, raw_path: str) -> tuple[Path, Path, str]:
         """Resolve an edit target inside the workspace or an added root: `(root, target, label)`."""
         root, relative_raw = self._root_for(raw_path)
-        target, rel_posix = _resolve_workspace_path(root, relative_raw, for_write=True)
+        target, rel_posix = resolve_workspace_path(root, relative_raw, for_write=True)
         return root, target, self._label(root, rel_posix)
 
     async def confirm_action(self, action: str, title: str, preview: str) -> bool:
@@ -856,233 +856,258 @@ class WorkspaceToolkit:
         with contextlib.suppress(Exception):
             self.on_tool_end(name, args, out, (time.monotonic() - started) * 1000)
 
+    def _tool_handlers(
+        self,
+    ) -> dict[str, Callable[[dict[str, Any]], Awaitable[str]]]:
+        return {
+            "list_files": self._tool_list_files,
+            "glob_files": self._tool_glob_files,
+            "grep_search": self._tool_grep_search,
+            "read_file": self._tool_read_file,
+            "write_file": self._tool_write_file,
+            "edit_file": self._tool_edit_file,
+            "undo_edit": self._tool_undo_edit,
+            "run_command": self._tool_run_command,
+            "web_fetch": self._tool_web_fetch,
+            "consult_supervisors": self._tool_consult_supervisors,
+            "search_qdrant": self._tool_search_qdrant,
+            "search_brain": self._tool_search_brain,
+            "read_brain_note": self._tool_read_brain_note,
+        }
+
     async def _execute(self, name: str, args: dict[str, Any]) -> str:
         if self.agent_state is not None and self.agent_state.handles(name):
             return await self.agent_state.dispatch(name, args)
-        if name == "list_files":
-            root, path_arg = self._root_for(str(args.get("path") or "."))
-            return _list_files_tool(root, path_arg)
-        if name == "glob_files":
-            return maybe_truncate(
-                glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*")),
-                max_chars=self.output_max_chars,
-            )
-        if name == "grep_search":
-            grep_root, grep_path = self._root_for(str(args.get("path") or "."))
-            return maybe_truncate(
-                await grep_search_workspace(
-                    grep_root, str(args.get("pattern") or ""), path=grep_path
-                ),
-                max_chars=self.output_max_chars,
-            )
-        if name == "read_file":
-            raw_path = str(args.get("path") or "")
-            if raw_path.strip().lower().startswith("skill:"):
-                return self._read_skill_file(
-                    raw_path.strip(),
-                    start_line=int(args.get("start_line") or 1),
-                    end_line=int(args.get("end_line") or 500),
-                )
-            root, raw_path = self._root_for(raw_path)
-            target, rel_posix = _resolve_workspace_path(root, raw_path)
-            try:
-                sensitive_rel = target.resolve().relative_to(root)
-            except ValueError:
-                return "Error: read target escapes workspace directory."
-            if is_sensitive_relative_path(sensitive_rel):
-                if not await self._confirm(
-                    "read_sensitive",
-                    f"Read sensitive file {sensitive_rel.as_posix()}?",
-                    f"{target}",
-                ):
-                    return (
-                        f"Denied: reading sensitive/credential file '{sensitive_rel.as_posix()}' "
-                        "is blocked by default."
-                    )
-            return _read_file_tool(
-                root,
-                raw_path,
+        handler = self._tool_handlers().get(name)
+        if handler is None:
+            return f"Error: unknown tool '{name}'."
+        return await handler(args)
+
+    async def _tool_list_files(self, args: dict[str, Any]) -> str:
+        root, path_arg = self._root_for(str(args.get("path") or "."))
+        return list_files_in_workspace(root, path_arg)
+
+    async def _tool_glob_files(self, args: dict[str, Any]) -> str:
+        return maybe_truncate(
+            glob_files_in_workspace(self.workspace, str(args.get("pattern") or "*")),
+            max_chars=self.output_max_chars,
+        )
+
+    async def _tool_grep_search(self, args: dict[str, Any]) -> str:
+        grep_root, grep_path = self._root_for(str(args.get("path") or "."))
+        return maybe_truncate(
+            await grep_search_workspace(
+                grep_root, str(args.get("pattern") or ""), path=grep_path
+            ),
+            max_chars=self.output_max_chars,
+        )
+
+    async def _tool_read_file(self, args: dict[str, Any]) -> str:
+        raw_path = str(args.get("path") or "")
+        if raw_path.strip().lower().startswith("skill:"):
+            return self._read_skill_file(
+                raw_path.strip(),
                 start_line=int(args.get("start_line") or 1),
                 end_line=int(args.get("end_line") or 500),
             )
-        if name == "write_file":
-            raw_path = str(args.get("path") or "")
-            if raw_path.strip().lower().startswith("skill:"):
-                return "Denied: skill files are read-only and cannot be modified."
-            if self.permission_mode == "read-only":
-                return "Denied: session is in read-only permission mode."
-            content = args.get("content", "")
-            if not isinstance(content, str):
-                return "Error: 'content' must be a string."
-            root, raw_path = self._root_for(raw_path)
-            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
-            label = self._label(root, rel_posix)
-            old_text = (
-                target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-            )
-            diff = _unified_diff(label, old_text, content)
-            if not await self._confirm("write_file", f"Write {label}", diff):
-                return f"Denied: user declined write to '{label}'."
-            if self.history_manager is not None and target.is_file():
-                with contextlib.suppress(OSError):
-                    self.history_manager.record(target, old_text)
-            res = _write_file_tool(root, raw_path, content)
-            self._note_mutation(label)
-            return res
-        if name == "edit_file":
-            raw_path = str(args.get("path") or "")
-            if raw_path.strip().lower().startswith("skill:"):
-                return "Denied: skill files are read-only and cannot be modified."
-            if self.permission_mode == "read-only":
-                return "Denied: session is in read-only permission mode."
-            old_text = args.get("old_text", "")
-            new_text = args.get("new_text", "")
-            if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
-                return "Error: 'old_text' must be non-empty string and 'new_text' a string."
-            root, raw_path = self._root_for(raw_path)
-            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
-            label = self._label(root, rel_posix)
-            if not target.is_file():
-                return f"Error: file not found: {label}"
-            original = target.read_text(encoding="utf-8", errors="replace")
-            try:
-                resolution = resolve_unique_edit(original, old_text, new_text)
-            except EditError as exc:
-                return f"Error: {exc} (in {label}). Read the file to verify the exact text."
-            # The preview and the write use the same resolved content, so what the user
-            # approves is exactly what lands on disk.
-            diff = _unified_diff(label, original, resolution.new_content)
-            if not await self._confirm("edit_file", f"Edit {label}", diff):
-                return f"Denied: user declined edit to '{label}'."
-            if self.history_manager is not None:
-                with contextlib.suppress(OSError):
-                    self.history_manager.record(target, original)
-            atomic_write_text(target, resolution.new_content)
-            self._note_mutation(label)
-            size = len(resolution.new_content.encode("utf-8"))
-            stage = resolution.stage.value
-            fuzzy = "" if stage == "exact" else f", matched {stage}"
-            return f"Edited {label} ({size} bytes{fuzzy})."
-        if name == "undo_edit":
-            if self.permission_mode == "read-only":
-                return "Denied: session is in read-only permission mode."
-            if self.history_manager is None:
-                return "Error: undo_edit is not enabled in this session."
-            root, raw_path = self._root_for(str(args.get("path") or ""))
-            target, rel_posix = _resolve_workspace_path(root, raw_path, for_write=True)
-            rel_posix = self._label(root, rel_posix)
-            try:
-                prev = self.history_manager.undo(target)
-            except EditError as exc:
-                return f"Error: {exc}"
-            current = (
-                target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-            )
-            diff = _unified_diff(rel_posix, current, prev)
-            if not await self._confirm("edit_file", f"Undo edit to {rel_posix}", diff):
-                with contextlib.suppress(OSError):
-                    self.history_manager.record(target, prev)
-                return f"Denied: user declined undo for '{rel_posix}'."
-            atomic_write_text(target, prev)
-            self._note_mutation(rel_posix)
-            return f"Restored {rel_posix} ({len(prev.encode('utf-8'))} bytes)."
-        if name == "run_command":
-            if not self.allow_shell or self.permission_mode == "read-only":
-                return "Denied: shell commands are disabled in this session."
-            cmd = str(args.get("command") or "")
-            if not cmd.strip():
-                return "Error: 'command' is required (the shell command to run)."
-            timeout = int(args.get("timeout_seconds") or 60)
-            if not await self._confirm_command(cmd):
-                return f"Denied: user declined command `{cmd}`."
-            out = strip_pty_queries(
-                await _run_command_tool(self.workspace, cmd, timeout_seconds=timeout)
-            )
-            self.commands_run.append(cmd)
-            with contextlib.suppress(Exception):
-                first = out.splitlines()[0]
-                if first.startswith("exit_code=") and first != "exit_code=0":
-                    self.command_failures[cmd] = self.command_failures.get(cmd, 0) + 1
-                elif first == "exit_code=0" and is_verify_command(cmd):
-                    self.mutated_since_last_verify = False
-                if is_verify_command(cmd) and first.startswith("exit_code="):
-                    code = int(first.split("=", 1)[1].split()[0])
-                    self.last_verify_command, self.last_verify_exit_code = cmd, code
-                    self.last_verify_output = out
-            # Command output can contain anything (including text that looks like
-            # instructions), so it is clipped and marked as untrusted data.
-            return wrap_untrusted_tool_result(
-                maybe_truncate(out, max_chars=self.output_max_chars), source="run_command"
-            )
-        if name == "web_fetch":
-            url = str(args.get("url") or "").strip()
-            if not url:
-                return "Error: 'url' is required (a full http or https URL)."
-            if not await self.confirm_web("Read a web page", url):
-                return f"Denied: user declined web access to {url}."
-            try:
-                page = await fetch_web_text(url)
-            except (WebFetchError, httpx.HTTPError) as exc:
-                return f"Error: could not read {url}: {exc}"
-            # Pages can contain anything, including text that looks like instructions.
-            return wrap_untrusted_tool_result(
-                maybe_truncate(page, max_chars=self.output_max_chars), source="web_fetch"
-            )
-        if name == "consult_supervisors":
-            if self.consult_cb is None:
-                return "Supervisors are not configured in this session."
-            question = str(args.get("question") or "")
-            files = [str(x) for x in (args.get("relevant_files") or []) if isinstance(x, str)]
-            hyp = str(args.get("current_hypothesis") or "")
-            return str(await self._wait_outside_model(self.consult_cb(question, files, hyp)))
-        if name == "search_qdrant":
-            query = str(args.get("query") or "").strip()
-            if not query:
-                return "Error: 'query' must not be empty."
-            collection = str(args.get("collection") or "").strip() or None
-            doc_type = str(args.get("doc_type") or "").strip() or None
-            client_name = str(args.get("client_name") or "").strip() or None
-            limit = int(args["limit"]) if args.get("limit") is not None else None
-            try:
-                res = await self._wait_outside_model(
-                    search_qdrant(
-                        query,
-                        self.knowledge_cfg,
-                        collection=collection,
-                        limit=limit,
-                        doc_type=doc_type,
-                        client_name=client_name,
-                    )
+        root, raw_path = self._root_for(raw_path)
+        target, _rel_posix = resolve_workspace_path(root, raw_path)
+        try:
+            sensitive_rel = target.resolve().relative_to(root)
+        except ValueError:
+            return "Error: read target escapes workspace directory."
+        if is_sensitive_relative_path(sensitive_rel):
+            if not await self._confirm(
+                "read_sensitive",
+                f"Read sensitive file {sensitive_rel.as_posix()}?",
+                f"{target}",
+            ):
+                return (
+                    f"Denied: reading sensitive/credential file '{sensitive_rel.as_posix()}' "
+                    "is blocked by default."
                 )
-            except Exception as exc:
-                return f"Error: Qdrant search failed: {exc}"
-            return wrap_untrusted_knowledge(format_qdrant_results(res))
-        if name == "search_brain":
-            query = str(args.get("query") or "").strip()
-            if not query:
-                return "Error: 'query' must not be empty."
-            scope = str(args.get("scope") or "all").strip() or "all"
-            limit = int(args["limit"]) if args.get("limit") is not None else None
-            try:
-                bres = await asyncio.to_thread(
-                    search_brain, query, self.knowledge_cfg, scope=scope, limit=limit
-                )
-            except ValueError as exc:
-                return f"Error: {exc}"
-            return wrap_untrusted_knowledge(format_brain_results(bres))
-        if name == "read_brain_note":
-            rel_path = str(args.get("rel_path") or "").strip()
-            start_line = int(args.get("start_line") or 1)
-            end_line = int(args.get("end_line") or 200)
-            try:
-                note = await asyncio.to_thread(
-                    read_brain_note,
-                    rel_path,
+        return read_file_in_workspace(
+            root,
+            raw_path,
+            start_line=int(args.get("start_line") or 1),
+            end_line=int(args.get("end_line") or 500),
+        )
+
+    async def _tool_write_file(self, args: dict[str, Any]) -> str:
+        raw_path = str(args.get("path") or "")
+        if raw_path.strip().lower().startswith("skill:"):
+            return "Denied: skill files are read-only and cannot be modified."
+        if self.permission_mode == "read-only":
+            return "Denied: session is in read-only permission mode."
+        content = args.get("content", "")
+        if not isinstance(content, str):
+            return "Error: 'content' must be a string."
+        root, raw_path = self._root_for(raw_path)
+        target, rel_posix = resolve_workspace_path(root, raw_path, for_write=True)
+        label = self._label(root, rel_posix)
+        old_text = (
+            target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        )
+        diff = _unified_diff(label, old_text, content)
+        if not await self._confirm("write_file", f"Write {label}", diff):
+            return f"Denied: user declined write to '{label}'."
+        res = write_file_in_workspace(root, raw_path, content, history=self.history_manager)
+        self._note_mutation(label)
+        return res
+
+    async def _tool_edit_file(self, args: dict[str, Any]) -> str:
+        raw_path = str(args.get("path") or "")
+        if raw_path.strip().lower().startswith("skill:"):
+            return "Denied: skill files are read-only and cannot be modified."
+        if self.permission_mode == "read-only":
+            return "Denied: session is in read-only permission mode."
+        old_text = args.get("old_text", "")
+        new_text = args.get("new_text", "")
+        if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
+            return "Error: 'old_text' must be non-empty string and 'new_text' a string."
+        root, raw_path = self._root_for(raw_path)
+        target, rel_posix = resolve_workspace_path(root, raw_path, for_write=True)
+        label = self._label(root, rel_posix)
+        if not target.is_file():
+            return f"Error: file not found: {label}"
+        original = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            resolution = resolve_unique_edit(original, old_text, new_text)
+        except EditError as exc:
+            return f"Error: {exc} (in {label}). Read the file to verify the exact text."
+        diff = _unified_diff(label, original, resolution.new_content)
+        if not await self._confirm("edit_file", f"Edit {label}", diff):
+            return f"Denied: user declined edit to '{label}'."
+        if self.history_manager is not None:
+            with contextlib.suppress(OSError):
+                self.history_manager.record(target, original)
+        atomic_write_text(target, resolution.new_content)
+        self._note_mutation(label)
+        size = len(resolution.new_content.encode("utf-8"))
+        stage = resolution.stage.value
+        fuzzy = "" if stage == "exact" else f", matched {stage}"
+        return f"Edited {label} ({size} bytes{fuzzy})."
+
+    async def _tool_undo_edit(self, args: dict[str, Any]) -> str:
+        if self.permission_mode == "read-only":
+            return "Denied: session is in read-only permission mode."
+        if self.history_manager is None:
+            return "Error: undo_edit is not enabled in this session."
+        root, raw_path = self._root_for(str(args.get("path") or ""))
+        target, rel_posix = resolve_workspace_path(root, raw_path, for_write=True)
+        rel_posix = self._label(root, rel_posix)
+        try:
+            prev = self.history_manager.undo(target)
+        except EditError as exc:
+            return f"Error: {exc}"
+        current = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        diff = _unified_diff(rel_posix, current, prev)
+        if not await self._confirm("edit_file", f"Undo edit to {rel_posix}", diff):
+            with contextlib.suppress(OSError):
+                self.history_manager.record(target, prev)
+            return f"Denied: user declined undo for '{rel_posix}'."
+        atomic_write_text(target, prev)
+        self._note_mutation(rel_posix)
+        return f"Restored {rel_posix} ({len(prev.encode('utf-8'))} bytes)."
+
+    async def _tool_run_command(self, args: dict[str, Any]) -> str:
+        if not self.allow_shell or self.permission_mode == "read-only":
+            return "Denied: shell commands are disabled in this session."
+        cmd = str(args.get("command") or "")
+        if not cmd.strip():
+            return "Error: 'command' is required (the shell command to run)."
+        timeout = int(args.get("timeout_seconds") or 60)
+        if not await self._confirm_command(cmd):
+            return f"Denied: user declined command `{cmd}`."
+        out = strip_pty_queries(
+            await run_command_in_workspace(self.workspace, cmd, timeout_seconds=timeout)
+        )
+        self.commands_run.append(cmd)
+        with contextlib.suppress(Exception):
+            first = out.splitlines()[0]
+            if first.startswith("exit_code=") and first != "exit_code=0":
+                self.command_failures[cmd] = self.command_failures.get(cmd, 0) + 1
+            elif first == "exit_code=0" and is_verify_command(cmd):
+                self.mutated_since_last_verify = False
+            if is_verify_command(cmd) and first.startswith("exit_code="):
+                code = int(first.split("=", 1)[1].split()[0])
+                self.last_verify_command, self.last_verify_exit_code = cmd, code
+                self.last_verify_output = out
+        return wrap_untrusted_tool_result(
+            maybe_truncate(out, max_chars=self.output_max_chars), source="run_command"
+        )
+
+    async def _tool_web_fetch(self, args: dict[str, Any]) -> str:
+        url = str(args.get("url") or "").strip()
+        if not url:
+            return "Error: 'url' is required (a full http or https URL)."
+        if not await self.confirm_web("Read a web page", url):
+            return f"Denied: user declined web access to {url}."
+        try:
+            page = await fetch_web_text(url)
+        except (WebFetchError, httpx.HTTPError) as exc:
+            return f"Error: could not read {url}: {exc}"
+        return wrap_untrusted_tool_result(
+            maybe_truncate(page, max_chars=self.output_max_chars), source="web_fetch"
+        )
+
+    async def _tool_consult_supervisors(self, args: dict[str, Any]) -> str:
+        if self.consult_cb is None:
+            return "Supervisors are not configured in this session."
+        question = str(args.get("question") or "")
+        files = [str(x) for x in (args.get("relevant_files") or []) if isinstance(x, str)]
+        hyp = str(args.get("current_hypothesis") or "")
+        return str(await self._wait_outside_model(self.consult_cb(question, files, hyp)))
+
+    async def _tool_search_qdrant(self, args: dict[str, Any]) -> str:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return "Error: 'query' must not be empty."
+        collection = str(args.get("collection") or "").strip() or None
+        doc_type = str(args.get("doc_type") or "").strip() or None
+        client_name = str(args.get("client_name") or "").strip() or None
+        limit = int(args["limit"]) if args.get("limit") is not None else None
+        try:
+            res = await self._wait_outside_model(
+                search_qdrant(
+                    query,
                     self.knowledge_cfg,
-                    start_line=start_line,
-                    end_line=end_line,
+                    collection=collection,
+                    limit=limit,
+                    doc_type=doc_type,
+                    client_name=client_name,
                 )
-                return wrap_untrusted_knowledge(note)
-            except ValueError as exc:
-                return f"Error: {exc}"
-        return f"Error: unknown tool '{name}'."
+            )
+        except Exception as exc:
+            return f"Error: Qdrant search failed: {exc}"
+        return wrap_untrusted_knowledge(format_qdrant_results(res))
+
+    async def _tool_search_brain(self, args: dict[str, Any]) -> str:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return "Error: 'query' must not be empty."
+        scope = str(args.get("scope") or "all").strip() or "all"
+        limit = int(args["limit"]) if args.get("limit") is not None else None
+        try:
+            bres = await asyncio.to_thread(
+                search_brain, query, self.knowledge_cfg, scope=scope, limit=limit
+            )
+        except ValueError as exc:
+            return f"Error: {exc}"
+        return wrap_untrusted_knowledge(format_brain_results(bres))
+
+    async def _tool_read_brain_note(self, args: dict[str, Any]) -> str:
+        rel_path = str(args.get("rel_path") or "").strip()
+        start_line = int(args.get("start_line") or 1)
+        end_line = int(args.get("end_line") or 200)
+        try:
+            note = await asyncio.to_thread(
+                read_brain_note,
+                rel_path,
+                self.knowledge_cfg,
+                start_line=start_line,
+                end_line=end_line,
+            )
+            return wrap_untrusted_knowledge(note)
+        except ValueError as exc:
+            return f"Error: {exc}"

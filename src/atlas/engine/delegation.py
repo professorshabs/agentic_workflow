@@ -1,7 +1,5 @@
-"""Safe delegation: scope intersection, filtered rollouts, `ask_oracle`, `switch_llm` (C3, C6).
+"""Safe delegation: filtered rollouts, `ask_oracle`, `switch_llm` (C3, C6).
 
-- `SubAgentScope.intersect()` guarantees a supervisor or escalated helper never gets a
-  tool, write access or MCP config that its parent does not have.
 - `filter_rollout_for_escalation()` hands a stronger model the *gist* of a local run
   (intent, files touched, failing checks, last summary) instead of raw tool dumps.
 - `AskOracleTool` is a stateless one-turn cloud consult with no tools and a hard per-turn
@@ -15,7 +13,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
 from atlas.engine.base import EngineModel
 from atlas.engine.trajectory import TrajectoryEvent
@@ -25,30 +23,6 @@ from atlas.fingerprints import fingerprint
 WRITE_OR_SHELL_TOOLS = frozenset(
     {"write_file", "edit_file", "undo_edit", "delete_file", "run_command"}
 )
-
-
-class SubAgentScope(EngineModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    allowed_tools: frozenset[str]
-    read_only: bool = True
-    inherit_mcp_config: bool = False
-
-    def intersect(self, child: SubAgentScope) -> SubAgentScope:
-        """The child's request, narrowed to what the parent may do."""
-        return SubAgentScope(
-            allowed_tools=self.allowed_tools & child.allowed_tools,
-            read_only=self.read_only or child.read_only,
-            inherit_mcp_config=self.inherit_mcp_config and child.inherit_mcp_config,
-        )
-
-    def permits(self, tool_name: str) -> bool:
-        if tool_name not in self.allowed_tools:
-            return False
-        return not (self.read_only and tool_name in WRITE_OR_SHELL_TOOLS)
-
-    def filter_schemas(self, schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [s for s in schemas if self.permits(str((s.get("function") or {}).get("name")))]
 
 
 class FilteredRollout(EngineModel):
@@ -233,7 +207,6 @@ __all__ = [
     "WRITE_OR_SHELL_TOOLS",
     "AskOracleTool",
     "FilteredRollout",
-    "SubAgentScope",
     "SwitchLLMTool",
     "filter_rollout_for_escalation",
 ]

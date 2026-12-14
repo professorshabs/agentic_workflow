@@ -312,7 +312,7 @@ async def test_goal_runs_until_the_check_passes(monkeypatch, tmp_path):
         commands.append(cmd)
         return f"exit_code={next(exits)}\nstdout:\nresult"
 
-    monkeypatch.setattr(tui_tools, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tui_tools, "run_command_in_workspace", fake_run)
     prompts: list[str] = []
 
     async def turn(text: str, toolkit: Any) -> str:
@@ -546,7 +546,7 @@ async def test_goal_tracks_pre_dirty_edits_and_verify_output_tail(monkeypatch, t
     async def fake_run(_ws: Path, _cmd: str, *, timeout_seconds: int = 60) -> str:
         return next(exits)[0]
 
-    monkeypatch.setattr(tui_tools, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tui_tools, "run_command_in_workspace", fake_run)
     prompts: list[str] = []
 
     async def turn(text: str, _toolkit: Any) -> str:
@@ -620,7 +620,7 @@ async def test_goal_scope_critic_flags_out_of_scope_edits(monkeypatch, tmp_path)
     async def fake_run(_ws: Path, _cmd: str, *, timeout_seconds: int = 60) -> str:
         return "exit_code=0\nstdout:\nok"
 
-    monkeypatch.setattr(tui_tools, "_run_command_tool", fake_run)
+    monkeypatch.setattr(tui_tools, "run_command_in_workspace", fake_run)
 
     async def write_inside(_text: str, toolkit: Any) -> str:
         await toolkit.dispatch("write_file", json.dumps({"path": "src/ok.py", "content": "x=1"}))

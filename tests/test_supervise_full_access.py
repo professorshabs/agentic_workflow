@@ -378,3 +378,41 @@ def test_config_rejects_an_unknown_access_value(tmp_path) -> None:
     cfg.write_text(MIN_CFG + "chat:\n  supervise_access: everything\n", encoding="utf-8")
     with pytest.raises(ValueError, match="supervise_access"):
         ModelRouter(cfg)
+
+
+async def test_apply_supervisor_edits_shows_fresh_diff_after_earlier_supervisor(tmp_path) -> None:
+    from atlas.isolated_workspace import IsolatedWorkspace
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    (ws / "a.py").write_text("a = 0\n", encoding="utf-8")
+    (ws / "b.py").write_text("b = 0\n", encoding="utf-8")
+
+    c1 = IsolatedWorkspace.create(ws)
+    c2 = IsolatedWorkspace.create(ws)
+    (c1.project_copy / "a.py").write_text("a = 1\n", encoding="utf-8")
+    # Supervisor 2 made the exact same a.py edit PLUS a new b.py edit.
+    (c2.project_copy / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (c2.project_copy / "b.py").write_text("b = 2\n", encoding="utf-8")
+
+    ch1 = c1.changes()
+    ch2 = c2.changes()
+    edits = [
+        SupervisorEdit("sonnet", c1, ch1),
+        SupervisorEdit("opus", c2, ch2),
+    ]
+
+    shown_diffs: list[str] = []
+
+    async def approve(_title: str, diff: str) -> bool:
+        shown_diffs.append(diff)
+        return True
+
+    notices = await apply_supervisor_edits(edits, permission_mode="ask", approval_cb=approve)
+    # Supervisor 2's approval card and notice only show b.py (a.py was already applied identically).
+    assert len(shown_diffs) == 2
+    assert "a.py" in shown_diffs[0]
+    assert "b.py" in shown_diffs[1] and "a.py" not in shown_diffs[1]
+    assert any("Applied" in n and "b.py" in n and "a.py" not in n for n in notices)
+    assert (ws / "a.py").read_text(encoding="utf-8") == "a = 1\n"
+    assert (ws / "b.py").read_text(encoding="utf-8") == "b = 2\n"

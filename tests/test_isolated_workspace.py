@@ -290,3 +290,47 @@ def test_isolated_workspace_guards_overlap_with_extras_and_attach(tmp_path: Path
 
     with pytest.raises(ValueError, match="isolated"):
         IsolatedWorkspace.attach(proj, proj / "nested", base={})
+
+
+def test_apply_fails_closed_when_change_state_is_missing_and_is_multi_folder_atomic(
+    tmp_path: Path,
+) -> None:
+    from atlas.isolated_workspace import FolderChange
+
+    real = tmp_path / "project"
+    real.mkdir()
+    (real / "a.txt").write_text("v0\n", encoding="utf-8")
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "b.txt").write_text("b0\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace.create(real, extras=[extra])
+    try:
+        (ws.project_copy / "a.txt").write_text("v1\n", encoding="utf-8")
+        (ws.extras[0][1] / "b.txt").write_text("b1\n", encoding="utf-8")
+
+        # Empty state={} must fail closed even with overwrite_conflicts=True.
+        unverified = FolderChange(
+            real=real.resolve(),
+            copy=ws.project_copy,
+            diff_text="",
+            created=[],
+            modified=["a.txt"],
+            deleted=[],
+            state={},
+        )
+        res_empty = ws.apply([unverified], overwrite_conflicts=True)
+        assert res_empty.applied is False
+        assert res_empty.stale_files == [str(real.resolve() / "a.txt")]
+        assert (real / "a.txt").read_text(encoding="utf-8") == "v0\n"
+
+        # Multi-folder atomicity: clean project + conflicting extra writes NEITHER.
+        (extra / "b.txt").write_text("user-b\n", encoding="utf-8")
+        changes = ws.changes()
+        res_multi = ws.apply(changes)
+        assert res_multi.applied is False
+        assert res_multi.conflicts == [str(extra.resolve() / "b.txt")]
+        assert (real / "a.txt").read_text(encoding="utf-8") == "v0\n"
+        assert (extra / "b.txt").read_text(encoding="utf-8") == "user-b\n"
+    finally:
+        ws.cleanup()

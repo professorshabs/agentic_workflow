@@ -86,8 +86,7 @@ def move_generated_dirs(copy_root: Path, real_root: Path) -> tuple[list[str], li
     folder, where they don't exist yet (at any depth whose parent folder exists there).
 
     Returns `(moved, venvs)`: relative paths moved, and virtual environments created in the
-    copy that were left behind. Linked folders (an existing `node_modules`) and folders the
-    real folder already has are left alone.
+    copy that were left behind. Folders the real folder already has are left alone.
     """
     moved: list[str] = []
     venvs: list[str] = []
@@ -258,9 +257,10 @@ def apply_workspace_changes(
             raise ValueError(f"Scratch change escapes copy directory: {rel}") from exc
         return target
 
-    for rel in [*created, *modified]:
-        dst = destination_for(rel)
-        src = source_for(rel)
+    writes = [(destination_for(rel), source_for(rel)) for rel in [*created, *modified]]
+    removals = [destination_for(rel) for rel in deleted]
+
+    for dst, src in writes:
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
@@ -272,8 +272,7 @@ def apply_workspace_changes(
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)
                 raise
-    for rel in deleted:
-        dst = destination_for(rel)
+    for dst in removals:
         if dst.is_file():
             dst.unlink()
 
@@ -560,11 +559,10 @@ class IsolatedWorkspace:
 
             for rel in change.files:
                 label = str(real_resolved / rel)
-                if change.state:
-                    expected_pair = change.state.get(rel)
-                    actual_pair = (now_real.get(rel), now_copy.get(rel))
-                    if expected_pair != actual_pair and label not in stale_files:
-                        stale_files.append(label)
+                expected_pair = change.state.get(rel)
+                actual_pair = (now_real.get(rel), now_copy.get(rel))
+                if expected_pair != actual_pair and label not in stale_files:
+                    stale_files.append(label)
                 if (
                     now_real.get(rel) != before.get(rel)
                     and now_real.get(rel) != now_copy.get(rel)

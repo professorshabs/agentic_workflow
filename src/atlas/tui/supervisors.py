@@ -704,6 +704,8 @@ async def apply_supervisor_edits(
             fresh = edit.copies.changes()
             if not fresh:
                 continue
+            fresh_files = ", ".join(f for c in fresh for f in c.files)
+            fresh_diff = edit.copies.combined_diff(fresh)
             clashes = [str(c.real / rel) for c in fresh for rel in c.conflicts]
             if clashes:
                 notices.append(
@@ -714,7 +716,7 @@ async def apply_supervisor_edits(
             if permission_mode == "auto-edit":
                 approved = True
             elif approval_cb is not None:
-                approved = await approval_cb(f"Apply {who}'s changes?", edit.diff_text)
+                approved = await approval_cb(f"Apply {who}'s changes?", fresh_diff)
             else:
                 approved = False
             if not approved:
@@ -724,7 +726,7 @@ async def apply_supervisor_edits(
             if not res.applied:
                 notices.append(f"Skipped {who}'s changes: the files changed while you decided.")
                 continue
-            notices.append(f"Applied {who}'s changes: {files}.")
+            notices.append(f"Applied {who}'s changes: {fresh_files}.")
     finally:
         for edit in edits:
             edit.copies.cleanup()

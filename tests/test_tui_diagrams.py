@@ -301,18 +301,19 @@ def test_renderer_plain_terminal_draws_without_colour(monkeypatch):
     assert "graph LR" not in out
 
 
-def test_no_color_keeps_unicode_diagrams_on_utf8_terminal(monkeypatch):
+def test_no_color_uses_ascii_diagrams_matching_plain_ui(monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setenv("TERM", "xterm-256color")
     con = _console()
     r = TUIRenderer(BrandIdentity(), con)
-    assert r._use_unicode() is True
+    assert r._use_unicode() is False
     r.render_markdown(REPLY)
     out = con.export_text()
-    # Unicode box drawing (not ASCII fallback) while colour stays off
-    assert any(ch in out for ch in "┌─┐│└┘")
+    assert "Transform" in out
+    assert not any(ch in out for ch in "┌─┐│└┘")
     assert "\x1b[" not in out
 
+    monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("TERM", "dumb")
     assert r._use_unicode() is False
 

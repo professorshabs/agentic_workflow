@@ -1,6 +1,6 @@
 # Isolated Workspace Module Design (`src/atlas/isolated_workspace.py`)
 
-Status: approved (Phase 2 of 2026-12-14 architecture deepening plan).
+Status: implemented as a behaviour-preserving consolidation on `fix/code-review-remediation` (follow-up deepening—one conflict rule inside `apply()` and removing `.venv`/`node_modules` symlinks—remains open in `ROADMAP.md` and needs a separate owner-approved design note).
 
 ## Why
 Four active chat workflows copy a project (and optional `/add-dir` folders), snapshot base hashes, compute diffs, check for concurrent edits, apply files atomically, and relocate generated directories (`node_modules/`, `dist/`, `build/`):
@@ -12,14 +12,14 @@ Four active chat workflows copy a project (and optional `/add-dir` folders), sna
 Splitting one lifecycle across four shallow modules caused drift in diff caps, conflict semantics, and generated-directory handling, and leaked private helpers across seams.
 
 ## Goals
-- Single deep `IsolatedWorkspace` module (`local-substitutable`: tested against real temp directories, zero mocks).
-- Unified path-isolation validation, `clone_file_fast` tree copy, optional `link_env_dirs`, sensitive-path and `.atlas/` prefix filtering, 3-way per-file conflict detection, pre-apply TOCTOU conflict re-checks, atomic apply, `move_generated_dirs`, and idempotent cleanup.
-- Route all four callers through `IsolatedWorkspace`, deleting ~200 lines of inline closures from `HarnessChatDriver.run_turn`.
+- Consolidate the shared copy, diff, atomic apply, generated-directory move, and cleanup mechanics into `src/atlas/isolated_workspace.py` (`IsolatedWorkspace`, `FolderChange`) without changing caller behaviour.
+- Route `plan_sandbox.py`, `drivers.py`, `handoff.py`, and `supervisors.py` through `IsolatedWorkspace`, removing inline copy/cleanup duplication and private-helper imports across seams.
 
-## Non-goals
-- Changing `/plan` check execution (`run_check` stays in `plan_sandbox.py`).
-- Changing harness CLI flags or permission policies (Phases 3 and 5).
-- Breaking existing public `handoff.py` test imports (`copy_folders`, `apply_workspace_changes`, `FolderCopies` alias).
+## Non-goals (deferred to follow-up deepening)
+- Unifying the three existing per-caller conflict modes (`stale_folders()`, 2-way `conflicts()`, 3-way `against_base=True` diffing) into one rule enforced inside `apply()`.
+- Moving post-approval TOCTOU conflict re-checks out of callers into `apply()`.
+- Stopping `link_env_dirs` from symlinking `.venv` / `node_modules` into per-turn harness copies.
+- Changing `/plan` check execution (`run_check` stays in `plan_sandbox.py`) or breaking existing `handoff.py` test imports (`copy_folders`, `apply_workspace_changes`, `FolderCopies` alias).
 
 ## Decision
 Introduce `src/atlas/isolated_workspace.py` exporting `IsolatedWorkspace`, `FolderChange`, and the core workspace-change helpers. Migrate `plan_sandbox.py`, `drivers.py`, `handoff.py`, and `supervisors.py` onto it, and test the full lifecycle through `IsolatedWorkspace`'s interface in `tests/test_isolated_workspace.py`.

@@ -1,4 +1,4 @@
-"""Interface-level tests for `SupervisorPanel` and shared blind arbitration (Phase 6)."""
+"""Interface-level tests for shared supervisor spec resolution and blind arbitration."""
 
 from __future__ import annotations
 
@@ -10,12 +10,11 @@ from typing import Any
 from atlas.harnesses.antigravity import AntigravityCLIAdapter
 from atlas.harnesses.base import HarnessError, HarnessInvocationResult
 from atlas.harnesses.claude_code import ClaudeCodeAdapter
-from atlas.harnesses.dispatcher import HarnessDispatcher
 from atlas.tui.supervisors import (
     AnswerReview,
     MergedAnswer,
-    SupervisorPanel,
     resolve_supervisor_specs,
+    review_answer_parallel,
 )
 
 
@@ -72,14 +71,15 @@ async def test_supervisor_panel_review_answer_uses_blind_arbitration_with_fallba
                 harness="agy", used_model="gemini-4-neon-medium", text=rev.model_dump_json()
             )
 
-    panel = SupervisorPanel(dispatcher=HarnessDispatcher(claude=FakeClaude(), agy=FakeAgy()))
-    reviewed = await panel.review_answer(
+    reviewed = await review_answer_parallel(
         question="How to parse CSV?",
         answer="Use split(',')",
         answered_by="gemma",
         workspace=tmp_path,
         supervisors=["sonnet", "neon-medium"],
         merger="sonnet",
+        claude_adapter=FakeClaude(),
+        agy_adapter=FakeAgy(),
         rng=random.Random(7),
     )
     assert reviewed is not None

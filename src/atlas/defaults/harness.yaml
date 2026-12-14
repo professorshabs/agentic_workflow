@@ -115,9 +115,11 @@ chat:
     ollama_context: 64000
     ollama_keep_alive: 15m
   supervisors: [sonnet, neon-medium]
+  supervisor_fallbacks: {}
   plan_review: true
   plan_verify: true
   plan_review_lenses: 7
+  plan_escalate_model: null
   agy_allow_commands: []          # extra commands headless agy may always run, e.g. [brain context]
   turn_timeout_minutes: 120
   turn_idle_minutes: 15

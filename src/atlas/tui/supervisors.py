@@ -256,6 +256,7 @@ async def run_supervisors_structured(
     claude_adapter: ClaudeCodeAdapter | None = None,
     agy_adapter: AntigravityCLIAdapter | None = None,
     max_budget_usd: float = 1.00,
+    fallbacks: dict[str, list[str]] | None = None,
 ) -> StructuredRun[ModelT]:
     """Ask `supervisors` in parallel, read-only, for JSON matching `output_model`.
 
@@ -340,14 +341,82 @@ async def run_supervisors_structured(
             }
         )
 
+    failed_slots: list[tuple[str, str, str]] = []
     for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
         if isinstance(outcome, BaseException):
             run.notices.append(f"Supervisor '{name}' unavailable: {short_error(outcome)}")
             run.replies.append(
                 StructuredReply(name=name, model=model_id, harness=harness, error=str(outcome))
             )
+            failed_slots.append((harness, model_id, name))
         else:
             run.replies.append(outcome)
+
+    if failed_slots and fallbacks:
+        fb_lookup = {k.strip().lower(): list(v) for k, v in fallbacks.items() if k.strip()}
+        attempted: set[str] = {name.lower() for _, _, name in selected}
+        agy_used_in_fb: list[str] = []
+        for harness, model_id, name in failed_slots:
+            candidates = (
+                fb_lookup.get(name.lower())
+                or fb_lookup.get(model_id.lower())
+                or fb_lookup.get(harness.lower())
+                or []
+            )
+            for raw_fb in candidates:
+                fb_spec = resolve_harness_model(raw_fb)
+                if fb_spec is None:
+                    run.notices.append(f"Unknown fallback supervisor '{raw_fb}'; skipping.")
+                    continue
+                fb_harness, fb_model_id, fb_name = fb_spec
+                if fb_name.lower() in attempted:
+                    continue
+                attempted.add(fb_name.lower())
+                fb_before = (
+                    snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
+                    if fb_harness == "agy"
+                    else {}
+                )
+                try:
+                    fb_reply = (
+                        await _ask_claude(fb_name, fb_model_id)
+                        if fb_harness == "claude_code"
+                        else await _ask_agy(fb_name, fb_model_id)
+                    )
+                except BaseException as fb_exc:
+                    run.notices.append(
+                        f"Fallback supervisor '{fb_name}' for '{name}' unavailable: "
+                        f"{short_error(fb_exc)}"
+                    )
+                    run.replies.append(
+                        StructuredReply(
+                            name=fb_name,
+                            model=fb_model_id,
+                            harness=fb_harness,
+                            error=str(fb_exc),
+                        )
+                    )
+                    continue
+                finally:
+                    if fb_harness == "agy":
+                        agy_used_in_fb.append(fb_name)
+                        fb_after = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
+                        fb_mut = sorted(
+                            (set(fb_after) ^ set(fb_before))
+                            | {
+                                k
+                                for k in (set(fb_after) & set(fb_before))
+                                if fb_after[k] != fb_before[k]
+                            }
+                        )
+                        for changed in fb_mut:
+                            if changed not in run.mutated:
+                                run.mutated.append(changed)
+                run.notices.append(f"Supervisor '{name}' failed; fell back to '{fb_name}'.")
+                run.replies.append(fb_reply)
+                break
+        if agy_used_in_fb and run.mutated:
+            selected = [*selected, *[("agy", n, n) for n in agy_used_in_fb]]
 
     if run.mutated:
         run.notices.append(

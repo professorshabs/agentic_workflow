@@ -13,8 +13,11 @@ import json
 import posixpath
 import re
 import shlex
+import shutil
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -117,9 +120,25 @@ class UnaddressedItem(StrictModel):
 
 
 class PlanVerification(StrictModel):
-    """Review items and requirements the revised plan still does not address."""
+    """Review items, requirements, broken invariants and contradictions still open."""
 
     unaddressed: list[UnaddressedItem] = Field(default_factory=list)
+    broken_invariants: list[UnaddressedItem] = Field(default_factory=list)
+    contradictions: list[UnaddressedItem] = Field(default_factory=list)
+
+    def all_open_items(self) -> list[UnaddressedItem]:
+        """All open items, promoting broken invariants and contradictions to at least high."""
+        items = list(self.unaddressed)
+        for inv in self.broken_invariants:
+            sev: Severity = "critical" if inv.severity == "critical" else "high"
+            has_prefix = inv.item.lower().startswith("[broken invariant]")
+            prefix = "" if has_prefix else "[broken invariant] "
+            items.append(inv.model_copy(update={"item": f"{prefix}{inv.item}", "severity": sev}))
+        for con in self.contradictions:
+            sev = "critical" if con.severity == "critical" else "high"
+            prefix = "" if con.item.lower().startswith("[contradiction]") else "[contradiction] "
+            items.append(con.model_copy(update={"item": f"{prefix}{con.item}", "severity": sev}))
+        return items
 
 
 @dataclass
@@ -159,17 +178,26 @@ open_decisions, check_issues, confidence).
 """
 
 _VERIFIER_SYSTEM = """\
-You check whether a revised implementation plan addresses specific review items and covers
-its requirements. Read the plan file from the workspace; do not modify, create or delete any
-file. An item counts as addressed when the plan now has something concrete for it: a step,
-a test, a requirement row with its step, a design point, or an explicit open decision with
-options. It also counts when the plan rejects the item with a reason under "Risks and open
-questions" that the requirements support (reviewers can be wrong). A vague restatement does
-not count. Also check every requirement in the requirements text: a requirement that no
-step or ## Requirements row covers is unaddressed.
-Return only what is still unaddressed: each with the item, a severity (critical, high,
-medium, low) and, in "missing", what exactly the plan still lacks for it. Return an empty
-list when everything is addressed.
+You check whether a revised implementation plan addresses specific review items, covers its
+requirements, and is internally sound. Read the plan file from the workspace; do not modify,
+create or delete any file.
+1. Frozen checklist (`unaddressed`): check ONLY the provided `items_to_check` and explicit
+   requirements in the requirements text — do not invent new medium/low polish items. An item
+   counts as addressed when the plan has something concrete for it: a step, a test, a
+   requirement row with its step, a design point, or an explicit open decision with options.
+   It also counts when the plan rejects the item with a reason under "Risks and open questions"
+   that the requirements support (reviewers can be wrong). A vague restatement does not count.
+2. Adversarial invariant audit (`broken_invariants`): inspect every formula, inequality
+   (`<=`, `>=`, `<`, `>`), timestamp boundary, state transition, join cardinality and negative
+   test in the plan. Try to construct a concrete counterexample (e.g. zero duplicates, late
+   event arriving weeks after decision, missing/empty directory). Put any rule broken by a
+   counterexample in `broken_invariants` with severity `critical` (wrong result or leakage) or
+   `high`, and state the counterexample in `missing`.
+3. Cross-section contradictions (`contradictions`): flag any two sections of the plan that
+   state conflicting rules (e.g. Design says no PII reaches Bronze while Steps mask PII in
+   Silver, or two sections assign different owners/layers to the same step), with severity
+   `high` or `critical`.
+Return empty lists when everything is addressed and sound.
 Respond ONLY with JSON matching the requested schema.
 """
 
@@ -304,6 +332,7 @@ async def review_plan_parallel(
     timeout_seconds: float = 240.0,
     claude_adapter: ClaudeCodeAdapter | None = None,
     agy_adapter: AntigravityCLIAdapter | None = None,
+    fallbacks: dict[str, list[str]] | None = None,
 ) -> PlanReviewResult | None:
     """The supervisors review the plan file in parallel (read-only); None if none answered."""
     lens_names = list(lenses or [])
@@ -324,6 +353,7 @@ async def review_plan_parallel(
         timeout_seconds=timeout_seconds,
         claude_adapter=claude_adapter,
         agy_adapter=agy_adapter,
+        fallbacks=fallbacks,
     )
     reports = [
         PlanReviewerReport(
@@ -349,6 +379,7 @@ async def verify_plan_revision(
     timeout_seconds: float = 180.0,
     claude_adapter: ClaudeCodeAdapter | None = None,
     agy_adapter: AntigravityCLIAdapter | None = None,
+    fallbacks: dict[str, list[str]] | None = None,
 ) -> VerificationRun:
     """One supervisor checks the revised plan file against `items` and the requirements.
     `verification` is None when it could not answer (the caller keeps the plan as it is);
@@ -368,6 +399,7 @@ async def verify_plan_revision(
         claude_adapter=claude_adapter,
         agy_adapter=agy_adapter,
         max_budget_usd=0.50,
+        fallbacks=fallbacks,
     )
     outcome = VerificationRun(notices=list(run.notices), mutated=list(run.mutated))
     for reply in run.replies:
@@ -541,9 +573,38 @@ def lint_check_command(check: str) -> list[str]:
     return issues
 
 
+def check_shell_syntax(check: str) -> str | None:
+    """Validate `check` with `bash -n` offline (no execution); None when valid or bash absent."""
+    if not check or not check.strip():
+        return None
+    bash = shutil.which("bash")
+    if bash is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [bash, "-n", "-c", check],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return None
+    detail = " ".join((proc.stderr or proc.stdout or "").split()).strip()
+    return f"The ## Check shell command has a syntax error: {detail or f'exit {proc.returncode}'}"
+
+
 # -- Requirements vs Check, without a model -------------------------------------------------------
 
 _REQUIREMENTS_HEADING_RE = re.compile(r"^#{1,3}\s*requirements\b", re.IGNORECASE)
+_FILES_HEADING_RE = re.compile(r"^#{1,3}\s*files?\b", re.IGNORECASE)
+_RISKS_HEADING_RE = re.compile(r"^#{1,3}\s*risks?\b", re.IGNORECASE)
+_ANY_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_PHASE_HEADING_RE = re.compile(r"\bphase\s+(\d+)\b", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_OPEN_DECISION_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\*{0,2}open\s+decision\b", re.I)
 _TEST_FILE_RE = re.compile(
     r"(?<![\w./-])((?:[\w.-]+/)*(?:test_[\w-]+\.py|[\w-]+_test\.(?:py|go)"
     r"|[\w-]+\.(?:test|spec)\.[cm]?[jt]sx?))(?![\w.-])"
@@ -726,19 +787,40 @@ def _command_runs(words: list[str], by_path: bool, cwd: str, test_file: str) -> 
     )
 
 
-def _requirements_section(plan_text: str) -> str | None:
+def _section_body(plan_text: str, heading_re: re.Pattern[str]) -> str | None:
+    """Body lines under the first heading matching `heading_re` outside fenced code."""
     lines = plan_text.splitlines()
-    start = next(
-        (i for i, line in enumerate(lines) if _REQUIREMENTS_HEADING_RE.match(line)), None
-    )
+    start: int | None = None
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and heading_re.match(line):
+            start = idx
+            break
     if start is None:
         return None
     body: list[str] = []
+    in_fence = False
     for line in lines[start + 1 :]:
-        if _HEADING_LINE_RE.match(line):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and _HEADING_LINE_RE.match(line):
             break
         body.append(line)
     return "\n".join(body)
+
+
+def _requirements_section(plan_text: str) -> str | None:
+    return _section_body(plan_text, _REQUIREMENTS_HEADING_RE)
+
+
+def _files_section(plan_text: str) -> str | None:
+    return _section_body(plan_text, _FILES_HEADING_RE)
+
+
+def _risks_section(plan_text: str) -> str | None:
+    return _section_body(plan_text, _RISKS_HEADING_RE)
 
 
 def _runs_test_file(check: str, test_file: str) -> bool:
@@ -761,23 +843,144 @@ def _runs_test_file(check: str, test_file: str) -> bool:
 
 
 def missing_check_tests(plan_text: str) -> list[str]:
-    """Test files the plan's `## Requirements` table names that its `## Check` never runs
-    (empty when the plan has no Requirements section or no check)."""
+    """Test files named in `## Requirements` or `## Files` that `## Check` never runs
+    (empty when the plan has neither section or no check)."""
     requirements = _requirements_section(plan_text)
+    files = _files_section(plan_text)
     check = plan_check_command(plan_text)
-    if requirements is None or not check:
+    if (requirements is None and files is None) or not check:
         return []
     named: list[str] = []
-    for match in _TEST_FILE_RE.finditer(requirements):
-        path = match.group(1).removeprefix("./")
-        if path not in named:
-            named.append(path)
+    for section in (requirements or "", files or ""):
+        for match in _TEST_FILE_RE.finditer(section):
+            path = match.group(1).removeprefix("./")
+            if path not in named:
+                named.append(path)
     return [path for path in named if not _runs_test_file(check, path)]
 
 
 def missing_tests_issue(missing: list[str]) -> str:
     """The issue text for test files the check does not run."""
     return (
-        "The ## Check doesn't run these test files named in ## Requirements, so it cannot "
-        f"prove those requirements: {', '.join(missing)}"
+        "The ## Check doesn't run these test files named in ## Requirements / ## Files, so it "
+        f"cannot prove those requirements: {', '.join(missing)}"
     )
+
+
+def lint_requirements_tests(plan_text: str) -> list[str]:
+    """Flag cloud-credential, mutating or grep commands used in the `Test` column of
+    `## Requirements`."""
+    requirements = _requirements_section(plan_text)
+    if not requirements:
+        return []
+    seen: set[str] = set()
+    issues: list[str] = []
+    for line in requirements.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        first_norm = cells[0].lower()
+        if first_norm == "requirement" or re.fullmatch(r":?-{2,}:?", cells[0]):
+            continue
+        test_cell = cells[2]
+        candidates = re.findall(r"`([^`\n]+)`", test_cell) or [test_cell]
+        for cand in candidates:
+            for issue in lint_check_command(cand.strip()):
+                msg = f"In ## Requirements: {issue}"
+                if msg not in seen:
+                    seen.add(msg)
+                    issues.append(msg)
+    return issues
+
+
+def _norm_heading(text: str) -> str:
+    cleaned = re.sub(r"^\s*(?:\d+(?:\.\d+)*[.)]?)\s+", "", text.strip())
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned.lower())
+    return " ".join(cleaned.split())
+
+
+def lint_plan_structure(plan_text: str, *, today_year: int | None = None) -> list[str]:
+    """Deterministic structural checks on `PLAN.md`: duplicate headings at the same level,
+    out-of-order phase numbers, stale decision dates and incomplete open decisions."""
+    issues: list[str] = []
+    seen_headings: dict[tuple[int, str], str] = {}
+    dup_reported: set[tuple[int, str]] = set()
+    last_phase: int | None = None
+    in_fence = False
+    for line in plan_text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _ANY_MD_HEADING_RE.match(line)
+        if not m:
+            continue
+        level = len(m.group(1))
+        raw_text = m.group(2).strip()
+        norm = _norm_heading(raw_text)
+        if norm and norm != "review status":
+            key = (level, norm)
+            if key in seen_headings and key not in dup_reported:
+                dup_reported.add(key)
+                issues.append(
+                    f"Duplicate heading `{'#' * level} {raw_text}` appears more than once; "
+                    "merge into a single section so rules do not contradict each other."
+                )
+            else:
+                seen_headings[key] = raw_text
+        phase_match = _PHASE_HEADING_RE.search(raw_text)
+        if phase_match:
+            phase_num = int(phase_match.group(1))
+            if last_phase is not None and phase_num < last_phase:
+                issues.append(
+                    f"Out-of-order phases: `Phase {phase_num}` appears after `Phase {last_phase}`."
+                )
+            last_phase = phase_num
+
+    year_floor = (today_year if today_year is not None else date.today().year) - 1
+    risks = _risks_section(plan_text)
+    if risks:
+        # Check open decision blocks for options, recommendation and owner/decider.
+        blocks: list[list[str]] = []
+        current: list[str] = []
+        for line in risks.splitlines():
+            if _OPEN_DECISION_LINE_RE.match(line):
+                if current:
+                    blocks.append(current)
+                current = [line]
+            elif current:
+                if re.match(r"^\s*(?:[-*+]|\d+[.)])\s", line) and not re.match(r"^\s{2,}", line):
+                    blocks.append(current)
+                    current = []
+                else:
+                    current.append(line)
+        if current:
+            blocks.append(current)
+        for block in blocks:
+            joined = "\n".join(block).lower()
+            missing_parts = []
+            if "option" not in joined:
+                missing_parts.append("options")
+            if "recommend" not in joined:
+                missing_parts.append("recommendation")
+            if "decider" not in joined and "owner" not in joined:
+                missing_parts.append("owner/decider")
+            if missing_parts:
+                title = block[0].strip().lstrip("-*+ ").strip()[:80]
+                issues.append(
+                    f"Incomplete open decision ({title}): missing {', '.join(missing_parts)}."
+                )
+
+        # Check for stale ISO dates in decision records / risks.
+        for date_match in _ISO_DATE_RE.finditer(risks):
+            found_year = int(date_match.group(1))
+            if found_year < year_floor:
+                issues.append(
+                    f"Stale date `{date_match.group(0)}` in Risks and open questions; "
+                    "use the current date."
+                )
+    return issues

@@ -35,6 +35,7 @@ import re
 import shlex
 import stat
 from collections.abc import Awaitable, Callable
+from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -83,9 +84,12 @@ from .plan_review import (
     SEVERITY_ORDER,
     PlanReviewResult,
     UnaddressedItem,
+    check_shell_syntax,
     format_plan_review,
     format_plan_review_reports,
     lint_check_command,
+    lint_plan_structure,
+    lint_requirements_tests,
     missing_check_tests,
     missing_tests_issue,
     plan_check_command,
@@ -133,8 +137,8 @@ OneShotFn = Callable[[str, list[dict[str, Any]], int], Awaitable[str]]
 
 _PLAN_PROMPT = """\
 PLAN MODE (read-only). Do not create, edit or delete files and do not run commands that
-change anything. Explore the workspace with the read-only tools, then write an
-implementation plan for:
+change anything. Today's date: {today}. Explore the workspace with the read-only tools, then
+write an implementation plan for:
 
 {topic}
 {feedback}{grounding}
@@ -142,24 +146,27 @@ Use exactly these Markdown headings:
 ## Goal
 ## Requirements (a table `| Requirement | Step(s) | Test |`: one row for every requirement \
 and constraint in the request, in its own words; write "open decision" under Step(s) when it \
-can't be met yet)
-{design}## Approach (2-3 options considered; the chosen one and why)
-## Practices (the playbook guidance and skills this plan follows, by name; "None" if none)
-## Files (to create or change)
+can't be met yet; every Test must run offline without cloud credentials)
+{design}## Approach (2-3 options considered, including at least one rejected alternative with \
+why; the chosen one and why)
+## Practices (only the playbook practices and skills that apply, each naming the step or \
+design item that uses it; omit irrelevant ones; "None" if none)
+## Files (to create or change, including every test file)
 ## Steps (small steps; each names the test that proves it)
 ## Check (one shell command in a ```sh block that installs, tests and builds the result from a \
 clean folder and then exits, e.g. `npm install && npm test -- --run && npm run build`; no dev \
 server or watcher, no cloud credentials, nothing applied or deployed; it runs every test file \
-named in ## Requirements; assert properties with tests (for example pytest or vitest on the \
-output, or a policy test on the generated config), not with grep; Atlas runs it)
-## Risks and open questions (for each open decision: the options, your recommendation and \
-who decides)
+named in ## Requirements and ## Files; assert properties with tests (for example pytest or \
+vitest on the output, or a policy test on the generated config), not with grep; Atlas runs it)
+## Risks and open questions (for each open decision: options, your recommendation and who \
+decides; tag any unconfirmed business default as `[Assumed — confirm with <owner>]`)
 """
 _DESIGN_HEADING = (
-    "## Design (data model and contracts: grain, keys and history; the invariants the code "
-    "must keep; failure handling: late, duplicate, replayed, corrected or orphaned input, "
-    "partial failure, re-runs and backfills; how published outputs are rebuilt exactly; "
-    "security and governance controls; rollout and switch-over)\n"
+    "## Design (data model and contracts: grain, keys and history; a concise `### Invariants` "
+    "bullet list of 3-6 testable rules/formulas that every step and test must obey; failure "
+    "handling: late, duplicate, replayed, corrected or orphaned input, partial failure, re-runs "
+    "and backfills; how published outputs are rebuilt exactly; security and governance controls; "
+    "rollout and switch-over; tag unconfirmed defaults as `[Assumed — confirm with <owner>]`)\n"
 )
 _LENS_GUIDANCE = (
     "\nDesign guidance from the review lenses (apply what fits these requirements):\n{block}\n"
@@ -235,16 +242,19 @@ Supervisor review of the previous plan. Fix every critical and high finding, eve
 requirement and every check problem; apply the rest where it is right. Reviewers can be
 wrong: if a finding is wrong, keep the plan as it is and say why under "Risks and open
 questions", citing the requirement it conflicts with. Keep the ## Requirements table
-complete.
+complete, keep at least two options under ## Approach, and keep every section consistent
+with ### Invariants (never leave an old contradicting rule in another section).
 
 {review}"""
 
 _GATE_FEEDBACK = """\
-A check of the revised plan found these review items or requirements still unaddressed
-(after each: what is missing), most severe first. Revise the plan so each critical and high
-item has a concrete step, test, ## Requirements row or an explicit open decision (options,
-recommendation, who decides); fix the others where you can. If an item is wrong, say why
-under "Risks and open questions", citing the requirements. Keep everything else in the plan.
+A check of the revised plan found these review items, broken invariants, contradictions or
+requirements still unaddressed (after each: what is missing), most severe first. Revise the
+plan so each critical and high item has a concrete step, test, ## Requirements row or an
+explicit open decision (options, recommendation, who decides); fix the others where you can.
+If an item is wrong, say why under "Risks and open questions", citing the requirements. Keep
+everything else in the plan consistent across all sections (including at least two options
+under ## Approach).
 
 {items}"""
 
@@ -686,6 +696,30 @@ class SessionErgonomics:
             style="cyan",
         )
 
+    async def _escalate_plan_model(self) -> None:
+        """Switch to `chat.plan_escalate_model` when critical/high gate items survive the first
+        revision; `_release_plan_model` restores the original chat model and effort."""
+        wanted = str(self.s.router.chat_config().get("plan_escalate_model") or "").strip()
+        current, current_effort = self.s.meta.driver, self.s.meta.effort
+        if not wanted or wanted == current:
+            return
+        await self.s.handle_slash("model", [wanted], wanted)
+        if self.s.meta.driver == current:
+            self.s.renderer.render_notice(
+                f"Couldn't escalate to {wanted} (chat.plan_escalate_model); continuing with "
+                f"{bar_model_label(current)}.",
+                style="yellow",
+            )
+            return
+        if self._plan_previous_driver is None:
+            self._plan_previous_driver = current
+            self._plan_previous_effort = current_effort
+        self.s.renderer.render_notice(
+            f"Escalating stalled plan revision to {bar_model_label(self.s.meta.driver)} "
+            "(chat.plan_escalate_model).",
+            style="cyan",
+        )
+
     async def _release_plan_model(self) -> None:
         """Back to the chat model (and its effort) that was in use before `/plan`."""
         previous = self._plan_previous_driver
@@ -708,10 +742,17 @@ class SessionErgonomics:
         except OSError:
             return []
         check = plan_check_command(text)
-        issues = lint_check_command(check) if check else []
+        issues: list[str] = []
+        if check:
+            issues.extend(lint_check_command(check))
+            syntax_err = check_shell_syntax(check)
+            if syntax_err:
+                issues.append(syntax_err)
         missing = missing_check_tests(text)
         if missing:
             issues.append(missing_tests_issue(missing))
+        issues.extend(lint_requirements_tests(text))
+        issues.extend(lint_plan_structure(text))
         return issues
 
     def _show_check_lint(self, plan_path: Path) -> None:
@@ -793,6 +834,7 @@ class SessionErgonomics:
                     supervisor=verifier,
                     claude_adapter=self._claude,
                     agy_adapter=self._agy,
+                    fallbacks=self._supervisor_fallbacks(),
                 )
             except Exception as exc:  # a broken harness must not lose the plan
                 self.s.renderer.render_notice(f"The plan check failed ({exc}); plan kept.")
@@ -828,12 +870,19 @@ class SessionErgonomics:
                     topic, current,
                     f"Not checked: {label} couldn't check the revised plan.{last_found}",
                 )
-            open_items = list(verdict.unaddressed)
+            open_items = verdict.all_open_items()
+            check_cmd = plan_check_command(current)
+            if check_cmd:
+                syntax_err = check_shell_syntax(check_cmd)
+                if syntax_err:
+                    open_items.append(UnaddressedItem(item=syntax_err, severity="high"))
             missing = missing_check_tests(current)
             if missing:
                 open_items.append(
                     UnaddressedItem(item=missing_tests_issue(missing), severity="high")
                 )
+            for struct_issue in lint_plan_structure(current):
+                open_items.append(UnaddressedItem(item=struct_issue, severity="high"))
             open_items.sort(key=lambda u: SEVERITY_ORDER[u.severity])
             still_open = [
                 f"[{u.severity}] {u.item}" + (f": {u.missing}" if u.missing else "")
@@ -877,6 +926,7 @@ class SessionErgonomics:
                     f"them before building, or choose Revise.\n{listing}",
                 )
             revisions += 1
+            await self._escalate_plan_model()
             self.s.renderer.render_notice(
                 f"{len(still_open)} item(s) still open; revising again "
                 f"({revisions} of {MAX_PLAN_GATE_REVISIONS}).",
@@ -1022,6 +1072,7 @@ class SessionErgonomics:
         try:
             await self.s.handle_chat_turn(
                 _PLAN_PROMPT.format(
+                    today=date.today().isoformat(),
                     topic=topic,
                     feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
                     if feedback else "",
@@ -1122,6 +1173,10 @@ class SessionErgonomics:
             summary += "\n\nSkills used for this plan: " + ", ".join(self._plan_skills)
         return summary
 
+    def _supervisor_fallbacks(self) -> dict[str, list[str]]:
+        raw = self.s.router.chat_config().get("supervisor_fallbacks")
+        return dict(raw) if isinstance(raw, dict) else {}
+
     def _review_lenses(self, topic: str) -> list[str]:
         """Review lenses that fit the requirements (`chat.plan_review_lenses`, 0 = none)."""
         cap = int(
@@ -1143,6 +1198,7 @@ class SessionErgonomics:
             + (f"\nReview lenses: {', '.join(lenses)}" if lenses else ""),
             style="cyan",
         )
+        fallbacks = self._supervisor_fallbacks()
         try:
             review = await review_plan_parallel(
                 question=_PLAN_REVIEW_QUESTION.format(path=rel),
@@ -1153,6 +1209,7 @@ class SessionErgonomics:
                 lenses=lenses,
                 claude_adapter=self._claude,
                 agy_adapter=self._agy,
+                fallbacks=fallbacks,
             )
         except Exception as exc:  # a broken harness must not lose the plan
             self.s.renderer.render_notice(f"Plan review failed ({exc}); continuing without it.")

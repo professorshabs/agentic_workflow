@@ -159,6 +159,14 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
             "chat.plan_model must be a model name such as sonnet (leave it out to plan with "
             "the current chat model)"
         )
+    plan_escalate = chat.get("plan_escalate_model")
+    if plan_escalate is not None and (
+        not isinstance(plan_escalate, str) or not plan_escalate.strip()
+    ):
+        raise ValueError(
+            "chat.plan_escalate_model must be a model name such as sonnet (leave it out to "
+            "disable escalation on stalled gate revisions)"
+        )
     effort = chat.get("effort")
     if effort is not None and effort not in ("low", "medium", "high", "xhigh", "max"):
         raise ValueError("chat.effort must be one of low, medium, high, xhigh, max")
@@ -253,6 +261,22 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
             not isinstance(vals, list) or not all(isinstance(v, str) and v.strip() for v in vals)
         ):
             raise ValueError(f"chat.{list_key} must be a list of non-empty strings")
+    sup_fb = chat.get("supervisor_fallbacks")
+    if sup_fb is not None:
+        if not isinstance(sup_fb, dict):
+            raise ValueError(
+                "chat.supervisor_fallbacks must be a mapping of supervisor name to fallback list"
+            )
+        for key, targets in sup_fb.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("chat.supervisor_fallbacks keys must be non-empty strings")
+            if (
+                not isinstance(targets, list)
+                or not all(isinstance(t, str) and t.strip() for t in targets)
+            ):
+                raise ValueError(
+                    f"chat.supervisor_fallbacks[{key!r}] must be a list of non-empty model names"
+                )
 
     lb = chat.get("local_bootstrap")
     if lb is not None:

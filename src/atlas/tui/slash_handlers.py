@@ -8,6 +8,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from atlas.skill_gen import (
+    build_preview,
+    format_activation_yaml,
+    format_preview,
+    install_skill,
+    load_skill_gen_config,
+    resolve_source,
+    run_skill_gen_pipeline,
+    source_display_path,
+)
+
 from .pickers import PickerOption
 
 if TYPE_CHECKING:
@@ -21,7 +32,6 @@ async def handle_generate_skill_command(
     from atlas.router import TokenBudgetExceededError
     from atlas.schemas import TokenUsageSummary
     from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
-    from atlas.tui import app as _app
 
     tokens = shlex.split(raw_arg) if raw_arg.strip() else []
     dry_run = False
@@ -109,7 +119,7 @@ async def handle_generate_skill_command(
 
     try:
         preview_report = await asyncio.to_thread(
-            _app.build_preview,
+            build_preview,
             source_arg,
             router_cfg=sess.router.cfg,
             config_path=sess.router.path,
@@ -124,32 +134,32 @@ async def handle_generate_skill_command(
         sess.renderer.render_error(str(exc))
         return
 
-    sess.renderer.render_markdown(f"```text\n{_app.format_preview(preview_report)}\n```")
+    sess.renderer.render_markdown(f"```text\n{format_preview(preview_report)}\n```")
     if preview_report.blocking_errors:
         for err_msg in preview_report.blocking_errors:
             sess.renderer.render_error(err_msg)
         return
     if dry_run:
         return
-    if not yes and not await sess._confirm_yes_no(
+    if not yes and not await sess.ui.confirm_yes_no(
         f"Generate skill '{preview_report.suggested_slug}'?"
     ):
         sess.renderer.render_notice("Cancelled.")
         return
 
     started_at = datetime.now(UTC).isoformat()
-    sess._working.start(f"Generating skill '{preview_report.suggested_slug}'...")
+    sess.working_indicator.start(f"Generating skill '{preview_report.suggested_slug}'...")
     try:
-        result = await _app.run_skill_gen_pipeline(
+        result = await run_skill_gen_pipeline(
             preview_report,
             router=sess.router,
             from_run=from_run,
-            on_progress=lambda msg: sess._working.update(msg),
+            on_progress=lambda msg: sess.working_indicator.update(msg),
         )
-        sg_cfg, _ = _app.load_skill_gen_config(sess.router.cfg)
-        src_res = _app.resolve_source(source_arg, sg_cfg.library_dirs)
+        sg_cfg, _ = load_skill_gen_config(sess.router.cfg)
+        src_res = resolve_source(source_arg, sg_cfg.library_dirs)
         src_resolved = src_res.path or Path(source_arg)
-        installed_dir, val_report = _app.install_skill(
+        installed_dir, val_report = install_skill(
             result,
             destination=Path(preview_report.destination),
             skills_cfg=sess.router.skills_config(),
@@ -160,7 +170,7 @@ async def handle_generate_skill_command(
         sess.renderer.render_error(str(exc))
         return
     finally:
-        sess._working.stop()
+        sess.working_indicator.stop()
 
     for warn in val_report.warnings:
         sess.renderer.render_notice(
@@ -173,7 +183,7 @@ async def handle_generate_skill_command(
     entry = ledger_entry(
         run_id=Path(result.run_dir).name,
         mode="generate-skill",
-        spec_path=_app.source_display_path(src_resolved.resolve(), src_res.library_root),
+        spec_path=source_display_path(src_resolved.resolve(), src_res.library_root),
         status="installed" if val_report.passed else "validation_failed",
         summary=usage_obj,
         created_at=started_at,
@@ -196,7 +206,7 @@ async def handle_generate_skill_command(
         f"api_eq=${result.spend.api_equivalent_cost_usd:.4f})",
         style="green",
     )
-    yaml_snippet = _app.format_activation_yaml(
+    yaml_snippet = format_activation_yaml(
         preview_report.suggested_slug, existing_chat_skills=chat_skills
     )
     sess.renderer.render_markdown(
@@ -208,7 +218,7 @@ async def handle_generate_skill_command(
 async def handle_sandbox_command(sess: AtlasInteractiveSession, args: list[str]) -> str:
     """`/sandbox [status | diff | apply | discard]`: a `/plan` build waiting in its sandbox."""
     sub = args[0].lower() if args else "status"
-    sandbox = sess._sandbox
+    sandbox = sess.sandbox
     if sandbox is None:
         sess.renderer.render_notice(
             "No sandbox build in this session. `/plan` builds in one unless you pick "
@@ -237,7 +247,7 @@ async def handle_sandbox_command(sess: AtlasInteractiveSession, args: list[str])
         outcome = await sess.run_sandbox_check(sandbox.check, sandbox.root, place="the sandbox")
         if outcome.passed:
             await sess.apply_plan_sandbox(checked=True)
-        elif await sess._confirm_yes_no(
+        elif await sess.ui.confirm_yes_no(
             "The build didn't pass its check. Apply it to your folder anyway?"
         ):
             await sess.apply_plan_sandbox(checked=False)
@@ -246,7 +256,7 @@ async def handle_sandbox_command(sess: AtlasInteractiveSession, args: list[str])
         return "continue"
     if sub == "discard":
         count = len(sandbox.changes().files)
-        if await sess._confirm_yes_no(
+        if await sess.ui.confirm_yes_no(
             f"Drop the sandbox build ({count} changed file(s))? Your folder is not touched."
         ):
             sess.leave_plan_sandbox(discard=True)
@@ -261,7 +271,7 @@ async def handle_sandbox_command(sess: AtlasInteractiveSession, args: list[str])
 def handle_trust_command(sess: AtlasInteractiveSession, args: list[str]) -> str:
     """`/trust [status | on | off]`: whether Claude Code and agy work in this folder itself."""
     sub = args[0].lower() if args else "status"
-    folder = sess._real_workspace
+    folder = sess.real_workspace
     if sub in ("on", "yes"):
         try:
             sess.trust.trust(folder)
@@ -334,11 +344,11 @@ async def handle_worktree_command(
             sess.renderer.render_error(msg)
         return "continue"
     if sub == "off":
-        if sess._worktree_dir is None:
+        if sess.worktree_dir is None:
             sess.renderer.render_notice("Worktree is not active.")
             return "continue"
         has_changes = bool(sess.worktree_diff().strip())
-        if has_changes and not await sess._confirm_yes_no(
+        if has_changes and not await sess.ui.confirm_yes_no(
             "Discard unapplied changes in the session worktree?"
         ):
             sess.renderer.render_notice("Kept active worktree.")
@@ -349,15 +359,15 @@ async def handle_worktree_command(
         )
         return "continue"
     if sub == "status":
-        if sess._worktree_dir is None:
+        if sess.worktree_dir is None:
             sess.renderer.render_notice(
-                f"Worktree: off (working directly in {sess._real_workspace}). "
+                f"Worktree: off (working directly in {sess.real_workspace}). "
                 "Run `/worktree on` to isolate changes."
             )
         else:
             dirty = "with uncommitted changes" if sess.worktree_diff().strip() else "clean"
             sess.renderer.render_notice(
-                f"Worktree: ON ({sess._worktree_dir}, {dirty}; source={sess._real_workspace})",
+                f"Worktree: ON ({sess.worktree_dir}, {dirty}; source={sess.real_workspace})",
                 style="cyan",
             )
         return "continue"
@@ -369,20 +379,20 @@ def handle_stream_command(sess: AtlasInteractiveSession, args: list[str]) -> str
     """Handle `/stream [on|off|status]`."""
     arg = args[0].lower() if args else "status"
     if arg == "on":
-        sess._stream_markdown = True
+        sess.stream_markdown = True
         sess.renderer.render_notice("Progressive Markdown streaming is ON.", style="cyan")
-        if not sess._interactive or sess.renderer._is_plain():
+        if not sess.ui.interactive or sess.renderer.is_plain:
             sess.renderer.render_notice(
                 "It only applies in an interactive terminal without --plain; "
                 "replies here stay buffered."
             )
     elif arg == "off":
-        sess._stream_markdown = False
+        sess.stream_markdown = False
         sess.renderer.render_notice(
             "Progressive Markdown streaming is OFF (buffered).", style="cyan"
         )
     else:
-        lbl = "ON (progressive)" if sess._stream_markdown else "OFF (buffered)"
+        lbl = "ON (progressive)" if sess.stream_markdown else "OFF (buffered)"
         sess.renderer.render_notice(
             f"Markdown streaming is {lbl}. Toggle with `/stream on` or `/stream off`."
         )
@@ -419,7 +429,7 @@ async def handle_utility_slash_command(
         ]
         target_theme: str | None = args[0] if args else None
         if target_theme is None:
-            picked = await sess._pick_option(
+            picked = await sess.ui.pick_option(
                 f"Select Theme (current: {sess.renderer.theme_name})", theme_opts
             )
             if picked is None:
@@ -437,14 +447,14 @@ async def handle_utility_slash_command(
     if name == "multiline":
         arg = args[0].lower() if args else ""
         if arg == "on":
-            sess._multiline_mode = True
+            sess.multiline_mode = True
         elif arg == "off":
-            sess._multiline_mode = False
+            sess.multiline_mode = False
         else:
-            sess._multiline_mode = not sess._multiline_mode
+            sess.multiline_mode = not sess.multiline_mode
         state_lbl = (
             "on (Enter inserts newline; Alt+Enter sends)"
-            if sess._multiline_mode
+            if sess.multiline_mode
             else "off"
         )
         sess.renderer.render_notice(f"Multiline mode is {state_lbl}.", style="cyan")
@@ -498,7 +508,7 @@ async def handle_utility_slash_command(
         if not items:
             sess.renderer.render_notice("Nothing to expand yet.")
             return "continue"
-        picked = await sess._pick_option(
+        picked = await sess.ui.pick_option(
             "Expand Stored Detail",
             [PickerOption(str(i), f"#{i} · {title}") for i, title in reversed(items)],
         )
@@ -506,7 +516,7 @@ async def handle_utility_slash_command(
             sess.renderer.show_expanded(int(picked.value))
         return "continue"
     if name == "edit-prompt":
-        with sess._quiet_screen():
+        with sess.quiet_screen():
             edited = await asyncio.to_thread(sess.edit_draft_in_editor, raw_arg)
         if not edited.strip():
             sess.renderer.render_notice("Empty prompt; nothing sent.")

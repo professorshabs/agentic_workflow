@@ -206,7 +206,7 @@ async def test_local_adapter_repo_map_rules_and_trajectory(tmp_path):
 
 
 async def test_run_command_tool_uses_the_sandbox_wrapper(tmp_path, monkeypatch):
-    from atlas.engine import sandbox
+    from atlas.engine import sandbox, workspace_tools
     from atlas.engine.sandbox import SeatbeltConfig
     from atlas.harnesses import local_openai
 
@@ -217,7 +217,7 @@ async def test_run_command_tool_uses_the_sandbox_wrapper(tmp_path, monkeypatch):
         calls.append(cmd)
         return real(cmd, cfg=cfg, env=env)
 
-    monkeypatch.setattr(local_openai, "wrap_command_with_sandbox", spy)
+    monkeypatch.setattr(workspace_tools, "wrap_command_with_sandbox", spy)
     monkeypatch.setattr(sandbox, "seatbelt_available", lambda: False)
     out = await local_openai._run_command_tool(
         tmp_path, "echo $TMPDIR", sandbox_cfg=SeatbeltConfig(workspace_root=tmp_path)

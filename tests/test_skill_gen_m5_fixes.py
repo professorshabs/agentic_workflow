@@ -602,7 +602,7 @@ async def test_tui_generate_skill_ledger_records_folder_and_timestamps(
         del router, runs_root, from_run, on_progress
         return result.model_copy(update={"preview": preview})
 
-    monkeypatch.setattr("atlas.tui.app.run_skill_gen_pipeline", _fake_pipeline)
+    monkeypatch.setattr("atlas.tui.slash_handlers.run_skill_gen_pipeline", _fake_pipeline)
     await sess.handle_slash(
         "generate-skill",
         [str(src_dir), "--name", "raft-storage-guide", "--yes"],

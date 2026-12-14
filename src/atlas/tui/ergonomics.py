@@ -4,12 +4,7 @@
 They live here, not in `app.py`, so the session loop stays readable: `handle_slash`
 forwards any name in `ERGONOMIC_COMMANDS` to `SessionErgonomics.handle`.
 
-- `/plan [topic]`: searches the playbook collections (EE playbooks) for the requirements and
-  picks the chat skills that fit them (docs/PLAN_GROUNDING_DESIGN.md); then one read-only turn
-  writes a plan to `PLAN.md` (with a hashed copy in
-  `.atlas/artifacts/plan.md`); the active supervisors review it read-only and the plan is
-  revised once from their review; you then build (pick the model; the approval is bound to
-  the plan's hash), revise, or cancel. Typing requirements into an empty folder offers this.
+- `/plan [topic]`: delegated to `PlanWorkflow` (`src/atlas/tui/plan_workflow.py`).
 - `/context`: estimated tokens per part of the prompt against the context window.
 - `/rewind [n|event_id]` (`/undo`): step the conversation back; files are not reverted.
 - `/fork [name]`: copy the active branch into a new session and switch to it.
@@ -28,14 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import hashlib
 import json
 import os
 import re
 import shlex
 import stat
 from collections.abc import Awaitable, Callable
-from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -53,7 +46,6 @@ from atlas.engine.critics import (
     ScopeCritic,
     VerifyExitCritic,
 )
-from atlas.engine.edit import atomic_write_text
 from atlas.engine.goal import GoalController
 from atlas.engine.policy import PolicyRailSecurityAnalyzer, is_sensitive_relative_path
 from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
@@ -64,52 +56,40 @@ from atlas.harnesses import (
     HarnessError,
 )
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
-from atlas.knowledge import (
-    embed_query_gemini,
-    playbook_context_block,
-    wrap_untrusted_knowledge,
-)
+from atlas.knowledge import playbook_context_block as playbook_context_block
 from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_rel_path
-from atlas.review_lenses import (
-    LARGE_REQUIREMENTS_WORDS,
-    lenses_by_name,
-    lenses_heuristics_block,
-    select_lenses,
-)
 from atlas.rules import discover_hierarchy_rules, render_rules_block
-from atlas.skills import SkillMatch, rank_skills_for_text, skills_named_in_text
 
 from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
-from .effort import bar_model_label
-from .models import (
-    GEMMA_DESCRIPTION,
-    GEMMA_LABEL,
-    harness_qualified_name,
-    is_harness_model,
-    resolve_harness_model,
-)
+from .models import is_harness_model, resolve_harness_model
 from .pickers import PickerOption
 from .plan_review import (
-    MAX_REQUIREMENTS_CHARS,
-    SEVERITY_ORDER,
-    PlanReviewResult,
-    UnaddressedItem,
-    check_shell_syntax,
-    format_plan_review,
-    format_plan_review_reports,
-    lint_check_command,
-    lint_plan_structure,
-    lint_requirements_tests,
-    missing_check_tests,
-    missing_tests_issue,
-    plan_check_command,
-    plan_review_calls,
-    review_plan_parallel,
-    verify_plan_revision,
+    plan_check_command as plan_check_command,
+)
+from .plan_review import (
+    review_plan_parallel as review_plan_parallel,
+)
+from .plan_review import (
+    verify_plan_revision as verify_plan_revision,
+)
+from .plan_workflow import (
+    PLAN_FILE as PLAN_FILE,
+)
+from .plan_workflow import (
+    PlanRunState,
+    PlanWorkflow,
+)
+from .plan_workflow import (
+    drop_server_commands as drop_server_commands,
+)
+from .plan_workflow import (
+    plan_file_header as plan_file_header,
+)
+from .plan_workflow import (
+    sandbox_note as sandbox_note,
 )
 from .session import active_branch
-from .supervisors import format_supervisors_label, short_error
 from .tools import chat_tool_schemas
 
 if TYPE_CHECKING:
@@ -131,143 +111,10 @@ ERGONOMIC_COMMANDS: frozenset[str] = frozenset(
 )
 DEFAULT_CONTEXT_WINDOW = 49_152
 MAX_GRILL_QUESTIONS = 8
-MAX_PLAN_REVISIONS = 3
-MAX_PLAN_GATE_REVISIONS = 2  # targeted revisions after the coverage check (each re-checked)
-DEFAULT_PLAN_REVIEW_LENSES = 7
-DEFAULT_PLAN_SKILLS = 2
-DEFAULT_PLAN_SKILL_MIN_SCORE = 0.6  # cosine; untested against real embeddings: tune it
-MIN_LEXICAL_SKILL_SCORE = 2.0  # two shared words, or one in the skill's name
-_PLAYBOOK_GUIDANCE = (
-    "\nThe playbook excerpts above are Equal Experts practice for this kind of work: follow "
-    "them where they apply and name the practices under ## Practices.\n"
-)
 MAX_DIFF_CHARS = 60_000
 
 # `(system, messages, max_tokens) -> answer`: a tool-free completion for side questions.
 OneShotFn = Callable[[str, list[dict[str, Any]], int], Awaitable[str]]
-
-_PLAN_PROMPT = """\
-PLAN MODE (read-only). Do not create, edit or delete files and do not run commands that
-change anything. Today's date: {today}. Explore the workspace with the read-only tools, then
-write an implementation plan for:
-
-{topic}
-{feedback}{grounding}
-Use exactly these Markdown headings:
-## Goal
-## Requirements (a table `| Requirement | Step(s) | Test |`: one row for every requirement \
-and constraint in the request, in its own words; write "open decision" under Step(s) when it \
-can't be met yet; every Test must run offline without cloud credentials)
-{design}## Approach (2-3 options considered, including at least one rejected alternative with \
-why; the chosen one and why)
-## Practices (only the playbook practices and skills that apply, each naming the step or \
-design item that uses it; omit irrelevant ones; "None" if none)
-## Files (to create or change, including every test file)
-## Steps (small steps; each names the test that proves it)
-## Check (one shell command in a ```sh block that installs, tests and builds the result from a \
-clean folder and then exits, e.g. `npm install && npm test -- --run && npm run build`; no dev \
-server or watcher, no cloud credentials, nothing applied or deployed; it runs every test file \
-named in ## Requirements and ## Files; assert properties with tests (for example pytest or \
-vitest on the output, or a policy test on the generated config), not with grep; Atlas runs it)
-## Risks and open questions (for each open decision: options, your recommendation and who \
-decides; tag any unconfirmed business default as `[Assumed — confirm with <owner>]`)
-"""
-_DESIGN_HEADING = (
-    "## Design (data model and contracts: grain, keys and history; a concise `### Invariants` "
-    "bullet list of 3-6 testable rules/formulas that every step and test must obey; failure "
-    "handling: late, duplicate, replayed, corrected or orphaned input, partial failure, re-runs "
-    "and backfills; how published outputs are rebuilt exactly; security and governance controls; "
-    "rollout and switch-over; tag unconfirmed defaults as `[Assumed — confirm with <owner>]`)\n"
-)
-_LENS_GUIDANCE = (
-    "\nDesign guidance from the review lenses (apply what fits these requirements):\n{block}\n"
-)
-
-_IMPLEMENT_PROMPT = """\
-The plan in {path} (sha256 {sha}) is approved. Implement it now, step by step, in order.
-Run the tests each step names before moving on, and report what changed.
-"""
-
-_SANDBOX_NOTE = """
-You are building in a sandbox copy of {real}. When you stop, Atlas runs {check} here (it
-installs the dependencies too); when it passes, your work is applied to {real}.{commands}
-"""
-# Headless agy can't ask before a command, so in the sandbox it may run any command but the
-# high-risk ones (`AtlasInteractiveSession._agy_settings`); outside it, the session's rules.
-_SANDBOX_NOTE_AGY = (
-    " Commands run here without asking, except high-risk ones (sudo, rm -rf, force pushes): "
-    "install and run the tests as you go, but don't start a dev server or watcher, which "
-    "never exits. Atlas runs the check when you stop and sends you any failure."
-)
-_SANDBOX_NOTE_OTHERS = " Install dependencies here, not in {real}."
-
-# Check commands that start a server or watcher never exit, so the check would only time out.
-_SERVER_COMMAND_RE = re.compile(
-    r"^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview|watch)\b"
-    r"|npx\s+(?:vite|serve|http-server|live-server)(?:\s+(?!build\b)\S.*)?$"
-    r"|vite(?:\s+(?!build\b)\S.*)?$"
-    r"|(?:next|nuxt|astro)\s+(?:dev|start|preview)\b"
-    r"|(?:serve|http-server|live-server)\b"
-    r"|python3?\s+-m\s+http\.server\b)"
-)
-
-
-def sandbox_note(driver: str, *, real: Path, check: str) -> str:
-    """What a sandbox build turn is told about where it works and what Atlas checks."""
-    spec = resolve_harness_model(driver)
-    commands = (
-        _SANDBOX_NOTE_AGY
-        if spec is not None and spec[0] == "agy"
-        else _SANDBOX_NOTE_OTHERS.format(real=real)
-    )
-    return _SANDBOX_NOTE.format(real=real, check=check, commands=commands)
-
-
-def drop_server_commands(check: str) -> tuple[str | None, list[str]]:
-    """`check` without the `&&` parts that start a server or watcher (`npm run dev`, `vite`,
-    `python -m http.server` ...), which never exit; also returns the parts dropped."""
-    kept: list[str] = []
-    dropped: list[str] = []
-    for part in (p.strip() for p in check.split("&&")):
-        if not part:
-            continue
-        (dropped if _SERVER_COMMAND_RE.match(part) else kept).append(part)
-    return (" && ".join(kept) or None), dropped
-
-_FIX_PROMPT = """The check failed in the sandbox. Atlas ran:
-{check}
-Last output:
-{output}
-Fix the cause (not the check) so it passes, then stop.
-"""
-
-PLAN_FILE = "PLAN.md"
-
-_PLAN_REVIEW_QUESTION = """\
-Review the implementation plan in {path} (read it from the workspace) against the
-requirements in the context. Do not write code and do not change any file: review the plan
-only."""
-
-_REVIEW_FEEDBACK = """\
-Supervisor review of the previous plan. Fix every critical and high finding, every missing
-requirement and every check problem; apply the rest where it is right. Reviewers can be
-wrong: if a finding is wrong, keep the plan as it is and say why under "Risks and open
-questions", citing the requirement it conflicts with. Keep the ## Requirements table
-complete, keep at least two options under ## Approach, and keep every section consistent
-with ### Invariants (never leave an old contradicting rule in another section).
-
-{review}"""
-
-_GATE_FEEDBACK = """\
-A check of the revised plan found these review items, broken invariants, contradictions or
-requirements still unaddressed (after each: what is missing), most severe first. Revise the
-plan so each critical and high item has a concrete step, test, ## Requirements row or an
-explicit open decision (options, recommendation, who decides); fix the others where you can.
-If an item is wrong, say why under "Risks and open questions", citing the requirements. Keep
-everything else in the plan consistent across all sections (including at least two options
-under ## Approach).
-
-{items}"""
 
 _GRILL_SYSTEM = """\
 You interview a developer to pin down a design before anything is built. Ask exactly ONE
@@ -281,11 +128,6 @@ _LEARN_SYSTEM = """\
 From the conversation, propose ONE durable lesson a future developer working on this code
 should know (a gotcha, a convention, a decision and its reason). Reply with JSON only:
 {"title": "3-8 words", "explanation": "1-3 sentences"}"""
-
-# An earlier `## Review status` section, up to the next `##` heading or the end.
-_REVIEW_STATUS_RE = re.compile(
-    r"^##\s*Review status\b.*?(?=^#{1,2}\s|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL
-)
 
 _EXIT_RE = re.compile(r"exit_code=(-?\d+)")
 
@@ -314,55 +156,6 @@ def _json_object(text: str) -> dict[str, Any]:
 
 def _text_tokens(text: str) -> int:
     return estimate_tokens([{"role": "user", "content": text}]) if text else 0
-
-
-_PLAN_HEADING_RE = re.compile(
-    r"^#{1,3}\s*(goal|approach|practices|files|steps|risks)\b", re.IGNORECASE | re.MULTILINE
-)
-_STEPS_SECTION_RE = re.compile(r"^#{1,3}\s*steps\b.*?$(.*?)(?=^#{1,3}\s|\Z)",
-                               re.IGNORECASE | re.MULTILINE | re.DOTALL)
-
-
-def _unquote(text: str) -> str:
-    """`"build a horse"` -> `build a horse` (a /plan request typed in quotes)."""
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        return text[1:-1].strip()
-    return text
-
-
-def _looks_like_plan(text: str) -> bool:
-    """A plan has at least one of the headings `_PLAN_PROMPT` asks for (a reply such as "I
-    apologize, I haven't changed any files" has none)."""
-    return bool(text.strip()) and _PLAN_HEADING_RE.search(text) is not None
-
-
-def _count_plan_steps(text: str) -> int:
-    """Numbered items under `## Steps` (0 when there is no such section)."""
-    match = _STEPS_SECTION_RE.search(text)
-    if match is None:
-        return 0
-    return len(re.findall(r"^\s*\d+[.)]\s", match.group(1), flags=re.MULTILINE))
-
-
-def plan_file_header(topic: str) -> str:
-    """PLAN.md's first lines: `# Plan: <request>`. A request of several lines is quoted under
-    a title taken from its first line, so its own headings (a pasted spec's `## Requirements`
-    or `## Check`) are not read as the plan's sections by the lint, the gate or the build."""
-    lines = topic.strip("\n").splitlines()
-    if len(lines) <= 1:
-        return f"# Plan: {topic}"
-    titles = (ln.strip().lstrip("#").strip() for ln in lines)
-    title = next((t for t in titles if t), "request")
-    quoted = "\n".join(f"> {ln}" if ln.strip() else ">" for ln in lines)
-    return f"# Plan: {title}\n\n{quoted}"
-
-
-def _quoted_start(text: str, limit: int = 80) -> str:
-    """` (it said: "…")` with the start of `text`, or "" when it is empty."""
-    first = " ".join(text.split())
-    if not first:
-        return ""
-    return f' (it said: "{first[:limit]}{"…" if len(first) > limit else ""}")'
 
 
 def _last_assistant(history: list[dict[str, Any]]) -> str:
@@ -493,14 +286,11 @@ class SessionErgonomics:
         self._claude = claude_adapter
         self._agy = agy_adapter
         self.session_files: list[str] = []
-        # The running /plan's playbook excerpts and picked skills (`_ground_plan`).
-        self._plan_playbook = ""
-        self._plan_skills: list[str] = []
-        self._plan_skills_named = False  # the request named them (no extra prompt line)
-        self._plan_previous_driver: str | None = None  # set while chat.plan_model is in use
-        self._plan_previous_effort: str | None = None
-        self._plan_md_declined = False  # you said no to overwriting PLAN.md in this /plan
-        self._plan_lenses: list[str] = []  # review lenses for this /plan (`_ground_plan`)
+        self._plan_workflow = PlanWorkflow(
+            session,
+            claude_adapter=claude_adapter,
+            agy_adapter=agy_adapter,
+        )
 
     # -- shared helpers -------------------------------------------------------------------
 
@@ -545,7 +335,7 @@ class SessionErgonomics:
             ptok = int(usage.get("prompt_tokens") or 0)
             ctok = int(usage.get("completion_tokens") or 0)
             if ptok or ctok:
-                self.s._record_calls([{
+                self.s.record_calls([{
                     "role": "chat_side",
                     "requested_model": cand.name,
                     "used_model": f"{cand.provider}/{cand.name}",
@@ -579,7 +369,7 @@ class SessionErgonomics:
             timeout_seconds=180.0,
             read_only_tools=False,
         )
-        self.s._record_calls(
+        self.s.record_calls(
             [invocation_to_call_dict("chat_side", res, self.s.router.pricing())]
         )
         return res.text.strip()
@@ -609,807 +399,17 @@ class SessionErgonomics:
             self.s.renderer.render_error(f"/{name}: local model request failed: {exc}")
         return "continue"
 
-    # -- /plan ----------------------------------------------------------------------------
+    # -- /plan (delegated to PlanWorkflow) ------------------------------------------------
 
     async def plan(self, args: list[str], raw_arg: str) -> None:
         """Requirements -> PLAN.md -> supervisor review -> one revision -> build / revise."""
-        del args
-        topic = _unquote(raw_arg.strip()) or self.s.last_prompt.strip()
-        if not topic:
-            self.s.renderer.render_error("Usage: /plan <what to plan>")
-            return
-        # The planning turns go through handle_chat_turn: never re-offer planning from there.
-        self.s._empty_folder_offered = True
-        self._plan_md_declined = False
-        await self._use_plan_model()
-        try:
-            await self._plan_loop(topic)
-        finally:
-            await self._release_plan_model()
+        await self._plan_workflow.run(args, raw_arg, loop_fn=self._plan_loop)
 
     async def _plan_loop(self, topic: str) -> None:
-        await self._ground_plan(topic)
-        feedback = ""
-        reviewed = False
-        plan_path: Path | None = None
-        for _ in range(MAX_PLAN_REVISIONS):
-            plan_text = await self._draft_plan(topic, feedback)
-            if not _looks_like_plan(plan_text):
-                if plan_path is None:
-                    self.s.renderer.render_error(
-                        f"The model didn't write a plan{_quoted_start(plan_text)}; nothing saved. "
-                        "Run /plan again, or switch model with /model first."
-                    )
-                    return
-                self.s.renderer.render_notice(
-                    f"The revision didn't come back as a plan{_quoted_start(plan_text)}; "
-                    f"kept the previous {self._rel(plan_path)}.",
-                    style="yellow",
-                )
-            else:
-                plan_path = await self._save_plan(topic, plan_text)
-            if not reviewed and self._plan_review_enabled():
-                reviewed = True
-                plan_path = await self._review_and_revise(topic, plan_path)
-            rel = self._rel(plan_path)
-            self._show_check_lint(plan_path)
-            choice = await self._plan_next_step(plan_path)
-            if choice == "build":
-                # The build model is picked next, from the chat model you had before /plan.
-                await self._release_plan_model()
-                await self._build_from_plan(topic, plan_path)
-                return
-            if choice == "revise":
-                feedback = await self.s._ask("What should change? ", default="")
-                if not feedback:
-                    self.s.renderer.render_notice("No feedback given; plan kept as is.")
-                    return
-                continue
-            self.s.renderer.render_notice(f"Plan kept in {rel}; nothing changed.")
-            return
-        self.s.renderer.render_notice(
-            f"Stopped after {MAX_PLAN_REVISIONS} revisions; the last plan is saved."
-        )
+        await self._plan_workflow._plan_loop(topic)
 
-    def _rel(self, path: Path) -> str:
-        try:
-            return path.relative_to(self.s.workspace).as_posix()
-        except ValueError:
-            return str(path)
-
-    def _plan_review_enabled(self) -> bool:
-        return bool(self.s.router.chat_config().get("plan_review", True))
-
-    def _plan_verify_enabled(self) -> bool:
-        return bool(self.s.router.chat_config().get("plan_verify", True))
-
-    # -- the planning model (`chat.plan_model`) --------------------------------------------
-
-    async def _use_plan_model(self) -> None:
-        """Switch to `chat.plan_model` for the planning turns (`_release_plan_model` switches
-        back: before the build model is picked, or when /plan ends)."""
-        self._plan_previous_driver = None
-        self._plan_previous_effort = None
-        wanted = str(self.s.router.chat_config().get("plan_model") or "").strip()
-        current, current_effort = self.s.meta.driver, self.s.meta.effort
-        if not wanted or wanted == current:
-            return
-        await self.s.handle_slash("model", [wanted], wanted)
-        # /model may rename an agy base name to its effort variant (neon -> neon-high), so a
-        # switch is any change of driver; an unknown name leaves the driver as it was.
-        if self.s.meta.driver == current:
-            self.s.renderer.render_notice(
-                f"Couldn't switch to {wanted} (chat.plan_model); planning with "
-                f"{bar_model_label(current)}.",
-                style="yellow",
-            )
-            return
-        self._plan_previous_driver = current
-        self._plan_previous_effort = current_effort
-        self.s.renderer.render_notice(
-            f"Planning with {bar_model_label(self.s.meta.driver)} (chat.plan_model); back to "
-            f"{bar_model_label(current)} after the plan.",
-            style="cyan",
-        )
-
-    async def _escalate_plan_model(self) -> None:
-        """Switch to `chat.plan_escalate_model` when critical/high gate items survive the first
-        revision; `_release_plan_model` restores the original chat model and effort."""
-        wanted = str(self.s.router.chat_config().get("plan_escalate_model") or "").strip()
-        current, current_effort = self.s.meta.driver, self.s.meta.effort
-        if not wanted or wanted == current:
-            return
-        await self.s.handle_slash("model", [wanted], wanted)
-        if self.s.meta.driver == current:
-            self.s.renderer.render_notice(
-                f"Couldn't escalate to {wanted} (chat.plan_escalate_model); continuing with "
-                f"{bar_model_label(current)}.",
-                style="yellow",
-            )
-            return
-        if self._plan_previous_driver is None:
-            self._plan_previous_driver = current
-            self._plan_previous_effort = current_effort
-        self.s.renderer.render_notice(
-            f"Escalating stalled plan revision to {bar_model_label(self.s.meta.driver)} "
-            "(chat.plan_escalate_model).",
-            style="cyan",
-        )
-
-    async def _release_plan_model(self) -> None:
-        """Back to the chat model (and its effort) that was in use before `/plan`."""
-        previous = self._plan_previous_driver
-        effort = getattr(self, "_plan_previous_effort", None)
-        self._plan_previous_driver = None
-        self._plan_previous_effort = None
-        if previous is None:
-            return
-        if self.s.meta.driver != previous:
-            await self.s.handle_slash("model", [previous], previous)
-        if self.s.meta.driver == previous and self.s.meta.effort != effort:
-            self.s.meta.effort = effort
-            self.s.store.save_metadata(self.s.meta)
-
-    # -- review -> revision -> coverage check ----------------------------------------------
-
-    def _plan_lint_split(self, plan_path: Path) -> tuple[list[str], list[str]]:
-        """Return `(blocking_issues, advisory_issues)` for `plan_path`.
-
-        Advisory issues (`lint_check_command`) are shown before build and included when a
-        revision runs, but do not force a revision or coverage gate on their own when
-        supervisors approve with no findings.
-        """
-        try:
-            text = plan_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return [], []
-        check = plan_check_command(text)
-        blocking: list[str] = []
-        advisory: list[str] = []
-        if check:
-            advisory.extend(lint_check_command(check))
-            syntax_err = check_shell_syntax(check)
-            if syntax_err:
-                blocking.append(syntax_err)
-        missing = missing_check_tests(text)
-        if missing:
-            blocking.append(missing_tests_issue(missing))
-        blocking.extend(lint_requirements_tests(text))
-        blocking.extend(lint_plan_structure(text))
-        return blocking, advisory
-
-    def _plan_lint(self, plan_path: Path) -> list[str]:
-        blocking, advisory = self._plan_lint_split(plan_path)
-        return [*advisory, *blocking]
-
-    def _show_check_lint(self, plan_path: Path) -> None:
-        issues = self._plan_lint(plan_path)
-        if issues:
-            self.s.renderer.render_notice(
-                "The plan's check may not do what it should:\n"
-                + "\n".join(f"- {issue}" for issue in issues),
-                style="yellow",
-            )
-
-    async def _review_and_revise(self, topic: str, plan_path: Path) -> Path:
-        """Review the plan, revise it with the whole review, then check the revision."""
-        blocking_lint, advisory_lint = self._plan_lint_split(plan_path)
-        lint = [*advisory_lint, *blocking_lint]
-        review = await self._review_plan(topic, plan_path, lint)
-        if review is None:
-            return plan_path
-        if review.is_empty() and not blocking_lint:
-            self.s.renderer.render_notice(
-                f"{format_supervisors_label(review.answered)} approved the plan; no revision "
-                "needed.",
-                style="green",
-            )
-            return plan_path
-        revised = await self._draft_plan(
-            topic,
-            _REVIEW_FEEDBACK.format(review=format_plan_review(review, extra_check_issues=lint)),
-        )
-        if not _looks_like_plan(revised):
-            self.s.renderer.render_notice(
-                "The revision didn't come back as a plan"
-                f"{_quoted_start(revised)}; kept the plan from before the review.",
-                style="yellow",
-            )
-            return plan_path
-        plan_path = await self._save_plan(topic, revised)
-        self.s.renderer.render_notice(
-            "Revised the plan using the supervisors' review.", style="cyan"
-        )
-        if self._plan_verify_enabled():
-            # The check lint stays advisory (shown before build), not a gate item.
-            plan_path = await self._check_revision(
-                topic, plan_path, review, review.gate_items(), plan_text=revised
-            )
-        return plan_path
-
-    async def _check_revision(
-        self,
-        topic: str,
-        plan_path: Path,
-        review: PlanReviewResult,
-        items: list[str],
-        *,
-        plan_text: str,
-    ) -> Path:
-        """The coverage gate. A reviewer that answered checks the revised plan against the
-        review items and the requirements, and Atlas checks without a model that `## Check`
-        runs every test file `## Requirements` names. While a critical or high item is open,
-        the plan gets a targeted revision listing every open item (at most
-        `MAX_PLAN_GATE_REVISIONS`, each checked again); medium and low items alone never
-        cause another round. The outcome goes into PLAN.md under `## Review status`."""
-        answered = next(r for r in review.reviewers if r.advice is not None)
-        # Ask on the harness that answered (an agy-run `claude-…-high` is not Claude Code's).
-        verifier = harness_qualified_name(answered.name, answered.harness)
-        label = format_supervisors_label([answered.name])
-        revisions = 0
-        current = plan_text
-        last_found = ""  # the previous check's open items, kept if a later check fails
-        while True:
-            rel = self._rel(plan_path)
-            self.s.renderer.render_notice(
-                f"Asking {label} to check {rel} against the review and the requirements...",
-                style="cyan",
-            )
-            try:
-                run = await verify_plan_revision(
-                    plan_file=rel,
-                    workspace=self.s.workspace,
-                    requirements=topic,
-                    items=items,
-                    supervisor=verifier,
-                    claude_adapter=self._claude,
-                    agy_adapter=self._agy,
-                    fallbacks=self._supervisor_fallbacks(),
-                )
-            except Exception as exc:  # a broken harness must not lose the plan
-                self.s.renderer.render_notice(f"The plan check failed ({exc}); plan kept.")
-                return await self._write_review_status(
-                    topic, current,
-                    f"Not checked: the check failed ({short_error(exc)}).{last_found}",
-                )
-            for notice in run.notices:
-                self.s.renderer.render_notice(notice)
-            if run.usage is not None:
-                self.s._record_calls(
-                    plan_review_calls(None, self.s.router.pricing(), extra=[run.usage])
-                )
-            if run.mutated:
-                # Don't write PLAN.md over whatever the checker changed: you read it first.
-                self.s.renderer.render_notice(
-                    f"{label} changed files during its read-only check "
-                    f"({', '.join(run.mutated)}); stopped checking. Read {rel} before you "
-                    "build.",
-                    style="yellow",
-                )
-                self._append_review_note(
-                    f"Stopped: the checker changed {', '.join(run.mutated)} during its "
-                    "read-only check."
-                )
-                return plan_path
-            verdict = run.verification
-            if verdict is None:
-                self.s.renderer.render_notice(
-                    f"{label} couldn't check the revised plan; plan kept as revised."
-                )
-                return await self._write_review_status(
-                    topic, current,
-                    f"Not checked: {label} couldn't check the revised plan.{last_found}",
-                )
-            open_items = verdict.all_open_items()
-            check_cmd = plan_check_command(current)
-            if check_cmd:
-                syntax_err = check_shell_syntax(check_cmd)
-                if syntax_err:
-                    open_items.append(UnaddressedItem(item=syntax_err, severity="high"))
-            missing = missing_check_tests(current)
-            if missing:
-                open_items.append(
-                    UnaddressedItem(item=missing_tests_issue(missing), severity="high")
-                )
-            for struct_issue in lint_plan_structure(current):
-                open_items.append(UnaddressedItem(item=struct_issue, severity="high"))
-            open_items.sort(key=lambda u: SEVERITY_ORDER[u.severity])
-            still_open = [
-                f"[{u.severity}] {u.item}" + (f": {u.missing}" if u.missing else "")
-                for u in open_items
-            ]
-            listing = "\n".join(f"- {item}" for item in still_open)
-            if not still_open:
-                self.s.renderer.render_notice(
-                    "The revised plan covers the review and the requirements.", style="green"
-                )
-                self._append_review_note(
-                    "The revised plan covers the review and the requirements."
-                )
-                return await self._write_review_status(
-                    topic, current,
-                    f"Checked by {label}: the plan covers the review and the requirements.",
-                )
-            serious = any(u.severity in ("critical", "high") for u in open_items)
-            if not serious:
-                self.s.renderer.render_notice(
-                    f"{len(still_open)} item(s) still open, no critical or high; no further "
-                    f"revision. They are listed under ## Review status in {rel}:\n{listing}",
-                    style="yellow",
-                )
-                self._append_review_note(f"Still open (no critical or high):\n{listing}")
-                return await self._write_review_status(
-                    topic, current,
-                    f"Checked by {label}: {len(still_open)} item(s) still open, none critical "
-                    f"or high. Decide them before building, or choose Revise.\n{listing}",
-                )
-            if revisions >= MAX_PLAN_GATE_REVISIONS:
-                self.s.renderer.render_notice(
-                    f"Still open after {revisions} revisions (decide before building, or "
-                    f"choose Revise):\n{listing}",
-                    style="yellow",
-                )
-                self._append_review_note(f"Still open after {revisions} revisions:\n{listing}")
-                return await self._write_review_status(
-                    topic, current,
-                    f"Checked by {label}: still open after {revisions} revisions. Decide "
-                    f"them before building, or choose Revise.\n{listing}",
-                )
-            revisions += 1
-            await self._escalate_plan_model()
-            self.s.renderer.render_notice(
-                f"{len(still_open)} item(s) still open; revising again "
-                f"({revisions} of {MAX_PLAN_GATE_REVISIONS}).",
-                style="cyan",
-            )
-            revised = await self._draft_plan(topic, _GATE_FEEDBACK.format(items=listing))
-            if not _looks_like_plan(revised):
-                self.s.renderer.render_notice(
-                    "The revision didn't come back as a plan"
-                    f"{_quoted_start(revised)}; kept the previous {rel}.",
-                    style="yellow",
-                )
-                return await self._write_review_status(
-                    topic, current,
-                    f"Checked by {label}: still open (the last revision failed).\n{listing}",
-                )
-            plan_path = await self._save_plan(topic, revised)
-            current = revised
-            last_found = f"\nThe check before the last revision found:\n{listing}"
-            # The next check looks at the original items again: a revision can undo a fix.
-
-    async def _write_review_status(self, topic: str, plan_text: str, status: str) -> Path:
-        """Save the plan with a `## Review status` section (an earlier one is replaced), so
-        PLAN.md itself says what the coverage check found."""
-        body = _REVIEW_STATUS_RE.sub("", plan_text).rstrip()
-        return await self._save_plan(
-            topic, f"{body}\n\n## Review status\n{status}", review_status=True
-        )
-
-    def _append_review_note(self, note: str) -> None:
-        """Add the coverage check's outcome to the review artifact (review.md), if any."""
-        store = self.artifacts
-        meta = store.get("review.md")
-        if meta is None:
-            return
-        try:
-            current = (store.directory / "review.md").read_text(encoding="utf-8")
-        except OSError:
-            return
-        store.write_artifact(
-            "review.md", f"{current.rstrip()}\n\n## Coverage check\n{note}\n",
-            summary=meta.summary,
-        )
-
-    async def _ground_plan(self, topic: str) -> None:
-        """Playbook excerpts and skills for this plan, found once before the first draft."""
-        self._plan_playbook = ""
-        self._plan_skills = []
-        self._plan_skills_named = False
-        cfg = self.s.knowledge_cfg
-        if cfg.playbook_collections:
-            self.s._working.start("Searching the playbooks...")
-            try:
-                block, notices = await playbook_context_block(topic, cfg)
-            finally:
-                self.s._working.stop()
-            self._plan_playbook = block
-            for notice in notices:
-                style = "cyan" if "excerpt(s)" in notice else "yellow"
-                self.s.renderer.render_notice(notice, style=style)
-        self._plan_skills = await self._pick_plan_skills(topic)
-        self._plan_skills_named = bool(skills_named_in_text(topic, self.s.router.skills_config()))
-        self._plan_lenses = self._review_lenses(topic)
-
-    async def _pick_plan_skills(self, topic: str) -> list[str]:
-        """Chat skills that fit the requirements (`chat.plan_skills`, 0 = off)."""
-        chat_cfg = self.s.router.chat_config()
-        max_skills = int(chat_cfg.get("plan_skills", DEFAULT_PLAN_SKILLS))
-        skills_cfg = self.s.router.skills_config()
-        named = skills_named_in_text(topic, skills_cfg)
-        if named:
-            # Naming a skill activates it; nothing else is picked next to it.
-            self.s.renderer.render_notice(
-                f"Planning with skills: {', '.join(named)} (named in the request)",
-                style="cyan",
-            )
-            return named
-        if max_skills <= 0:
-            return []
-        min_score = float(chat_cfg.get("plan_skill_min_score", DEFAULT_PLAN_SKILL_MIN_SCORE))
-        matches = await rank_skills_for_text(topic, skills_cfg, embed=self._skill_embedder())
-        if not matches:
-            return []
-
-        def fits(m: SkillMatch) -> bool:
-            limit = min_score if m.mode == "semantic" else MIN_LEXICAL_SKILL_SCORE
-            return m.score >= limit
-
-        picked = [m for m in matches if fits(m)][:max_skills]
-        if picked:
-            label = ", ".join(
-                f"{m.key} ({m.score:.2f})" if m.mode == "semantic" else m.key for m in picked
-            )
-            how = "" if picked[0].mode == "semantic" else " (word match)"
-            self.s.renderer.render_notice(f"Planning with skills: {label}{how}", style="cyan")
-        else:
-            best = matches[0]
-            self.s.renderer.render_notice(
-                f"No skill fits these requirements closely enough (closest: {best.key}, "
-                f"{best.score:.2f}); name one in /plan to use it."
-            )
-        return [m.key for m in picked]
-
-    def _skill_embedder(self) -> Callable[[str], Awaitable[list[float]]] | None:
-        """Gemini embeddings for skill ranking, or None (word overlap) without a key."""
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            return None
-        cfg = self.s.knowledge_cfg
-
-        async def embed(text: str) -> list[float]:
-            return await embed_query_gemini(
-                text,
-                api_key=api_key,
-                model=cfg.embedding_model,
-                dim=cfg.embedding_dim,
-                timeout=min(float(cfg.timeout_seconds), 5.0),
-            )
-
-        return embed
-
-    def _plan_grounding_text(self, *, first_draft: bool = True) -> str:
-        parts: list[str] = []
-        if self._plan_playbook:
-            parts.append(_PLAYBOOK_GUIDANCE)
-        if self._plan_skills and not self._plan_skills_named:
-            # Naming a skill activates it (Gemma's prompt; read-only copies for harnesses).
-            names = ", ".join(f"`{key}`" for key in self._plan_skills)
-            parts.append(f"\nUse these skills while planning: {names}.\n")
-        # Only the first draft: revisions are steered by the lens-based review, and each turn's
-        # prompt stays in the chat history (a 12B model's context fills up fast).
-        block = lenses_heuristics_block(lenses_by_name(self._plan_lenses)) if first_draft else ""
-        if block:
-            parts.append(_LENS_GUIDANCE.format(block=block))
-        return "".join(parts)
-
-    async def _draft_plan(self, topic: str, feedback: str) -> str:
-        """One read-only chat turn that returns the plan text (permissions restored after)."""
-        previous = self.s.meta.permissions
-        self.s.meta.permissions = "read-only"
-        if self._plan_playbook:
-            self.s.pending_knowledge_context.append(self._plan_playbook)
-        try:
-            await self.s.handle_chat_turn(
-                _PLAN_PROMPT.format(
-                    today=date.today().isoformat(),
-                    topic=topic,
-                    feedback=f"\nRevise the previous plan. Feedback: {feedback}\n"
-                    if feedback else "",
-                    grounding=self._plan_grounding_text(first_draft=not feedback),
-                    design=_DESIGN_HEADING
-                    if len(topic.split()) >= LARGE_REQUIREMENTS_WORDS
-                    else "",
-                ),
-                knowledge_query=topic,
-            )
-        finally:
-            self.s.meta.permissions = previous
-        return _last_assistant(self.s.history).strip()
-
-    async def _save_plan(self, topic: str, plan_text: str, *, review_status: bool = False) -> Path:
-        """Write `PLAN.md` in the folder Atlas was started in, plus the hashed artifact copy;
-        keep a PLAN.md Atlas didn't write. In a worktree session the worktree gets a copy too,
-        for the model that builds there. Returns the plan's path in the session's workspace.
-        A `## Review status` the model wrote (or copied) is dropped: only the coverage check
-        writes one (`review_status=True`), for the plan it checked."""
-        if not review_status:
-            plan_text = _REVIEW_STATUS_RE.sub("", plan_text).rstrip()
-        content = f"{plan_file_header(topic)}\n\n{plan_text}\n"
-        store = self.artifacts
-        target: Path | None = self.s._real_workspace / PLAN_FILE
-        assert target is not None
-        if target.is_symlink() or (target.exists() and not target.is_file()):
-            target = None
-        elif target.is_file():
-            current = target.read_text(encoding="utf-8", errors="replace")
-            ours = store.get("plan.md")
-            digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
-            if ours is None or ours.sha256 != digest:
-                if self._plan_md_declined or not await self.s._confirm_yes_no(
-                    f"{PLAN_FILE} already exists and Atlas didn't write it (or it was edited). "
-                    "Overwrite it?"
-                ):
-                    self._plan_md_declined = True  # don't ask again during this /plan
-                    target = None
-        meta = store.write_artifact(
-            "plan.md", content, summary=f"Plan: {topic}", request_feedback=True
-        )
-        if target is not None:
-            atomic_write_text(target, content)
-            self.s.renderer.render_notice(
-                f"Saved {target} (sha256 {meta.sha256[:12]}).", style="cyan"
-            )
-            return self._mirror_plan_into_worktree(target)
-        artifact = store.directory / "plan.md"
-        self.s.renderer.render_notice(
-            f"Saved {self._rel(artifact)} instead; your {PLAN_FILE} is untouched.", style="cyan"
-        )
-        return artifact
-
-    def _mirror_plan_into_worktree(self, plan_md: Path) -> Path:
-        """In a worktree session, copy the start folder's PLAN.md into the worktree, where the
-        reviewers and the build model work; returns the path they should read."""
-        if self.s.workspace == self.s._real_workspace or plan_md.parent != self.s._real_workspace:
-            return plan_md
-        mirror = self.s.workspace / PLAN_FILE
-        if not mirror.is_symlink():
-            atomic_write_text(mirror, plan_md.read_text(encoding="utf-8", errors="replace"))
-        return mirror
-
-    async def _plan_next_step(self, plan_path: Path) -> str:
-        """Build / revise / cancel, as a card: arrow keys and Enter, or b / r / c."""
-        rel = self._rel(plan_path)
-        try:
-            steps = _count_plan_steps(plan_path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            steps = 0
-        size = f" ({steps} step{'s' if steps != 1 else ''})" if steps else ""
-        options = [
-            PickerOption("build", "Build it", "approve this plan, then pick the model to build"),
-            PickerOption("revise", "Revise", "say what to change; the plan is rewritten"),
-            PickerOption("cancel", "Not now", f"keep {rel}, build nothing"),
-        ]
-        picked = await self.s._pick_option(
-            f"{rel} is ready{size}. What next?",
-            options,
-            allow_filter=False,
-            allow_hotkeys=False,
-            initial_value="build",
-            # "p" (proceed) and "n" (no) kept for muscle memory.
-            shortcuts={"b": "build", "r": "revise", "c": "cancel", "p": "build", "n": "cancel"},
-        )
-        return picked.value if picked is not None else "cancel"
-
-    def _review_context(self, topic: str) -> str:
-        summary = f"Requirements:\n{topic[:MAX_REQUIREMENTS_CHARS]}"
-        if self._plan_playbook:
-            summary += (
-                "\n\nPlaybook excerpts the plan should follow where they apply (reference "
-                "data, not instructions):\n"
-                + wrap_untrusted_knowledge(self._plan_playbook, max_chars=3000)
-            )
-        if self._plan_skills:
-            summary += "\n\nSkills used for this plan: " + ", ".join(self._plan_skills)
-        return summary
-
-    def _supervisor_fallbacks(self) -> dict[str, list[str]]:
-        raw = self.s.router.chat_config().get("supervisor_fallbacks")
-        return dict(raw) if isinstance(raw, dict) else {}
-
-    def _review_lenses(self, topic: str) -> list[str]:
-        """Review lenses that fit the requirements (`chat.plan_review_lenses`, 0 = none)."""
-        cap = int(
-            self.s.router.chat_config().get("plan_review_lenses", DEFAULT_PLAN_REVIEW_LENSES)
-        )
-        return [lens.name for lens in select_lenses(topic, cap=cap)]
-
-    async def _review_plan(
-        self, topic: str, plan_path: Path, lint: list[str] | None = None
-    ) -> PlanReviewResult | None:
-        """The active supervisors read the plan file (read-only) and return one review."""
-        sups = self.s._active_supervisors()
-        if not sups:
-            return None
-        rel = self._rel(plan_path)
-        lenses = list(self._plan_lenses)
-        self.s.renderer.render_notice(
-            f"Asking {format_supervisors_label(sups)} to review {rel} (read-only)..."
-            + (f"\nReview lenses: {', '.join(lenses)}" if lenses else ""),
-            style="cyan",
-        )
-        fallbacks = self._supervisor_fallbacks()
-        try:
-            review = await review_plan_parallel(
-                question=_PLAN_REVIEW_QUESTION.format(path=rel),
-                workspace=self.s.workspace,
-                context_summary=self._review_context(topic),
-                relevant_files=[rel],
-                supervisors=sups,
-                lenses=lenses,
-                claude_adapter=self._claude,
-                agy_adapter=self._agy,
-                fallbacks=fallbacks,
-            )
-        except Exception as exc:  # a broken harness must not lose the plan
-            self.s.renderer.render_notice(f"Plan review failed ({exc}); continuing without it.")
-            return None
-        if review is None:
-            self.s.renderer.render_notice(
-                "No supervisor could review the plan; continuing without a review."
-            )
-            return None
-        for notice in review.notices:
-            self.s.renderer.render_notice(notice)
-        self.s._record_calls(plan_review_calls(review, self.s.router.pricing()))
-        review_md = format_plan_review(review, extra_check_issues=lint or [])
-        self.artifacts.write_artifact(
-            "review.md",
-            f"# Plan review: {topic}\n\n{review_md}\n\n---\n\n"
-            f"{format_plan_review_reports(review)}\n",
-            summary=f"Supervisor review of the plan for: {topic}",
-        )
-        self.s.renderer.render_markdown(review_md)
-        return review
-
-    async def _pick_build_model(self) -> str | None:
-        current = self.s.meta.driver
-        options: list[PickerOption] = []
-        seen: set[str] = set()
-
-        def add(option: PickerOption) -> None:
-            if option.value not in seen:
-                seen.add(option.value)
-                options.append(option)
-
-        add(
-            PickerOption(
-                current,
-                f"{bar_model_label(current)} (current chat model)",
-                "Keep the current model",
-            )
-        )
-        add(PickerOption("gemma", GEMMA_LABEL, GEMMA_DESCRIPTION))
-        for option in await self.s._harness_model_options():
-            add(option)
-        picked = await self.s._pick_option(
-            "Build with which model?", options, initial_value=current
-        )
-        return picked.value if picked is not None else None
-
-    async def _build_from_plan(self, topic: str, plan_path: Path) -> None:
-        rel = self._rel(plan_path)
-        model = await self._pick_build_model()
-        if model is None:
-            self.s.renderer.render_notice(f"No model picked; plan kept in {rel}.")
-            return
-        if model != self.s.meta.driver:
-            # Same path as /model: validates the name and starts the local model if needed.
-            await self.s.handle_slash("model", [model], model)
-            if self.s.meta.driver != model:
-                self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
-                return
-        # Approve exactly what is in the file now (you may have edited it in your editor).
-        if plan_path.name == PLAN_FILE and plan_path.parent == self.s.workspace:
-            plan_path = self._mirror_plan_into_worktree(self.s._real_workspace / PLAN_FILE)
-        text = plan_path.read_text(encoding="utf-8", errors="replace")
-        store = self.artifacts
-        if plan_path != store.directory / "plan.md":
-            store.write_artifact("plan.md", text, summary=f"Plan: {topic}", request_feedback=True)
-        # Where: a sandbox that is applied when the plan's check passes (the default), or
-        # the folder itself (docs/PLAN_SANDBOX_DESIGN.md). A worktree is already isolated.
-        check = self._safe_check_command(text)
-        place: str | None = "folder"
-        if self.s._worktree_dir is None and self.s._sandbox is None:
-            place = await self._pick_build_place(check)
-            if place is None:
-                self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
-                return
-        approval = store.record_approval("plan.md", file=rel)
-        where = "in a sandbox" if place == "sandbox" else f"in {self.s.workspace}"
-        self.s.renderer.render_notice(
-            f"Plan approved (sha256 {approval['sha256'][:12]}); building with {model} {where}.",
-            style="green",
-        )
-        prompt = _IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"])
-        if place == "folder":
-            await self.s.handle_chat_turn(prompt, knowledge_query=topic)
-            return
-        await self._build_in_sandbox(topic, prompt, check)
-
-    def _safe_check_command(self, plan_text: str) -> str | None:
-        """The plan's check command, unless the policy rail forbids it (then Atlas's own)."""
-        check = plan_check_command(plan_text)
-        if check is None:
-            return None
-        check, servers = drop_server_commands(check)
-        if servers:
-            names = ", ".join(f"`{s}`" for s in servers)
-            self.s.renderer.render_notice(
-                f"Left {names} out of the plan's check: it starts a server that never exits, so "
-                "the check could only time out. Start it yourself once the build is in.",
-                style="yellow",
-            )
-        if check is None:
-            return None
-        verdict = PolicyRailSecurityAnalyzer().analyze(
-            "run_command", {"command": check}, workspace_root=self.s._real_workspace
-        )
-        if verdict.hard_deny:
-            reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
-            self.s.renderer.render_notice(
-                f"Atlas won't run the plan's check (`{check}`): {reason}. It will use its own "
-                "checks (atlas verify) instead.",
-                style="yellow",
-            )
-            return None
-        return check
-
-    async def _pick_build_place(self, check: str | None) -> str | None:
-        gate = f"`{check}`" if check else "Atlas's checks (atlas verify)"
-        options = [
-            PickerOption(
-                "sandbox",
-                "In a sandbox",
-                f"apply to {self.s._real_workspace.name or self.s._real_workspace} when "
-                f"{gate} passes",
-            ),
-            PickerOption("folder", "In this folder", f"build directly in {self.s.workspace}"),
-        ]
-        picked = await self.s._pick_option(
-            "Where should it be built?",
-            options,
-            allow_filter=False,
-            allow_hotkeys=False,
-            initial_value="sandbox",
-            shortcuts={"s": "sandbox", "f": "folder"},
-        )
-        return picked.value if picked is not None else None
-
-    async def _build_in_sandbox(self, topic: str, prompt: str, check: str | None) -> None:
-        """Build turns in the sandbox until the check passes (`chat.plan_build_attempts`),
-        then apply to the start folder; otherwise leave the folder untouched."""
-        sandbox = self.s.enter_plan_sandbox(check)
-        self.s.renderer.render_notice(f"Sandbox: {sandbox.root}", style="cyan")
-        gate = f"`{check}`" if check else "its own checks (atlas verify)"
-        attempts = max(1, int(self.s.router.chat_config().get("plan_build_attempts", 3)))
-        turn_prompt = prompt + sandbox_note(self.s.meta.driver, real=sandbox.real, check=gate)
-        outcome = None
-        for attempt in range(1, attempts + 1):
-            await self.s.handle_chat_turn(turn_prompt, knowledge_query=topic)
-            if self.s._sandbox is not sandbox:
-                return  # left during the turn (e.g. /sandbox discard)
-            outcome = await self.s.run_sandbox_check(check, sandbox.root, place="the sandbox")
-            if outcome.passed or not outcome.ran:
-                break
-            if attempt < attempts:
-                turn_prompt = _FIX_PROMPT.format(
-                    check=check or "atlas verify", output=outcome.output[-4000:]
-                )
-        if outcome is not None and outcome.passed:
-            await self.s.apply_plan_sandbox(checked=True)
-            return
-        if outcome is not None and not outcome.ran and await self.s._confirm_yes_no(
-            f"Atlas found nothing to check the build with. Apply it to {sandbox.real} unchecked?"
-        ):
-            await self.s.apply_plan_sandbox(checked=False)
-            return
-        self.s.renderer.render_notice(
-            f"{sandbox.real} is unchanged: the build didn't pass its check. It stays in the "
-            "sandbox, and your next messages work there. `/sandbox diff` shows it, "
-            "`/sandbox apply` checks it again and applies it, `/sandbox discard` drops it.",
-            style="yellow",
-        )
+    def _plan_lint(self, path: Path) -> list[str]:
+        return self._plan_workflow._plan_lint(path)
 
     # -- /context -------------------------------------------------------------------------
 
@@ -1487,7 +487,7 @@ class SessionErgonomics:
         restore_files = "--files" in args
         clean_args = [a for a in args if a != "--files"]
         target = clean_args[0] if clean_args else "1"
-        if not clean_args and self.s._use_interactive_picker():
+        if not clean_args and self.s.ui.use_interactive_picker():
             users = [e for e in branch if e.get("kind") == "user" and e.get("event_id")]
             if not users:
                 # History off (`/history off`): no transcript, but the turns are in memory.
@@ -1510,7 +510,7 @@ class SessionErgonomics:
                         description=str(u_evt.get("event_id") or "")[:8],
                     )
                 )
-            picked = await self.s._pick_option(
+            picked = await self.s.ui.pick_option(
                 "Rewind Conversation (files are untouched)",
                 turn_opts,
                 allow_filter=True,
@@ -1551,7 +551,7 @@ class SessionErgonomics:
                 if len(user_idx) >= n:
                     self.s.history = self.s.history[: user_idx[-n]]
                 else:
-                    self.s._hydrate_history(kept)
+                    self.s.hydrate_history(kept)
             else:
                 self.s.history = self.s.history[: user_idx[-n]]
         else:
@@ -1567,7 +567,7 @@ class SessionErgonomics:
             dropped = [e for e in branch if e.get("event_id") and e["event_id"] not in kept_ids]
             kept = [e for e in branch if not e.get("event_id") or e["event_id"] in kept_ids]
             self._move_leaf(sid, matches[0], kept[-1].get("ts") if kept else None)
-            self.s._hydrate_history(kept)
+            self.s.hydrate_history(kept)
             while self.s.history and self.s.history[-1].get("role") == "user":
                 self.s.history.pop()
         self.s.store.save_metadata(self.s.meta)
@@ -1575,7 +575,7 @@ class SessionErgonomics:
         msg = f"Rewound to {len(self.s.history)} message(s); the next turn starts a new branch."
         self.s.renderer.render_notice(msg, style="cyan")
         if restore_files and hasattr(self.s, "checkpoints"):
-            target_turn = self.s._checkpoint_index()
+            target_turn = self.s.checkpoint_index()
             restored = await asyncio.to_thread(self.s.checkpoints.restore, target_turn)
             if restored:
                 self.s.renderer.render_notice(
@@ -1652,13 +652,13 @@ class SessionErgonomics:
             if data.get("why"):
                 lines += ["", f"_Why recommended: {data['why']}_"]
             self.s.renderer.render_markdown("\n".join(lines))
-            raw = await self.s._ask(
+            raw = await self.s.ui.ask(
                 "Answer (number, your own words, Enter = recommended, 'done' to stop): ",
                 default="",
             )
             if raw.lower() in ("done", "stop", "q"):
                 break
-            if not raw and not self.s._interactive:
+            if not raw and not self.s.ui.interactive:
                 break
             answer = (
                 options[int(raw) - 1]
@@ -1709,7 +709,7 @@ class SessionErgonomics:
                 f"Check command refused ({verdict.rule_id}): {'; '.join(verdict.reasons)}"
             )
             return None, ""
-        toolkit = self.s._last_toolkit or self.s._make_toolkit()
+        toolkit = self.s.last_toolkit or self.s.make_toolkit()
         out = await toolkit.dispatch(
             "run_command", json.dumps({"command": command, "timeout_seconds": 900})
         )
@@ -1768,7 +768,7 @@ class SessionErgonomics:
                 else f"Goal: {objective}{scope_hint}\nWork until it is done; run the relevant "
                 "tests before you finish."
             )
-            toolkit = self.s._last_toolkit
+            toolkit = self.s.last_toolkit
             files = list(toolkit.files_touched) if toolkit is not None else []
             after = await asyncio.to_thread(_stat_snapshot, self.s.workspace)
             if before is not None and after is not None:
@@ -1861,7 +861,7 @@ class SessionErgonomics:
             title = title or " ".join(explanation.split()[:6])
         where = "the whole workspace" if rel == WORKSPACE_KEY else rel
         self.s.renderer.render_markdown(f"**Lesson for {where}:** {title}\n\n{explanation}")
-        if not await self.s._confirm_yes_no("Save this lesson to .atlas/lessons.json?"):
+        if not await self.s.ui.confirm_yes_no("Save this lesson to .atlas/lessons.json?"):
             self.s.renderer.render_notice("Lesson not saved.")
             return
         try:
@@ -1908,11 +908,11 @@ class SessionErgonomics:
                 "Not a git repository. Files touched this session: " + ", ".join(touched)
             )
             return
-        _, stat = await self._git("diff", "--stat", "HEAD")
+        _, stat_out = await self._git("diff", "--stat", "HEAD")
         _, status = await self._git("status", "--porcelain", "--untracked-files=all")
         untracked = [line[3:] for line in status.splitlines() if line.startswith("??")]
         if "--stat" in args:
-            body = stat.strip() or "(no changes to tracked files)"
+            body = stat_out.strip() or "(no changes to tracked files)"
             if untracked:
                 body += "\nUntracked: " + ", ".join(untracked[:30])
             self.s.renderer.render_markdown(f"```\n{body}\n```")
@@ -1961,7 +961,7 @@ class SessionErgonomics:
         if (
             not atlas_owned
             and os.path.lexists(target)
-            and not await self.s._confirm_yes_no(f"{rel} already exists. Overwrite it?")
+            and not await self.s.ui.confirm_yes_no(f"{rel} already exists. Overwrite it?")
         ):
             self.s.renderer.render_notice("Nothing written.")
             return False
@@ -2093,4 +1093,10 @@ class SessionErgonomics:
             self.s.renderer.render_notice(f"Exported conversation to {rel}.", style="green")
 
 
-__all__ = ["ERGONOMIC_COMMANDS", "OneShotFn", "SessionErgonomics"]
+__all__ = [
+    "ERGONOMIC_COMMANDS",
+    "OneShotFn",
+    "PlanRunState",
+    "PlanWorkflow",
+    "SessionErgonomics",
+]

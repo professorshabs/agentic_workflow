@@ -68,30 +68,6 @@ from atlas.knowledge import (
 from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_local_brain
 from atlas.router import ModelRouter, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
-from atlas.skill_gen import (
-    build_preview as build_preview,
-)
-from atlas.skill_gen import (
-    format_activation_yaml as format_activation_yaml,
-)
-from atlas.skill_gen import (
-    format_preview as format_preview,
-)
-from atlas.skill_gen import (
-    install_skill as install_skill,
-)
-from atlas.skill_gen import (
-    load_skill_gen_config as load_skill_gen_config,
-)
-from atlas.skill_gen import (
-    resolve_source as resolve_source,
-)
-from atlas.skill_gen import (
-    run_skill_gen_pipeline as run_skill_gen_pipeline,
-)
-from atlas.skill_gen import (
-    source_display_path as source_display_path,
-)
 from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
 from atlas.trust import TrustStore
 from atlas.verify import credential_free_env, verify_app
@@ -201,6 +177,7 @@ from .ui_helpers import (
 from .ui_helpers import (
     _guidance_calls as _guidance_calls,
 )
+from .ui_port import SessionTerminalUI, TerminalUI
 from .usage import QuotaWindow, fetch_agy_usage
 
 
@@ -227,8 +204,10 @@ class AtlasInteractiveSession:
         bootstrap_result: BootstrapResult | None = None,
         use_worktree: bool = False,
         supervisor_panel: SupervisorPanel | None = None,
+        ui: TerminalUI | None = None,
     ) -> None:
         self._supervisor_panel = supervisor_panel
+        self.ui: TerminalUI = ui if ui is not None else SessionTerminalUI(self)
         self._real_workspace = workspace.resolve()
         self.workspace = self._real_workspace
         self._worktree_dir: Path | None = None
@@ -425,6 +404,72 @@ class AtlasInteractiveSession:
 
     def folder_trusted(self) -> bool:
         return self.trust.is_trusted(self._real_workspace)
+
+    @property
+    def real_workspace(self) -> Path:
+        """Original folder Atlas was started in (even inside a worktree or sandbox)."""
+        return self._real_workspace
+
+    @property
+    def sandbox(self) -> PlanSandbox | None:
+        return self._sandbox
+
+    @property
+    def worktree_dir(self) -> Path | None:
+        return self._worktree_dir
+
+    @property
+    def working_indicator(self) -> Any:
+        return self._working
+
+    @property
+    def last_toolkit(self) -> WorkspaceToolkit | None:
+        return self._last_toolkit
+
+    @property
+    def empty_folder_offered(self) -> bool:
+        return self._empty_folder_offered
+
+    @empty_folder_offered.setter
+    def empty_folder_offered(self, value: bool) -> None:
+        self._empty_folder_offered = value
+
+    @property
+    def multiline_mode(self) -> bool:
+        return self._multiline_mode
+
+    @multiline_mode.setter
+    def multiline_mode(self, value: bool) -> None:
+        self._multiline_mode = value
+
+    @property
+    def stream_markdown(self) -> bool:
+        return self._stream_markdown
+
+    @stream_markdown.setter
+    def stream_markdown(self, value: bool) -> None:
+        self._stream_markdown = value
+
+    def record_calls(self, calls: list[dict[str, Any]]) -> None:
+        self._record_calls(calls)
+
+    def active_supervisors(self) -> list[str]:
+        return self._active_supervisors()
+
+    async def harness_model_options(self) -> list[PickerOption]:
+        return await self._harness_model_options()
+
+    def make_toolkit(self, *args: Any, **kwargs: Any) -> WorkspaceToolkit:
+        return self._make_toolkit(*args, **kwargs)
+
+    def hydrate_history(self, entries: list[dict[str, Any]]) -> None:
+        self._hydrate_history(entries)
+
+    def checkpoint_index(self) -> int:
+        return self._checkpoint_index()
+
+    def quiet_screen(self) -> Any:
+        return self._quiet_screen()
 
     def _session_policy(self, *, in_build_sandbox: bool = False) -> SessionPolicy:
         extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []

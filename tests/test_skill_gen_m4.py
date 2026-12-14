@@ -488,7 +488,7 @@ async def test_tui_generate_skill_slash_and_nl_preview_and_confirm(
         pipeline_calls.append("called")
         raise AssertionError("pipeline should not run when --dry-run or user declines")
 
-    monkeypatch.setattr("atlas.tui.app.run_skill_gen_pipeline", fake_pipeline)
+    monkeypatch.setattr("atlas.tui.slash_handlers.run_skill_gen_pipeline", fake_pipeline)
 
     # /generate-skill --dry-run prints preview and stops before model calls.
     await sess.handle_slash(

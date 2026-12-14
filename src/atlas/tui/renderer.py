@@ -357,6 +357,11 @@ class TUIRenderer:
             self._pushed_theme = True
         return resolved
 
+    @property
+    def is_plain(self) -> bool:
+        """True when ANSI styling is disabled (NO_COLOR, dumb terminal, or non-TTY)."""
+        return self._is_plain()
+
     def _is_plain(self) -> bool:
         if os.environ.get("NO_COLOR") is not None:
             return True

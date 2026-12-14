@@ -32,12 +32,13 @@ from .base import (
     snapshot_git_status,
 )
 from .process_group import (
-    IdleTimeoutError,
+    CLIRunner,
     cached_binary_version,
     default_pid_registry_path,
     forget_pid,
     resolve_cli_binary,
     run_streaming_lines,
+    run_streaming_or_raise,
     spawn_in_group,
     stop_group,
 )
@@ -537,19 +538,34 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
     provider = "claude_code"
 
-    def _find_binary(self) -> str | None:
-        return resolve_cli_binary("claude", which_fn=shutil.which)
+    def __init__(self, *, runner: CLIRunner | None = None) -> None:
+        self._runner = runner
 
-    async def _version(self, binary: str, env: dict[str, str]) -> str | None:
+    def _find_binary(self) -> str | None:
+        which_fn = self._runner.which if self._runner is not None else shutil.which
+        return resolve_cli_binary("claude", which_fn=which_fn)
+
+    async def _version(self, binary: str, env: dict[str, str] | None = None) -> str | None:
+        run_env = _claude_env() if env is None else env
+
         async def _probe() -> str | None:
             try:
-                rc, out, _ = await _run_cli([binary, "--version"], env=env, timeout_seconds=5.0)
+                if self._runner is not None:
+                    rc, out, _ = await self._runner.run_streaming(
+                        [binary, "--version"], env=run_env, cwd=None, timeout_seconds=5.0
+                    )
+                else:
+                    rc, out, _ = await _run_cli(
+                        [binary, "--version"], env=run_env, timeout_seconds=5.0
+                    )
                 if rc == 0 and out.strip():
                     return out.strip().splitlines()[0]
             except Exception:
                 pass
             return None
 
+        if self._runner is not None:
+            return await _probe()
         return await cached_binary_version(binary, _probe)
 
     async def check_auth(self, auth: str | None = None) -> AuthStatus:
@@ -996,39 +1012,19 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         json.dump({"mcpServers": extra_mcp_servers}, fh)
                     cmd.extend(["--mcp-config", str(cfg_file)])
                 if use_stream:
-                    idle_kw: dict[str, Any] = (
-                        {"idle_timeout_seconds": idle_timeout_seconds}
-                        if idle_timeout_seconds is not None
-                        else {}
+                    rc_i, out_i, err_i = await run_streaming_or_raise(
+                        cmd,
+                        env=run_env,
+                        cwd=cwd.resolve(),
+                        timeout_seconds=timeout_seconds,
+                        idle_timeout_seconds=idle_timeout_seconds,
+                        input_text=turn_input,
+                        paused_seconds=paused,
+                        on_stdout_line=_on_line,
+                        cli_name="Claude Code CLI",
+                        runner=self._runner,
+                        stream_fn=run_streaming_lines,
                     )
-                    # TimeoutError is an OSError: catch the timeouts first, or a turn that ran
-                    # out of time is reported as "Could not start Claude Code CLI:".
-                    try:
-                        rc_i, out_i, err_i = await run_streaming_lines(
-                            cmd,
-                            env=run_env,
-                            cwd=cwd.resolve(),
-                            timeout_seconds=timeout_seconds,
-                            input_text=turn_input,
-                            paused_seconds=paused,
-                            on_stdout_line=_on_line,
-                            **idle_kw,
-                        )
-                    except IdleTimeoutError:
-                        raise HarnessError(
-                            "Claude Code produced no output for "
-                            f"{(idle_timeout_seconds or 0) / 60:.0f} min, so Atlas stopped it "
-                            "(chat.turn_idle_minutes)."
-                        ) from None
-                    except TimeoutError:
-                        raise HarnessError(
-                            f"Claude Code CLI timed out after {timeout_seconds / 60:.0f} min "
-                            "(chat.turn_timeout_minutes)."
-                        ) from None
-                    except OSError as exc:
-                        raise HarnessUnavailableError(
-                            f"Could not start Claude Code CLI: {exc}"
-                        ) from exc
                 else:
                     rc_i, out_i, err_i = await _run_cli(
                         cmd,

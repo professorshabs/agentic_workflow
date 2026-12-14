@@ -27,6 +27,7 @@ from .base import (
     env_credential_source,
 )
 from .claude_code import ClaudeCodeAdapter
+from .dispatcher import HarnessDispatcher
 from .local_openai import LocalOpenAIAdapter
 
 if TYPE_CHECKING:
@@ -353,6 +354,7 @@ __all__ = [
     "ClaudeCodeAdapter",
     "HarnessAdapter",
     "HarnessAuthError",
+    "HarnessDispatcher",
     "HarnessError",
     "HarnessInvocationResult",
     "HarnessUnavailableError",

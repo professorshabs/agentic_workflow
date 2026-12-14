@@ -31,12 +31,13 @@ from .base import (
     snapshot_git_status,
 )
 from .process_group import (
-    IdleTimeoutError,
+    CLIRunner,
     cached_binary_version,
     default_pid_registry_path,
     forget_pid,
     resolve_cli_binary,
     run_streaming_lines,
+    run_streaming_or_raise,
     spawn_in_group,
     stop_group,
 )
@@ -734,21 +735,35 @@ class AntigravityCLIAdapter(HarnessAdapter):
 
     provider = "antigravity"
 
+    def __init__(self, *, runner: CLIRunner | None = None) -> None:
+        self._runner = runner
+
     def _find_binary(self) -> str | None:
-        return resolve_cli_binary("agy", which_fn=shutil.which)
+        which_fn = self._runner.which if self._runner is not None else shutil.which
+        return resolve_cli_binary("agy", which_fn=which_fn)
 
     async def _version(self, binary: str) -> str | None:
         async def _probe() -> str | None:
             try:
-                rc, out, _ = await _run_agy(
-                    [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
-                )
+                if self._runner is not None:
+                    rc, out, _ = await self._runner.run_streaming(
+                        [binary, "--version"],
+                        env=_antigravity_env(),
+                        cwd=None,
+                        timeout_seconds=5.0,
+                    )
+                else:
+                    rc, out, _ = await _run_agy(
+                        [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
+                    )
                 if rc == 0 and out.strip():
                     return out.strip().splitlines()[0]
             except Exception:
                 pass
             return None
 
+        if self._runner is not None:
+            return await _probe()
         return await cached_binary_version(binary, _probe)
 
     async def list_models(
@@ -1062,33 +1077,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
                             seen_event_steps.add(step_idx)
                         on_event(ev)
 
-            idle_kw: dict[str, Any] = (
-                {"idle_timeout_seconds": idle_timeout_seconds}
-                if idle_timeout_seconds is not None
-                else {}
-            )
-            # TimeoutError is an OSError: catch the timeouts before start failures.
-            try:
-                async with agy_concurrency_slot():
-                    rc, out, err = await run_streaming_lines(
-                        args,
-                        env=env,
-                        cwd=cwd.resolve(),
-                        timeout_seconds=timeout_seconds + 15.0,
-                        on_stdout_line=_on_agy_line,
-                        **idle_kw,
-                    )
-            except IdleTimeoutError:
-                raise HarnessError(
-                    f"Antigravity CLI produced no output for {(idle_timeout_seconds or 0) / 60:.0f}"
-                    " min, so Atlas stopped it (chat.turn_idle_minutes)."
-                ) from None
-            except TimeoutError:
-                raise HarnessError(
-                    f"Antigravity CLI timed out after {timeout_seconds + 15.0:.0f}s."
-                ) from None
-            except OSError as exc:
-                raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
+            async with agy_concurrency_slot():
+                rc, out, err = await run_streaming_or_raise(
+                    args,
+                    env=env,
+                    cwd=cwd.resolve(),
+                    timeout_seconds=timeout_seconds,
+                    total_timeout_seconds=timeout_seconds + 15.0,
+                    idle_timeout_seconds=idle_timeout_seconds,
+                    on_stdout_line=_on_agy_line,
+                    cli_name="Antigravity CLI",
+                    runner=self._runner,
+                    stream_fn=run_streaming_lines,
+                )
         else:
             rc, out, err = await _run_agy(
                 args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()

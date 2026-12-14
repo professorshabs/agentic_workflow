@@ -10,9 +10,7 @@ Two kinds of supervision live here:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-import os
 import random
 import re
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
@@ -26,6 +24,7 @@ from atlas.engine.delegation import FilteredRollout
 from atlas.harnesses import (
     AntigravityCLIAdapter,
     ClaudeCodeAdapter,
+    HarnessDispatcher,
     HarnessInvocationResult,
 )
 from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
@@ -259,8 +258,6 @@ async def run_supervisors_structured(
     it changes is reported. A reply that is not valid `output_model` JSON counts as a failure
     (its reason goes in `notices`)."""
     resolved_ws = workspace.resolve()
-    claude = claude_adapter or ClaudeCodeAdapter()
-    agy = agy_adapter or AntigravityCLIAdapter()
     schema = output_model.model_json_schema()
     run: StructuredRun[ModelT] = StructuredRun()
 
@@ -278,39 +275,25 @@ async def run_supervisors_structured(
     if not selected:
         return run
 
+    dispatcher = HarnessDispatcher(claude=claude_adapter, agy=agy_adapter)
+
     has_agy = any(harness == "agy" for harness, _, _ in selected)
     before_hashes = (
         snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
     )
 
-    async def _ask_claude(sup_name: str, model_id: str) -> StructuredReply[ModelT]:
-        res = await claude.run_structured(
+    async def _ask_one(harness: str, sup_name: str, model_id: str) -> StructuredReply[ModelT]:
+        res = await dispatcher.run_structured(
+            harness,
+            model_id,
             role="chat_supervisor",
-            model=model_id,
             system=system,
             user=user_prompt,
             json_schema=schema,
+            cwd=resolved_ws,
             timeout_seconds=timeout_seconds,
-            auth="subscription",
+            read_only_tools=True,
             max_budget_usd=max_budget_usd,
-            tools=["Read", "Grep", "Glob"],
-            cwd=resolved_ws,
-        )
-        data = output_model.model_validate(extract_json_object(res.text))
-        return StructuredReply(
-            name=sup_name, model=res.used_model, harness=res.harness, data=data, usage=res
-        )
-
-    async def _ask_agy(sup_name: str, model_id: str) -> StructuredReply[ModelT]:
-        res = await agy.run_structured(
-            role="chat_supervisor",
-            model=model_id,
-            system=system,
-            user=user_prompt,
-            json_schema=schema,
-            timeout_seconds=timeout_seconds,
-            cwd=resolved_ws,
-            mode="plan",
         )
         data = output_model.model_validate(extract_json_object(res.text))
         return StructuredReply(
@@ -318,9 +301,7 @@ async def run_supervisors_structured(
         )
 
     coros: list[Coroutine[Any, Any, StructuredReply[ModelT]]] = [
-        _ask_claude(sup_name, model_id)
-        if harness == "claude_code"
-        else _ask_agy(sup_name, model_id)
+        _ask_one(harness, sup_name, model_id)
         for harness, model_id, sup_name in selected
     ]
     raw_results = await asyncio.gather(*coros, return_exceptions=True)
@@ -373,11 +354,7 @@ async def run_supervisors_structured(
                     else {}
                 )
                 try:
-                    fb_reply = (
-                        await _ask_claude(fb_name, fb_model_id)
-                        if fb_harness == "claude_code"
-                        else await _ask_agy(fb_name, fb_model_id)
-                    )
+                    fb_reply = await _ask_one(fb_harness, fb_name, fb_model_id)
                 except BaseException as fb_exc:
                     run.notices.append(
                         f"Fallback supervisor '{fb_name}' for '{name}' unavailable: "
@@ -862,6 +839,8 @@ async def review_answer_parallel(
         snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
     )
 
+    dispatcher = HarnessDispatcher(claude=claude_adapter, agy=agy_adapter)
+
     async def _review_with_access(
         harness: str, model_id: str, name: str
     ) -> HarnessInvocationResult:
@@ -875,75 +854,41 @@ async def review_answer_parallel(
             "added_folders": {str(real): str(copy) for real, copy in copies.extras},
         }
         prompt = json.dumps(full_brief, indent=2)
-        if harness == "claude_code":
-            approver = (
-                approver_factory(work, name) if approver_factory is not None else _deny_all
-            )
-            res = await claude.run_review_task(
-                role="chat_supervisor",
-                model=model_id,
-                system=_REVIEWER_SYSTEM_FULL,
-                user=prompt,
-                json_schema=schema,
-                cwd=work,
-                approver=approver,
-                add_dirs=copies.add_dirs,
-                timeout_seconds=max(timeout_seconds, 600.0),
-                auth="subscription",
-                max_budget_usd=2.00,
-            )
-        else:
-            settings_path: Path | None = None
-            if agy_settings:
-                settings_path = copies.root / "agy-settings.json"
-                fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(agy_settings, fh)
-            res = await agy.run_structured(
-                role="chat_supervisor",
-                model=model_id,
-                system=_REVIEWER_SYSTEM_FULL,
-                user=prompt,
-                json_schema=schema,
-                timeout_seconds=max(timeout_seconds, 600.0),
-                cwd=work,
-                mode="accept-edits",
-                add_dirs=copies.add_dirs or None,
-                settings_path=settings_path,
-                allow_changes=True,
-            )
-            if settings_path is not None:
-                with contextlib.suppress(OSError):
-                    settings_path.unlink()
+        res = await dispatcher.run_review_task(
+            harness,
+            model_id,
+            role="chat_supervisor",
+            system=_REVIEWER_SYSTEM_FULL,
+            user=prompt,
+            json_schema=schema,
+            cwd=work,
+            approver_factory=(
+                (lambda: approver_factory(work, name)) if approver_factory is not None else None
+            ),
+            add_dirs=copies.add_dirs,
+            agy_settings=agy_settings,
+            settings_dir=copies.root,
+            timeout_seconds=max(timeout_seconds, 600.0),
+            max_budget_usd=2.00,
+        )
         edit.changes = await asyncio.to_thread(copies.changes)
         return res
 
     async def _review(harness: str, model_id: str, name: str) -> ReviewerReport:
         if full:
             res = await _review_with_access(harness, model_id, name)
-        elif harness == "claude_code":
-            res = await claude.run_structured(
-                role="chat_supervisor",
-                model=model_id,
-                system=_REVIEWER_SYSTEM,
-                user=user_prompt,
-                json_schema=schema,
-                timeout_seconds=timeout_seconds,
-                auth="subscription",
-                max_budget_usd=1.00,
-                tools=["Read", "Grep", "Glob"],
-                cwd=resolved_ws,
-            )
         else:
-            res = await agy.run_structured(
+            res = await dispatcher.run_structured(
+                harness,
+                model_id,
                 role="chat_supervisor",
-                model=model_id,
                 system=_REVIEWER_SYSTEM,
                 user=user_prompt,
                 json_schema=schema,
-                timeout_seconds=timeout_seconds,
                 cwd=resolved_ws,
-                mode="plan",
+                timeout_seconds=timeout_seconds,
+                read_only_tools=True,
+                max_budget_usd=1.00,
             )
         review = AnswerReview.model_validate(extract_json_object(res.text))
         return ReviewerReport(

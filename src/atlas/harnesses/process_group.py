@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 try:
     import fcntl as _fcntl
@@ -530,3 +530,194 @@ def check_version_floor(provider: str, version: str | None) -> str | None:
         f"{provider} {cur_str} is below recommended minimum {floor_str}; "
         "consider upgrading for full compatibility."
     )
+
+
+class CLIRunner(Protocol):
+    """Port for CLI binary lookup and process execution (real subprocess vs mock test adapter)."""
+
+    def which(self, binary: str) -> str | None: ...
+
+    async def run_streaming(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path | None,
+        timeout_seconds: float,
+        idle_timeout_seconds: float | None = None,
+        input_text: str | None = None,
+        paused_seconds: Callable[[], float] | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]: ...
+
+
+class SubprocessCLIRunner:
+    """Production `CLIRunner` adapter backed by `shutil.which` and `run_streaming_lines`."""
+
+    def which(self, binary: str) -> str | None:
+        return shutil.which(binary)
+
+    async def run_streaming(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path | None,
+        timeout_seconds: float,
+        idle_timeout_seconds: float | None = None,
+        input_text: str | None = None,
+        paused_seconds: Callable[[], float] | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        idle_kw: dict[str, Any] = (
+            {"idle_timeout_seconds": idle_timeout_seconds}
+            if idle_timeout_seconds is not None
+            else {}
+        )
+        return await run_streaming_lines(
+            args,
+            env=env,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            input_text=input_text,
+            paused_seconds=paused_seconds,
+            on_stdout_line=on_stdout_line,
+            **idle_kw,
+        )
+
+
+class MockCLIRunner:
+    """In-memory `CLIRunner` adapter for offline tests without patching private adapter methods."""
+
+    def __init__(
+        self,
+        *,
+        binaries: dict[str, str] | None = None,
+        responses: list[tuple[int, str, str] | BaseException] | None = None,
+    ) -> None:
+        self.binaries: dict[str, str] = dict(binaries or {})
+        self._responses: list[tuple[int, str, str] | BaseException] = list(responses or [])
+        self.calls: list[dict[str, Any]] = []
+
+    def which(self, binary: str) -> str | None:
+        return self.binaries.get(binary)
+
+    async def run_streaming(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path | None,
+        timeout_seconds: float,
+        idle_timeout_seconds: float | None = None,
+        input_text: str | None = None,
+        paused_seconds: Callable[[], float] | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        self.calls.append(
+            {
+                "args": list(args),
+                "cwd": cwd,
+                "timeout_seconds": timeout_seconds,
+                "idle_timeout_seconds": idle_timeout_seconds,
+                "input_text": input_text,
+            }
+        )
+        if not self._responses:
+            return 0, "", ""
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        rc, out, err = nxt
+        if on_stdout_line is not None and out:
+            for line in out.splitlines():
+                on_stdout_line(line)
+        return rc, out, err
+
+
+async def run_streaming_or_raise(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path | None,
+    timeout_seconds: float,
+    cli_name: str,
+    idle_timeout_seconds: float | None = None,
+    input_text: str | None = None,
+    paused_seconds: Callable[[], float] | None = None,
+    on_stdout_line: Callable[[str], None] | None = None,
+    runner: CLIRunner | None = None,
+    total_timeout_seconds: float | None = None,
+    stream_fn: Callable[..., Any] | None = None,
+) -> tuple[int, str, str]:
+    """Run a streaming CLI command and translate idle/total timeouts and OSErrors consistently."""
+    from .base import HarnessError, HarnessUnavailableError
+
+    effective_total = (
+        timeout_seconds if total_timeout_seconds is None else total_timeout_seconds
+    )
+    idle_kw: dict[str, Any] = (
+        {"idle_timeout_seconds": idle_timeout_seconds}
+        if idle_timeout_seconds is not None
+        else {}
+    )
+    # TimeoutError is an OSError: catch timeouts before start failures.
+    try:
+        if runner is not None:
+            return await runner.run_streaming(
+                args,
+                env=env,
+                cwd=cwd,
+                timeout_seconds=effective_total,
+                idle_timeout_seconds=idle_timeout_seconds,
+                input_text=input_text,
+                paused_seconds=paused_seconds,
+                on_stdout_line=on_stdout_line,
+            )
+        fn = stream_fn or run_streaming_lines
+        return await fn(
+            args,
+            env=env,
+            cwd=cwd,
+            timeout_seconds=effective_total,
+            input_text=input_text,
+            paused_seconds=paused_seconds,
+            on_stdout_line=on_stdout_line,
+            **idle_kw,
+        )
+    except IdleTimeoutError:
+        raise HarnessError(
+            f"{cli_name} produced no output for {(idle_timeout_seconds or 0) / 60:.0f} min, "
+            "so Atlas stopped it (chat.turn_idle_minutes)."
+        ) from None
+    except TimeoutError:
+        raise HarnessError(
+            f"{cli_name} timed out after {timeout_seconds / 60:.0f} min "
+            "(chat.turn_timeout_minutes)."
+        ) from None
+    except OSError as exc:
+        raise HarnessUnavailableError(f"Could not start {cli_name}: {exc}") from exc
+
+
+@contextlib.contextmanager
+def write_temp_json_settings(
+    payload: dict[str, Any],
+    *,
+    directory: Path | None = None,
+    prefix: str = "atlas-agy-",
+) -> Iterator[Path]:
+    """Write a private `0o600` JSON settings file and always remove it on context exit."""
+    import tempfile
+
+    parent = directory.resolve() if directory is not None else Path(tempfile.gettempdir())
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, raw_path = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(parent))
+    path = Path(raw_path)
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()

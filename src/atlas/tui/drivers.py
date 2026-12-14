@@ -59,7 +59,7 @@ from atlas.harnesses import (
 )
 from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.harnesses.local_openai import make_local_summarizer, run_openai_tool_loop
-from atlas.harnesses.process_group import _pid_is_alive
+from atlas.harnesses.process_group import _pid_is_alive, write_temp_json_settings
 from atlas.isolated_workspace import IsolatedWorkspace, workspace_hashes
 from atlas.local_models import LocalModelCandidate
 from atlas.router import ModelRouter
@@ -1001,7 +1001,6 @@ class HarnessChatDriver:
         )
         extra_dir_kw: dict[str, Any] = {}
         dirs_root = resolved_session_ws.parent / f"{resolved_session_ws.name}-dirs"
-        agy_settings_file = resolved_session_ws.parent / f"{resolved_session_ws.name}-agy.json"
         agy_skipped: list[str] = []
         added = [Path(d).expanduser().resolve() for d in extra_dirs]
         for real in [resolved_ws, *added]:
@@ -1185,33 +1184,36 @@ class HarnessChatDriver:
                     next_sid = getattr(acp_adapter, "last_session_id", None) or harness_session_id
                 else:
                     mode = agy_mode
-                    settings_kw: dict[str, Any] = {}
-                    if agy_settings:
-                        fd = os.open(
-                            agy_settings_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-                        )
-                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                            json.dump(agy_settings, fh)
-                        settings_kw["settings_path"] = agy_settings_file
                     agy_event_kw: dict[str, Any] = (
                         {"on_event": on_event} if on_event is not None else {}
                     )
-                    text, next_sid, inv = await self.agy.run_chat_turn(
-                        model=self.model,
-                        prompt_text=effective_prompt,
-                        cwd=work_ws,
-                        conversation_id=harness_session_id,
-                        timeout_seconds=turn_limit,
-                        idle_timeout_seconds=idle_limit,
-                        mode=mode,
-                        sandbox=True,
-                        stream_json=(on_text_delta is not None or on_event is not None),
-                        skipped=agy_skipped,
-                        on_text_delta=on_text_delta,
-                        **agy_event_kw,
-                        **settings_kw,
-                        **extra_dir_kw,
-                    )
+                    with contextlib.ExitStack() as agy_stack:
+                        settings_kw: dict[str, Any] = {}
+                        if agy_settings:
+                            settings_path = agy_stack.enter_context(
+                                write_temp_json_settings(
+                                    agy_settings,
+                                    directory=resolved_session_ws.parent,
+                                    prefix=f"{resolved_session_ws.name}-agy-",
+                                )
+                            )
+                            settings_kw["settings_path"] = settings_path
+                        text, next_sid, inv = await self.agy.run_chat_turn(
+                            model=self.model,
+                            prompt_text=effective_prompt,
+                            cwd=work_ws,
+                            conversation_id=harness_session_id,
+                            timeout_seconds=turn_limit,
+                            idle_timeout_seconds=idle_limit,
+                            mode=mode,
+                            sandbox=True,
+                            stream_json=(on_text_delta is not None or on_event is not None),
+                            skipped=agy_skipped,
+                            on_text_delta=on_text_delta,
+                            **agy_event_kw,
+                            **settings_kw,
+                            **extra_dir_kw,
+                        )
 
             except asyncio.CancelledError:
                 # Esc: keep what was done so far, as edits made before an interrupt are kept
@@ -1309,8 +1311,6 @@ class HarnessChatDriver:
             # The copy only lives for the turn: nothing of it stays on disk afterwards.
             if isolated is not None:
                 isolated.cleanup()
-            with contextlib.suppress(OSError):
-                agy_settings_file.unlink()
             with contextlib.suppress(OSError):
                 turn_marker.unlink()
 

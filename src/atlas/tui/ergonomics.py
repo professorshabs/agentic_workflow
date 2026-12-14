@@ -57,7 +57,12 @@ from atlas.engine.edit import atomic_write_text
 from atlas.engine.goal import GoalController
 from atlas.engine.policy import PolicyRailSecurityAnalyzer, is_sensitive_relative_path
 from atlas.engine.truncate import parse_command_exit_code, unwrap_untrusted_tool_result
-from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter, HarnessError
+from atlas.harnesses import (
+    AntigravityCLIAdapter,
+    ClaudeCodeAdapter,
+    HarnessDispatcher,
+    HarnessError,
+)
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.knowledge import (
     embed_query_gemini,
@@ -564,24 +569,16 @@ class SessionErgonomics:
         provider, model, _ = (
             resolved if resolved is not None else ("claude_code", "sonnet", "sonnet")
         )
-        if provider == "agy":
-            adapter = self._agy or AntigravityCLIAdapter()
-            res = await adapter.run_structured(
-                role="chat_side",
-                model=model,
-                system=system,
-                user=transcript,
-                timeout_seconds=180.0,
-            )
-        else:
-            claude = self._claude or ClaudeCodeAdapter()
-            res = await claude.run_structured(
-                role="chat_side",
-                model=model,
-                system=system,
-                user=transcript,
-                timeout_seconds=180.0,
-            )
+        dispatcher = HarnessDispatcher(claude=self._claude, agy=self._agy)
+        res = await dispatcher.run_structured(
+            provider,
+            model,
+            role="chat_side",
+            system=system,
+            user=transcript,
+            timeout_seconds=180.0,
+            read_only_tools=False,
+        )
         self.s._record_calls(
             [invocation_to_call_dict("chat_side", res, self.s.router.pricing())]
         )

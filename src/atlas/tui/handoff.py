@@ -11,6 +11,7 @@ from pydantic import Field
 from atlas.harnesses import (
     AntigravityCLIAdapter,
     ClaudeCodeAdapter,
+    HarnessDispatcher,
     HarnessInvocationResult,
 )
 from atlas.isolated_workspace import (
@@ -77,8 +78,7 @@ async def run_scratch_handoff(
 
     resolved_ws = workspace.resolve()
     order = list(handoff_order or ["sonnet", "neon-medium"])
-    claude = claude_adapter or ClaudeCodeAdapter()
-    agy = agy_adapter or AntigravityCLIAdapter()
+    dispatcher = HarnessDispatcher(claude=claude_adapter, agy=agy_adapter)
     notices: list[str] = []
 
     isolated = IsolatedWorkspace.create(
@@ -102,26 +102,16 @@ async def run_scratch_handoff(
                 continue
             provider, model_id, _ = spec
             try:
-                if provider == "claude_code":
-                    build_res, inv = await claude.run_workspace_task(
-                        role="builder",
-                        model=model_id,
-                        prompt_text=prompt_text,
-                        app_dir=isolated.project_copy,
-                        timeout_seconds=timeout_seconds,
-                        sandbox=True,
-                        auth="subscription",
-                        max_budget_usd=3.00,
-                    )
-                else:
-                    build_res, inv = await agy.run_workspace_task(
-                        role="builder",
-                        model=model_id,
-                        prompt_text=prompt_text,
-                        app_dir=isolated.project_copy,
-                        timeout_seconds=timeout_seconds,
-                        sandbox=True,
-                    )
+                build_res, inv = await dispatcher.run_workspace_task(
+                    provider,
+                    model_id,
+                    role="builder",
+                    prompt_text=prompt_text,
+                    app_dir=isolated.project_copy,
+                    timeout_seconds=timeout_seconds,
+                    sandbox=True,
+                    max_budget_usd=3.00,
+                )
                 invocation = inv
                 summary = build_res.summary
                 used_harness = inv.harness

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from atlas.engine.policy import _SENSITIVE_ABSOLUTE, _SENSITIVE_SUBPATHS
+from atlas.engine.policy import is_protected_system_path
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.skills import discover_skills
 
@@ -75,25 +75,7 @@ class ResolveResult:
 
 def is_protected_path(path: Path) -> bool:
     """Return True if `path` (or its resolved target) sits under a policy-protected location."""
-    home = Path.home().resolve()
-    candidates: list[Path] = [path.expanduser()]
-    try:
-        candidates.append(path.expanduser().resolve())
-    except OSError:
-        pass
-
-    for candidate in candidates:
-        posix = candidate.as_posix()
-        for abs_path in _SENSITIVE_ABSOLUTE:
-            if posix == abs_path or posix.startswith(abs_path + "/"):
-                return True
-        for sub in _SENSITIVE_SUBPATHS:
-            protected = (home / sub).resolve()
-            if candidate == protected or protected in candidate.parents:
-                return True
-            if f"/{sub}/" in posix or posix.endswith(f"/{sub}"):
-                return True
-    return False
+    return is_protected_system_path(path, match_subpath_anywhere=True)
 
 
 def _is_within_root(target: Path, root: Path) -> bool:

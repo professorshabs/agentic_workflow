@@ -468,10 +468,13 @@ class AtlasInteractiveSession:
     def quiet_screen(self) -> Any:
         return self._quiet_screen()
 
-    def _session_policy(self, *, in_build_sandbox: bool = False) -> SessionPolicy:
+    def _session_policy(
+        self, *, in_build_sandbox: bool = False, use_meta_permissions: bool = False
+    ) -> SessionPolicy:
         extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []
+        mode = self.meta.permissions if use_meta_permissions else self.effective_permissions()
         return SessionPolicy(
-            permission_mode=self.effective_permissions(),  # type: ignore[arg-type]
+            permission_mode=mode,  # type: ignore[arg-type]
             allowed_commands=list(self.meta.allowed_commands),
             auto_run_commands=self.meta.auto_run_commands or in_build_sandbox,
             allow_web=self.meta.allow_web,
@@ -482,7 +485,7 @@ class AtlasInteractiveSession:
     def _apply_policy_choice(
         self, action: str, choice: str, *, session_keys: list[str] | None = None
     ) -> str:
-        policy = self._session_policy()
+        policy = self._session_policy(use_meta_permissions=True)
         decision, changed = policy.record_approval_choice(
             action, choice, session_keys=session_keys
         )

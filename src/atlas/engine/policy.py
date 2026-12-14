@@ -75,11 +75,13 @@ _INTERPRETERS = frozenset(
 )
 _NETWORK = frozenset({"curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "telnet",
                       "ftp"})
-_SENSITIVE_SUBPATHS = (
+SENSITIVE_HOME_SUBPATHS: tuple[str, ...] = (
     ".ssh", ".aws", ".gnupg", ".claude", ".codex", ".atlas", ".config/gcloud", ".kube",
     ".docker/config.json", ".netrc", "Library/Keychains", "Documents/brain/personal",
 )
-_SENSITIVE_ABSOLUTE = ("/etc/shadow", "/etc/sudoers", "/etc/master.passwd")
+SENSITIVE_ABSOLUTE_PATHS: tuple[str, ...] = ("/etc/shadow", "/etc/sudoers", "/etc/master.passwd")
+_SENSITIVE_SUBPATHS = SENSITIVE_HOME_SUBPATHS
+_SENSITIVE_ABSOLUTE = SENSITIVE_ABSOLUTE_PATHS
 
 # Single source of truth for workspace-relative sensitive/credential paths, shared by
 # isolated workspace copies, tool guards, `/goal` scope checks, and Claude `--disallowedTools`.
@@ -126,29 +128,18 @@ SENSITIVE_FILE_SUFFIXES = (
     ".token",
 )
 
-# Claude Code permission rules for a trusted folder: its `Read` doesn't ask, and isolated
-# copies elsewhere leave these files out via `is_sensitive_relative_path`.
-CLAUDE_SENSITIVE_READ_RULES: tuple[str, ...] = (
-    "Read(**/.env)",
-    "Read(**/.env.*)",
-    "Read(**/.envrc)",
-    "Read(**/.netrc)",
-    "Read(**/.npmrc)",
-    "Read(**/.pypirc)",
-    "Read(**/*.pem)",
-    "Read(**/*.key)",
-    "Read(**/*.p12)",
-    "Read(**/*.pfx)",
-    "Read(**/*.tfstate)",
-    "Read(**/*.token)",
-    "Read(**/id_rsa)",
-    "Read(**/id_ed25519)",
-    "Read(**/credentials.json)",
-    "Read(**/secrets.json)",
-    "Read(**/.aws/**)",
-    "Read(**/.ssh/**)",
-    "Read(**/secrets/**)",
-)
+def _build_claude_sensitive_read_rules() -> tuple[str, ...]:
+    """Derive Claude Code `--disallowedTools` Read rules from the single sensitive-path sets."""
+    rules: list[str] = ["Read(**/.env.*)"]
+    rules.extend(f"Read(**/{name})" for name in sorted(SENSITIVE_FILE_NAMES))
+    rules.extend(f"Read(**/*{suffix})" for suffix in sorted(SENSITIVE_FILE_SUFFIXES))
+    rules.extend(f"Read(**/{dirname}/**)" for dirname in sorted(SENSITIVE_DIR_NAMES))
+    return tuple(dict.fromkeys(rules))
+
+
+# Claude Code permission rules for a trusted folder: derived directly from the single
+# source of truth above so `is_sensitive_relative_path` and `--disallowedTools` never drift.
+CLAUDE_SENSITIVE_READ_RULES: tuple[str, ...] = _build_claude_sensitive_read_rules()
 
 
 def is_sensitive_relative_path(rel: Path | str) -> bool:
@@ -290,8 +281,21 @@ def _expand_home(raw: str, home: Path) -> str:
     return text.replace("${HOME}", home_s).replace("$HOME", home_s)
 
 
-def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -> bool:
-    text = _expand_home(raw, home)
+def is_protected_system_path(
+    raw: str | Path,
+    *,
+    home: Path | None = None,
+    workspace_root: Path | None = None,
+    match_subpath_anywhere: bool = False,
+) -> bool:
+    """True when `raw` (or its resolved target) points to a protected system or home path.
+
+    Shared by `PolicyRailSecurityAnalyzer` and `skill_gen.resolve.is_protected_path`.
+    When `match_subpath_anywhere=True`, paths containing `/<sub>/` or ending with `/<sub>`
+    anywhere are also flagged (used by source-library resolution outside `$HOME`).
+    """
+    resolved_home_arg = (home or Path.home()).expanduser()
+    text = _expand_home(str(raw), resolved_home_arg)
     if not text:
         return False
     candidates: list[str] = []
@@ -307,9 +311,9 @@ def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -
             candidates.append(str(p.resolve()))
         except OSError:
             pass
-    homes = [str(home).rstrip("/")]
+    homes = [str(resolved_home_arg).rstrip("/")]
     try:
-        resolved_home = str(home.resolve()).rstrip("/")
+        resolved_home = str(resolved_home_arg.resolve()).rstrip("/")
         if resolved_home not in homes:
             homes.append(resolved_home)
     except OSError:
@@ -328,13 +332,18 @@ def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -
         return path == root or path.startswith(root.rstrip("/") + "/")
 
     for cand in candidates:
-        if any(inside(cand, p) for p in _SENSITIVE_ABSOLUTE):
+        if any(inside(cand, p) for p in SENSITIVE_ABSOLUTE_PATHS):
             return True
         in_workspace = any(inside(cand, ws) for ws in workspaces)
+        posix = cand.replace("\\", "/")
         for home_s in homes:
-            for sub in _SENSITIVE_SUBPATHS:
+            for sub in SENSITIVE_HOME_SUBPATHS:
                 target = os.path.normpath(f"{home_s}/{sub}")
-                if not inside(cand, target):
+                matched = inside(cand, target) or (
+                    match_subpath_anywhere
+                    and (f"/{sub}/" in posix or posix.endswith(f"/{sub}"))
+                )
+                if not matched:
                     continue
                 # Claude Code's copy of the folder and session worktrees live under
                 # ~/.atlas/sessions/: inside such a workspace, paths (and bare words such as
@@ -343,6 +352,21 @@ def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -
                     continue
                 return True
     return False
+
+
+def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -> bool:
+    return is_protected_system_path(raw, home=home, workspace_root=workspace_root)
+
+
+def _workspace_relative_for_check(raw: str, workspace_root: Path, home: Path) -> Path:
+    text = _expand_home(raw, home)
+    cand = Path(text)
+    if cand.is_absolute():
+        try:
+            return cand.resolve().relative_to(workspace_root.resolve())
+        except (OSError, ValueError):
+            return Path(cand.name)
+    return cand
 
 
 def _outside(raw: str, workspace_root: Path, home: Path) -> bool:
@@ -403,7 +427,9 @@ class PolicyRailSecurityAnalyzer:
                     risk=SecurityRisk.HIGH, hard_deny=True, rule_id="path-escape",
                     reasons=[f"writes outside the workspace: {path}"],
                 )
-            if Path(path).name in (".env", "id_rsa", "id_ed25519", "credentials.json"):
+            if path and is_sensitive_relative_path(
+                _workspace_relative_for_check(path, workspace_root, self.home)
+            ):
                 return PolicyAssessment(
                     risk=SecurityRisk.HIGH, rule_id="secret-file",
                     reasons=[f"writes a secrets file: {path}"],
@@ -1126,9 +1152,11 @@ __all__ = [
     "HARNESS_EDIT_TOOLS",
     "READ_ONLY_TOOLS",
     "SAFE_ENV_EXAMPLE_NAMES",
+    "SENSITIVE_ABSOLUTE_PATHS",
     "SENSITIVE_DIR_NAMES",
     "SENSITIVE_FILE_NAMES",
     "SENSITIVE_FILE_SUFFIXES",
+    "SENSITIVE_HOME_SUBPATHS",
     "ApprovalTarget",
     "ClaudeTurnPolicy",
     "ConfirmationPolicy",
@@ -1141,6 +1169,7 @@ __all__ = [
     "SecurityRisk",
     "SessionPolicy",
     "agy_permission_settings",
+    "is_protected_system_path",
     "is_sensitive_relative_path",
     "make_harness_approver",
     "session_allows_command",

@@ -118,7 +118,7 @@ flowchart TD
 
 Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgrades.md)):
 - unique-match edits, workspace file/search/command primitives, and file history (`edit.py`, `workspace_tools.py`);
-- `SessionPolicy`, sensitive-path checks (`is_sensitive_relative_path`, `CLAUDE_SENSITIVE_READ_RULES`, and `PolicyRailSecurityAnalyzer._is_sensitive`), harness permission projections, policy rail, macOS Seatbelt sandbox, and hooks (`policy.py`, `sandbox.py`);
+- `SessionPolicy`, unified sensitive-path truth (`is_sensitive_relative_path`, auto-generated `CLAUDE_SENSITIVE_READ_RULES` covering `.env*`, `.npmrc`, `.pypirc`, `*.pem`/`*.key`/`*.tfstate`/`*.token`/etc., `.aws/**`, `.ssh/**`, `secrets/**`, `certs/**`, plus `is_protected_system_path`), harness permission projections, policy rail, macOS Seatbelt sandbox, and hooks (`policy.py`, `sandbox.py`);
 - secret masking (`secrets.py`);
 - stuck detection and auto-condensing (`condenser.py`, `view.py`);
 - truncation (`truncate.py`);

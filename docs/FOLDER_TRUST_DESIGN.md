@@ -22,8 +22,12 @@ shows the folder in its status line (`items = ["cwd", "model", "context"]`).
     and each command is an approval card (Atlas's approval tool now answers `Edit`, `MultiEdit`
     and `Write` with a diff preview; "auto" switches the session to `auto-edit`). `read-only`:
     read tools only. Session command approvals, web access and `/add-dir` folders (passed as
-    they are) apply as before. Reading credential files (`.env`, `*.pem`, keys …) is denied
-    with `--disallowedTools` rules, since Claude's `Read` doesn't ask.
+    they are) apply as before. Reading credential/secret files (`.env`, `.env.*`, `.envrc`,
+    `.netrc`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.tfstate`, `*.token`,
+    SSH keys, `credentials.json`, `secrets.json`, and folders `.aws/**`, `.ssh/**`, `secrets/**`,
+    `certs/**`, `certificates/**`, `credentials/**`, `private/**`) is denied with
+    `--disallowedTools` rules derived automatically from `atlas.engine.policy`'s single
+    sensitive-path definition (`CLAUDE_SENSITIVE_READ_RULES`), since Claude's `Read` doesn't ask.
   - agy: works in the folder in `auto-edit` (its `--settings` rules carry the session's command
     approvals). In `ask` and `read-only` it keeps the copy, because headless agy can't ask before
     an edit and its plan mode isn't enforced.

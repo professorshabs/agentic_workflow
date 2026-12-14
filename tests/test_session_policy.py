@@ -164,3 +164,84 @@ def test_session_policy_claude_and_agy_projections() -> None:
     for prefix in AGY_HIGH_RISK_PREFIXES:
         assert f"command({prefix})" in settings["permissions"]["deny"]
     assert "ls" in AGY_READ_ONLY_COMMANDS
+
+
+def test_claude_sensitive_read_rules_cover_all_single_truth_entries() -> None:
+    from atlas.engine.policy import (
+        SENSITIVE_DIR_NAMES,
+        SENSITIVE_FILE_NAMES,
+        SENSITIVE_FILE_SUFFIXES,
+        is_protected_system_path,
+    )
+
+    rules = set(CLAUDE_SENSITIVE_READ_RULES)
+    assert "Read(**/.env.*)" in rules
+    for name in SENSITIVE_FILE_NAMES:
+        assert f"Read(**/{name})" in rules
+    for suffix in SENSITIVE_FILE_SUFFIXES:
+        assert f"Read(**/*{suffix})" in rules
+    for dirname in SENSITIVE_DIR_NAMES:
+        assert f"Read(**/{dirname}/**)" in rules
+
+    home = Path("/Users/alice")
+    assert is_protected_system_path("/etc/shadow", home=home) is True
+    assert is_protected_system_path("~/.ssh/id_rsa", home=home) is True
+    assert is_protected_system_path(
+        "/tmp/fixture/Documents/brain/personal/note.md",
+        home=home,
+        match_subpath_anywhere=True,
+    ) is True
+    assert is_protected_system_path("src/app.py", home=home, workspace_root=Path("/work")) is False
+
+
+def test_policy_rail_flags_all_workspace_sensitive_writes_and_keeps_examples_safe(
+    tmp_path: Path,
+) -> None:
+    from atlas.engine.policy import PolicyRailSecurityAnalyzer
+
+    rail = PolicyRailSecurityAnalyzer(home=Path("/Users/alice"))
+    for rel in (".env", ".env.local", ".npmrc", "secrets/api.key", "infra/prod.tfstate"):
+        verdict = rail.analyze("write_file", {"path": rel}, workspace_root=tmp_path)
+        assert verdict.risk is SecurityRisk.HIGH and not verdict.hard_deny
+        assert verdict.rule_id == "secret-file"
+
+    example = rail.analyze("write_file", {"path": ".env.example"}, workspace_root=tmp_path)
+    assert example.risk is SecurityRisk.LOW and not example.hard_deny
+
+
+def test_apply_policy_choice_persists_auto_edit_even_inside_plan_sandbox(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    from atlas.router import ModelRouter
+    from atlas.tui.app import AtlasInteractiveSession
+    from atlas.tui.branding import BrandIdentity
+    from atlas.tui.renderer import TUIRenderer
+    from atlas.tui.session import SessionStore
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=ws, driver="sonnet", permissions="ask")
+    sess = AtlasInteractiveSession(
+        workspace=ws,
+        router=ModelRouter(cfg),
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), Console(record=True)),
+    )
+    sess.enter_plan_sandbox("pytest")
+    try:
+        assert sess.effective_permissions() == "auto-edit"
+        assert sess.meta.permissions == "ask"
+        decision = sess._apply_policy_choice("write_file", "auto")
+        assert decision == "auto"
+        assert sess.meta.permissions == "auto-edit"
+    finally:
+        sess.leave_plan_sandbox(discard=True)

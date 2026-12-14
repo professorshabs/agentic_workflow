@@ -755,24 +755,35 @@ class SessionErgonomics:
 
     # -- review -> revision -> coverage check ----------------------------------------------
 
-    def _plan_lint(self, plan_path: Path) -> list[str]:
+    def _plan_lint_split(self, plan_path: Path) -> tuple[list[str], list[str]]:
+        """Return `(blocking_issues, advisory_issues)` for `plan_path`.
+
+        Advisory issues (`lint_check_command`) are shown before build and included when a
+        revision runs, but do not force a revision or coverage gate on their own when
+        supervisors approve with no findings.
+        """
         try:
             text = plan_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return []
+            return [], []
         check = plan_check_command(text)
-        issues: list[str] = []
+        blocking: list[str] = []
+        advisory: list[str] = []
         if check:
-            issues.extend(lint_check_command(check))
+            advisory.extend(lint_check_command(check))
             syntax_err = check_shell_syntax(check)
             if syntax_err:
-                issues.append(syntax_err)
+                blocking.append(syntax_err)
         missing = missing_check_tests(text)
         if missing:
-            issues.append(missing_tests_issue(missing))
-        issues.extend(lint_requirements_tests(text))
-        issues.extend(lint_plan_structure(text))
-        return issues
+            blocking.append(missing_tests_issue(missing))
+        blocking.extend(lint_requirements_tests(text))
+        blocking.extend(lint_plan_structure(text))
+        return blocking, advisory
+
+    def _plan_lint(self, plan_path: Path) -> list[str]:
+        blocking, advisory = self._plan_lint_split(plan_path)
+        return [*advisory, *blocking]
 
     def _show_check_lint(self, plan_path: Path) -> None:
         issues = self._plan_lint(plan_path)
@@ -785,11 +796,12 @@ class SessionErgonomics:
 
     async def _review_and_revise(self, topic: str, plan_path: Path) -> Path:
         """Review the plan, revise it with the whole review, then check the revision."""
-        lint = self._plan_lint(plan_path)
+        blocking_lint, advisory_lint = self._plan_lint_split(plan_path)
+        lint = [*advisory_lint, *blocking_lint]
         review = await self._review_plan(topic, plan_path, lint)
         if review is None:
             return plan_path
-        if review.is_empty() and not lint:
+        if review.is_empty() and not blocking_lint:
             self.s.renderer.render_notice(
                 f"{format_supervisors_label(review.answered)} approved the plan; no revision "
                 "needed.",

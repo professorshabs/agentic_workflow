@@ -89,13 +89,23 @@ _ALIAS_TO_SPEC: dict[str, tuple[str, str, str]] = {
 _STATIC_AGY_BY_ID: dict[str, HarnessModelSpec] = {m.id: m for m in AGY_FALLBACK_MODELS}
 _STATIC_CLAUDE_BY_ID: dict[str, HarnessModelSpec] = {m.id: m for m in CLAUDE_CODE_MODELS}
 
-_EFFORT_SUFFIX_RE = re.compile(
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+EFFORT_SUFFIX_RE = re.compile(
     r"^(?P<base>.+)-(?P<level>low|medium|high|xhigh|max)$", re.IGNORECASE
 )
+_EFFORT_SUFFIX_RE = EFFORT_SUFFIX_RE
+_LEVEL_ORDER = EFFORT_LEVELS
 _LABEL_EFFORT_RE = re.compile(
     r"(?:\s*\((?:low|medium|high|xhigh|max)\)|\s+(?:low|medium|high|xhigh|max))$",
     re.IGNORECASE,
 )
+
+
+def append_display_tag(name: str, tag: str) -> str:
+    """Append `tag` in parentheses, merging inside existing trailing parentheses."""
+    if name.endswith(")"):
+        return f"{name[:-1]}, {tag})"
+    return f"{name} ({tag})"
 
 _AGY_BASE_ALIASES: dict[str, str] = {
     "gemini-4-neon": "neon",
@@ -353,9 +363,6 @@ def format_model_display(raw: str) -> str:
 
 
 
-_LEVEL_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-
-
 def harness_qualified_name(name: str, harness: str) -> str:
     """`name` as a supervisor id that resolves to `harness` again: bare when it already does,
     else prefixed `agy:` / `claude:`. A reply records the bare model name, and an agy-run
@@ -384,9 +391,7 @@ def format_supervisor_display(raw: str) -> str:
         return name
     level = match["level"].lower()
     base = strip_effort_from_label(name)
-    if base.endswith(")"):
-        return f"{base[:-1]}, {level})"
-    return f"{base} ({level})"
+    return append_display_tag(base, level)
 
 
 def _supervisor_arg(model_id: str) -> str:

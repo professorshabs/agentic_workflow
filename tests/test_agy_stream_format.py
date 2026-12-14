@@ -281,3 +281,56 @@ async def test_real_agy_ok_trace_parses_deltas_response_usage_and_conversation(
     assert conv == cid
     assert deltas == ["OK", "\n"]
     assert inv.prompt_tokens == 24485 and inv.completion_tokens == 86 and inv.reasoning_tokens == 84
+
+
+async def test_on_agy_line_parses_each_stream_line_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.harnesses import antigravity as agy_mod
+
+    cid = "single-parse-cid"
+    lines = [
+        json.dumps({"event": "init", "conversation_id": cid, "init": {"model": "neon"}}),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "tool_name": "read_file",
+                "tool_info": {"parameters": {"path": "README.md"}},
+                "text_delta": "hi",
+            },
+        }),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "hi"}}),
+    ]
+    adapter = _adapter(monkeypatch, tmp_path, lines)
+    real_json_line = agy_mod._json_line
+    live_parse_calls = 0
+
+    def counting_json_line(line: str):
+        nonlocal live_parse_calls
+        live_parse_calls += 1
+        return real_json_line(line)
+
+    # Count only calls during streaming (before final _parse_agy_stream runs).
+    events: list[dict[str, object]] = []
+    deltas: list[str] = []
+    monkeypatch.setattr(agy_mod, "_json_line", counting_json_line)
+    # Capture count as soon as the final line callback finishes.
+    seen_during_stream: list[int] = []
+
+    def track_event(ev: dict[str, object]) -> None:
+        events.append(ev)
+        seen_during_stream.append(live_parse_calls)
+
+    await adapter.run_chat_turn(
+        model="gemini-4-neon-low",
+        prompt_text="hi",
+        cwd=tmp_path,
+        stream_json=True,
+        on_text_delta=deltas.append,
+        on_event=track_event,
+    )
+    # 3 lines streamed: at most 1 parse per line while streaming (line 2 triggers 2nd event).
+    assert seen_during_stream == [1, 2]
+    assert deltas == ["hi"]
+    assert len(events) == 2

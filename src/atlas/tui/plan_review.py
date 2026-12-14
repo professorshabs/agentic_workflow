@@ -568,13 +568,16 @@ _ENV_PREFIX_RE = re.compile(
 )
 
 
+_LINT_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
+
+
 def lint_check_command(check: str) -> list[str]:
     """Problems with a plan's check command that need no model to see: a bare `grep` that
     passes only when it finds a match, a command that changes a real environment, and one
     that needs cloud credentials (the check runs from a clean folder without them).
     Leading `VAR=value` assignments (and `env`) are looked through."""
     issues: list[str] = []
-    for raw in check.split("&&"):
+    for raw in _LINT_SPLIT_RE.split(check):
         part = raw.strip()
         if not part:
             continue
@@ -591,7 +594,7 @@ def lint_check_command(check: str) -> list[str]:
                 "missing or empty folder: assert the property with a test instead (a test on "
                 "the output, or a policy test on the generated config)."
             )
-        elif _REAL_ENV_RE.search(part):  # the original: `DEPLOY_ENV=prod …` targets prod
+        if _REAL_ENV_RE.search(part):  # the original: `DEPLOY_ENV=prod …` targets prod
             issues.append(
                 f"`{part}` changes or targets a real environment; the check must not "
                 "(plan and validate only, against a synthetic or dev target)."
@@ -637,8 +640,8 @@ _PHASE_HEADING_RE = re.compile(r"\bphase\s+(\d+)\b", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
 _OPEN_DECISION_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\*{0,2}open\s+decision\b", re.I)
 _TEST_FILE_RE = re.compile(
-    r"(?<![\w./-])((?:[\w.-]+/)*(?:test_[\w-]+\.py|[\w-]+_test\.(?:py|go)"
-    r"|[\w-]+\.(?:test|spec)\.[cm]?[jt]sx?))(?![\w.-])"
+    r"(?<![\w./-])((?:[\w.-]+/)*(?:test_[\w-]+\.py|[\w-]+_test\.(?:py|go|rs)"
+    r"|[\w-]+\.(?:test|spec)\.[cm]?[jt]sx?|tests/(?:[\w-]+/)*[\w-]+\.rs))(?![\w.-])"
 )
 # Splitting a check into commands, and the test runners Atlas understands.
 _COMMAND_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
@@ -791,11 +794,13 @@ _JS_INTERPRETERS = {"node", "deno", "tsx", "ts-node", "bun"}
 
 
 def _test_language(test_file: str) -> str:
-    """`py`, `go` or `js`: the language of a test file `_TEST_FILE_RE` found."""
+    """`py`, `go`, `rs` or `js`: the language of a test file `_TEST_FILE_RE` found."""
     if test_file.endswith(".py"):
         return "py"
     if test_file.endswith(".go"):
         return "go"
+    if test_file.endswith(".rs"):
+        return "rs"
     return "js"
 
 
@@ -851,6 +856,15 @@ def _package_manager_runs(head: str, args: list[str], cwd: str, test_file: str) 
         if arg in _NPM_DIR_FLAGS and idx + 1 < len(args):
             folder = _join_path(cwd, args[idx + 1])
             idx += 2
+            continue
+        flag_name, eq, flag_val = arg.partition("=")
+        if eq and flag_name in _NPM_DIR_FLAGS and flag_val:
+            folder = _join_path(cwd, flag_val)
+            idx += 1
+            continue
+        if arg.startswith("-C") and len(arg) > 2:
+            folder = _join_path(cwd, arg[2:])
+            idx += 1
             continue
         if not arg.startswith("-"):
             rest = args[idx:]
@@ -952,12 +966,30 @@ def _command_runs(words: list[str], program: str, cwd: str, test_file: str) -> b
             return bool(paths) and _names(test_file, cwd, paths[0])  # `node a.test.js`
     elif head == "make":
         folder = cwd
-        for flag, value in zip(args, args[1:], strict=False):
-            if flag in {"-C", "--directory"}:
-                folder = _join_path(cwd, value)
+        for idx, arg in enumerate(args):
+            if arg in {"-C", "--directory"} and idx + 1 < len(args):
+                folder = _join_path(cwd, args[idx + 1])
+            elif arg.startswith("--directory=") and len(arg) > len("--directory="):
+                folder = _join_path(cwd, arg.split("=", 1)[1])
+            elif arg.startswith("-C") and len(arg) > 2:
+                folder = _join_path(cwd, arg[2:])
         targets = _positional(args, {"-C", "--directory", "-f", "--file", "-j", "--jobs"})
         runs = any(_MAKE_TEST_TARGET_RE.fullmatch(a) for a in targets)
         return runs and _under(test_file, folder)
+    elif head == "cargo" and args[:1] == ["test"]:
+        if lang != "rs":
+            return False
+        cargo_args = args[1:]
+        explicit_tests: list[str] = []
+        for idx, arg in enumerate(cargo_args):
+            if arg == "--test" and idx + 1 < len(cargo_args):
+                explicit_tests.append(cargo_args[idx + 1])
+            elif arg.startswith("--test=") and len(arg) > len("--test="):
+                explicit_tests.append(arg.split("=", 1)[1])
+        if explicit_tests:
+            stem = posixpath.basename(test_file).removesuffix(".rs")
+            return _under(test_file, cwd) and stem in explicit_tests
+        return _under(test_file, cwd)
     elif head in {"tox", "nox"}:
         return lang == "py" and _under(test_file, cwd)
     elif head in {"bash", "sh", "zsh"} and "-c" in args:

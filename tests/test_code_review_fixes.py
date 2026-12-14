@@ -361,3 +361,45 @@ def test_plain_claude_names_go_to_claude_code_but_agy_level_ids_go_to_agy():
     )
     spec: Any = resolve_harness_model("claude-opus-5-5-high")
     assert spec[0] == "agy"
+
+
+def test_lint_splits_semicolon_and_or_and_reports_multiple_issues_per_command():
+    issues_semi = lint_check_command("pytest -q; aws s3 ls")
+    assert any("credentials" in i for i in issues_semi)
+    issues_or = lint_check_command("false || terraform apply")
+    assert any("real environment" in i for i in issues_or)
+    issues_both = lint_check_command("grep -r secret prod.env")
+    assert any("passes only when it finds a match" in i for i in issues_both)
+    assert any("real environment" in i for i in issues_both)
+
+
+@pytest.mark.parametrize(
+    ("tests", "check", "missing"),
+    [
+        (["tests/integration_test.rs"], "cargo test", []),
+        (["tests/integration_test.rs"], "cargo test --test integration_test", []),
+        (["tests/integration_test.rs"], "cargo test --test other_test",
+         ["tests/integration_test.rs"]),
+        (["tests/integration_test.rs"], "pytest -q", ["tests/integration_test.rs"]),
+        (["web/src/a.test.ts"], "npm --prefix=web test", []),
+        (["other/a.test.ts"], "npm --prefix=web test", ["other/a.test.ts"]),
+        (["web/src/a.test.ts"], "pnpm --dir=web test", []),
+        (["web/src/a.test.ts"], "make -Cweb test", []),
+        (["other/a.test.ts"], "make -Cweb test", ["other/a.test.ts"]),
+        (["web/src/a.test.ts"], "make --directory=web test", []),
+    ],
+)
+def test_check_handles_rust_tests_and_glued_directory_flags(tests, check, missing):
+    assert missing_check_tests(_plan_with(tests, check)) == missing
+
+
+def test_effort_and_display_tag_helpers_are_shared():
+    from atlas.tui import effort, models
+
+    assert models.EFFORT_LEVELS == effort.EFFORT_LEVELS
+    assert models.append_display_tag("Claude Opus 5.5", "supervisor") == (
+        "Claude Opus 5.5 (supervisor)"
+    )
+    assert models.append_display_tag("Gemini 4 Neon (medium)", "supervisor") == (
+        "Gemini 4 Neon (medium, supervisor)"
+    )

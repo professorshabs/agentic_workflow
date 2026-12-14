@@ -206,9 +206,9 @@ from .usage import QuotaWindow, fetch_agy_usage
 def _with_role(name: str, role: str = "supervisor") -> str:
     """`Claude Opus 5.5 (supervisor)`; a name that already ends in brackets gets the role
     inside them: `Gemini 4 Neon (medium, supervisor)`."""
-    if name.endswith(")"):
-        return f"{name[:-1]}, {role})"
-    return f"{name} ({role})"
+    from .models import append_display_tag
+
+    return append_display_tag(name, role)
 
 
 class AtlasInteractiveSession:

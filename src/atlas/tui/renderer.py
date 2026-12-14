@@ -365,7 +365,9 @@ class TUIRenderer:
         return bool(self.console.no_color or not self.console.is_terminal)
 
     def _use_unicode(self) -> bool:
-        if self._is_plain():
+        if (os.environ.get("TERM") or "").lower() == "dumb":
+            return False
+        if not self.console.is_terminal:
             return False
         enc = (
             getattr(self.console.file, "encoding", None)

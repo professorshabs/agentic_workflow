@@ -117,7 +117,7 @@ checked against the requirements, not just against the review.
    are still 2 calls. Rejected: one call per lens (3–4× the cost), and reading the Lungisi
    folder in place (it ties Atlas to that repo on one machine).
 2. **Gate: LLM coverage check**, as in Design 5 (`chat.plan_verify`, default true).
-3. **`chat.plan_model`** (default empty = the current chat model): `/plan` switches to it for
+3. **`chat.plan_model`** (default null / omitted = the current chat model): `/plan` switches to it for
    the draft and revision turns through the same path as `/model`, then switches back.
 4. **Evidence:** this session cannot use the owner's `claude`/`agy` logins (its shell is a
    Linux VM without them), so unit tests stub every model call. The owner reruns `/plan` on

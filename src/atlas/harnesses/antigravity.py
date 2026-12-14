@@ -589,12 +589,10 @@ def _first_text(values: Any) -> str:
     return next((str(v) for v in values if isinstance(v, str) and v.strip()), "")
 
 
-def _extract_agy_stream_event(line: str) -> dict[str, Any] | None:
-    """Extract normalized init/tool/subagent event from an `agy stream-json` NDJSON line."""
-    obj = _json_line(line)
-    if obj is None:
-        return None
-    etype, payload = _agy_stream_parts(obj)
+def _extract_agy_stream_event_from_parts(
+    etype: str, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Extract normalized init/tool/subagent event from parsed `(etype, payload)`."""
     if etype == "init":
         return {"type": "init", "model": str(payload.get("model") or "")}
     if etype == "step_update":
@@ -625,6 +623,14 @@ def _extract_agy_stream_event(line: str) -> dict[str, Any] | None:
                 summary = info.strip()
             return {"type": "tool_use", "tool_name": tool_name, "summary": summary[:120]}
     return None
+
+
+def _extract_agy_stream_event(line: str) -> dict[str, Any] | None:
+    """Extract normalized init/tool/subagent event from an `agy stream-json` NDJSON line."""
+    obj = _json_line(line)
+    if obj is None:
+        return None
+    return _extract_agy_stream_event_from_parts(*_agy_stream_parts(obj))
 _STREAM_RESULT_TYPES = frozenset({"result", "final", "done", "complete"})
 
 
@@ -1038,21 +1044,22 @@ class AntigravityCLIAdapter(HarnessAdapter):
             seen_event_steps: set[int] = set()
 
             def _on_agy_line(line: str) -> None:
+                obj = _json_line(line)
+                if obj is None:
+                    return
+                etype, payload = _agy_stream_parts(obj)
                 if on_text_delta is not None:
-                    chunk = _extract_agy_stream_delta(line)
+                    chunk = _agy_reply_text(etype, payload)
                     if chunk:
                         on_text_delta(chunk)
                 if on_event is not None:
-                    ev = _extract_agy_stream_event(line)
+                    ev = _extract_agy_stream_event_from_parts(etype, payload)
                     if ev is not None:
-                        obj = _json_line(line)
-                        if obj is not None:
-                            etype, payload = _agy_stream_parts(obj)
-                            step_idx = payload.get("step_index")
-                            if etype == "step_update" and isinstance(step_idx, int):
-                                if step_idx in seen_event_steps:
-                                    return
-                                seen_event_steps.add(step_idx)
+                        step_idx = payload.get("step_index")
+                        if etype == "step_update" and isinstance(step_idx, int):
+                            if step_idx in seen_event_steps:
+                                return
+                            seen_event_steps.add(step_idx)
                         on_event(ev)
 
             idle_kw: dict[str, Any] = (

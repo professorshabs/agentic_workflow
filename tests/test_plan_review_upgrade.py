@@ -526,6 +526,28 @@ async def test_an_approving_review_with_no_findings_skips_the_revision(monkeypat
     assert "approved the plan" in console.export_text()
 
 
+async def test_advisory_grep_lint_does_not_force_revision_when_review_approves(
+    monkeypatch, tmp_path
+):
+    sess, console = _session(tmp_path)
+    draft = (
+        "## Goal\nx\n"
+        "## Requirements\n| Requirement | Step(s) | Test |\n|---|---|---|\n"
+        "| a | 1 | `tests/test_a.py` |\n"
+        "## Steps\n1. a\n"
+        "## Check\n```sh\npytest tests/test_a.py && grep -rq serverless infra/\n```\n"
+    )
+    calls = _chat_model(monkeypatch, [draft])
+    seen = _stub_review(monkeypatch, _result(_advice(verdict="approve")))
+    _answers(monkeypatch, sess, ["c"])
+    await sess.handle_slash("plan", ["infra"], "infra")
+    assert len(calls) == 1
+    assert seen["verifies"] == []
+    out = console.export_text()
+    assert "approved the plan" in out
+    assert "grep -rq serverless infra/" in out
+
+
 async def test_the_gate_revises_only_unaddressed_items_and_stops_after_two_revisions(
     monkeypatch, tmp_path
 ):

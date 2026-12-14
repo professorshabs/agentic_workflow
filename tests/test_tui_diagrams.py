@@ -301,6 +301,22 @@ def test_renderer_plain_terminal_draws_without_colour(monkeypatch):
     assert "graph LR" not in out
 
 
+def test_no_color_keeps_unicode_diagrams_on_utf8_terminal(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    con = _console()
+    r = TUIRenderer(BrandIdentity(), con)
+    assert r._use_unicode() is True
+    r.render_markdown(REPLY)
+    out = con.export_text()
+    # Unicode box drawing (not ASCII fallback) while colour stays off
+    assert any(ch in out for ch in "┌─┐│└┘")
+    assert "\x1b[" not in out
+
+    monkeypatch.setenv("TERM", "dumb")
+    assert r._use_unicode() is False
+
+
 def test_streamer_draws_a_mermaid_block_once_its_fence_closes():
     con = _console()
     r = TUIRenderer(BrandIdentity(), con)

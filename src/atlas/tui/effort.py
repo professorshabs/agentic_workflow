@@ -8,14 +8,17 @@ OpenRouter models have no effort levels here. Atlas's default is `medium` (`chat
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 
-from .models import AGY_FALLBACK_MODELS, resolve_harness_model
+from .models import (
+    AGY_FALLBACK_MODELS,
+    EFFORT_LEVELS,
+    EFFORT_SUFFIX_RE,
+    resolve_harness_model,
+)
 
-EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = "medium"
-_AGY_LEVEL_RE = re.compile(r"^(?P<base>.+)-(?P<level>low|medium|high|xhigh|max)$")
+_AGY_LEVEL_RE = EFFORT_SUFFIX_RE
 
 
 def _known_agy_ids() -> set[str]:

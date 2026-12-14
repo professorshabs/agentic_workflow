@@ -15,7 +15,6 @@ from atlas.harnesses import (
     HarnessInvocationResult,
 )
 from atlas.isolated_workspace import (
-    LINKED_ENV_DIRS,
     MOVABLE_GENERATED_DIRS,
     UNMOVABLE_GENERATED_DIRS,
     FolderChange,
@@ -56,9 +55,8 @@ class HandoffResult(StrictModel):
 
 
 def copy_folders(project: Path, extras: list[Path] | tuple[Path, ...] = ()) -> IsolatedWorkspace:
-    """Copy `project` (with its `.venv` / `node_modules` linked) and `extras` to a new private
-    temp folder."""
-    return IsolatedWorkspace.create(project, extras=extras, link_env_dirs=True)
+    """Copy `project` and `extras` to a new private temp folder (no env-dir symlinks)."""
+    return IsolatedWorkspace.create(project, extras=extras)
 
 
 async def run_scratch_handoff(
@@ -81,15 +79,8 @@ async def run_scratch_handoff(
     dispatcher = HarnessDispatcher(claude=claude_adapter, agy=agy_adapter)
     notices: list[str] = []
 
-    isolated = IsolatedWorkspace.create(
-        resolved_ws, link_env_dirs=False, temp_prefix="atlas-handoff-"
-    )
+    isolated = IsolatedWorkspace.create(resolved_ws, temp_prefix="atlas-handoff-")
     try:
-        if isolated.stale_folders():
-            raise RuntimeError(
-                "Workspace changed while preparing the hand-off; retry against the latest files."
-            )
-
         invocation: HarnessInvocationResult | None = None
         summary = ""
         used_harness = ""
@@ -127,10 +118,12 @@ async def run_scratch_handoff(
                 + (f" ({last_exc})" if last_exc is not None else "")
             )
 
-        if isolated.stale_folders():
+        found = isolated.changes()
+        conflict_files = [rel for c in found for rel in c.conflicts]
+        if conflict_files:
             message = (
-                "Workspace changed during the hand-off; no changes were applied. "
-                "Retry the task."
+                f"Workspace changed during the hand-off ({', '.join(conflict_files[:5])}); "
+                "no changes were applied. Retry the task."
             )
             notices.append(message)
             return HandoffResult(
@@ -143,7 +136,6 @@ async def run_scratch_handoff(
                 notices=notices,
             )
 
-        found = isolated.changes()
         if found:
             ch = found[0]
             diff_text = ch.diff_text
@@ -164,15 +156,18 @@ async def run_scratch_handoff(
                 approved = False
             if not approved:
                 notices.append("The hand-off diff was declined; the workspace was left unchanged.")
-            elif isolated.stale_folders():
-                notices.append(
-                    "Workspace changed while awaiting approval; the hand-off diff was not applied."
-                )
             else:
-                extra_note = isolated.apply(found, move_generated=True)
-                if extra_note:
-                    summary = f"{summary}{extra_note}"
-                applied = True
+                res = isolated.apply(found, move_generated=True)
+                if not res.applied:
+                    clashes = res.stale_files or res.conflicts
+                    notices.append(
+                        "Workspace changed while awaiting approval "
+                        f"({', '.join(clashes[:5])}); the hand-off diff was not applied."
+                    )
+                else:
+                    if res.note:
+                        summary = f"{summary}{res.note}"
+                    applied = True
 
         if changed and not applied:
             summary = (
@@ -203,7 +198,6 @@ __all__ = [
     "FolderChange",
     "FolderCopies",
     "HandoffResult",
-    "LINKED_ENV_DIRS",
     "MOVABLE_GENERATED_DIRS",
     "UNMOVABLE_GENERATED_DIRS",
     "added_folders_note",

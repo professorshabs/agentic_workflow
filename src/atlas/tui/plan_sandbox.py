@@ -15,7 +15,7 @@ from pathlib import Path
 
 from atlas.engine.edit import atomic_write_text
 from atlas.harnesses.process_group import IdleTimeoutError, run_streaming_lines
-from atlas.isolated_workspace import FolderChange, IsolatedWorkspace
+from atlas.isolated_workspace import ApplyResult, FolderChange, IsolatedWorkspace
 from atlas.verify import credential_free_env, verify_app
 
 SANDBOX_DIR = "plan-sandbox"
@@ -71,12 +71,9 @@ class PlanSandbox:
         root = session_dir / SANDBOX_DIR
         if root.is_symlink():
             root.unlink()
-        # A plain copy: nothing is linked back into the real folder (a sandbox `npm install`
-        # must not write into your `node_modules`).
         isolated = IsolatedWorkspace.create(
             real,
             project_copy=root,
-            link_env_dirs=False,
             exclude_prefixes=_ATLAS_DATA_PREFIXES,
         )
         sandbox = cls(
@@ -122,7 +119,7 @@ class PlanSandbox:
 
     def changes(self) -> SandboxChanges:
         """What the build changed (against the folder as it was when the sandbox was made)."""
-        found = self._isolated().changes(max_diff_chars=_MAX_DIFF_CHARS, against_base=True)
+        found = self._isolated().changes(max_diff_chars=_MAX_DIFF_CHARS)
         if not found:
             return SandboxChanges([], [], [], [], "", {})
         ch = found[0]
@@ -135,8 +132,10 @@ class PlanSandbox:
             state=ch.state,
         )
 
-    def apply(self, changes: SandboxChanges) -> str:
-        """Copy the build into the start folder; returns a note about moved folders."""
+    def apply(
+        self, changes: SandboxChanges, *, overwrite_conflicts: bool = False
+    ) -> ApplyResult:
+        """Verify TOCTOU/conflict state and copy the build into the start folder."""
         folder_change = FolderChange(
             real=self.real.resolve(),
             copy=self.root.resolve(),
@@ -147,7 +146,11 @@ class PlanSandbox:
             conflicts=changes.conflicts,
             state=changes.state,
         )
-        return self._isolated().apply([folder_change], move_generated=True)
+        return self._isolated().apply(
+            [folder_change],
+            overwrite_conflicts=overwrite_conflicts,
+            move_generated=True,
+        )
 
     def discard(self) -> None:
         self._isolated().cleanup()

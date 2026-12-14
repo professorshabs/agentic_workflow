@@ -1,4 +1,4 @@
-"""Interface-level tests for the deep `IsolatedWorkspace` module (real temp directories)."""
+"""Interface-level tests for `IsolatedWorkspace` (one conflict rule, TOCTOU `apply()`)."""
 
 from __future__ import annotations
 
@@ -6,144 +6,228 @@ from pathlib import Path
 
 import pytest
 
-from atlas.isolated_workspace import IsolatedWorkspace
+from atlas.isolated_workspace import (
+    ApplyResult,
+    IsolatedWorkspace,
+    apply_workspace_changes,
+    move_generated_dirs,
+)
 
 
-def test_create_diff_apply_and_cleanup_lifecycle(tmp_path: Path) -> None:
+def test_create_changes_apply_and_cleanup_on_real_directories(tmp_path: Path) -> None:
     real = tmp_path / "project"
     real.mkdir()
-    (real / "keep.py").write_text("x = 1\n", encoding="utf-8")
-    (real / "drop.py").write_text("old\n", encoding="utf-8")
+    (real / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (real / "drop.txt").write_text("bye\n", encoding="utf-8")
     (real / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (real / ".atlas" / "artifacts").mkdir(parents=True)
+    (real / ".atlas" / "artifacts" / "plan.md").write_text("plan\n", encoding="utf-8")
 
-    ws = IsolatedWorkspace.create(real)
+    ws = IsolatedWorkspace.create(real, exclude_prefixes=(".atlas/",))
     try:
         # Sensitive files are excluded from the copy.
         assert not (ws.project_copy / ".env").exists()
-        assert (ws.project_copy / "keep.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert (ws.project_copy / "app.py").read_text(encoding="utf-8") == "x = 1\n"
 
-        # Mutate the isolated copy: modify, create, delete.
-        (ws.project_copy / "keep.py").write_text("x = 2\n", encoding="utf-8")
+        # Agent modifies app.py, creates new.py, deletes drop.txt, and writes ignored .atlas file.
+        (ws.project_copy / "app.py").write_text("x = 2\n", encoding="utf-8")
         (ws.project_copy / "new.py").write_text("y = 3\n", encoding="utf-8")
-        (ws.project_copy / "drop.py").unlink()
+        (ws.project_copy / "drop.txt").unlink()
+        (ws.project_copy / ".atlas" / "artifacts" / "plan.md").write_text(
+            "mutated\n", encoding="utf-8"
+        )
 
-        changes = ws.changes()
+        changes = ws.changes(max_diff_chars=60_000)
         assert len(changes) == 1
         ch = changes[0]
-        assert ch.modified == ["keep.py"]
         assert ch.created == ["new.py"]
-        assert ch.deleted == ["drop.py"]
+        assert ch.modified == ["app.py"]
+        assert ch.deleted == ["drop.txt"]
         assert ch.conflicts == []
-        assert "+x = 2" in ch.diff_text
+        assert "x = 2" in ch.diff_text
 
-        note = ws.apply(changes)
-        assert note == ""
-        assert (real / "keep.py").read_text(encoding="utf-8") == "x = 2\n"
+        result = ws.apply(changes)
+        assert isinstance(result, ApplyResult)
+        assert result.applied is True
+        assert result.files_applied == 3
+        assert result.conflicts == []
+        assert result.stale_files == []
+        assert (real / "app.py").read_text(encoding="utf-8") == "x = 2\n"
         assert (real / "new.py").read_text(encoding="utf-8") == "y = 3\n"
-        assert not (real / "drop.py").exists()
+        assert not (real / "drop.txt").exists()
         assert (real / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
+        assert (real / ".atlas" / "artifacts" / "plan.md").read_text(encoding="utf-8") == "plan\n"
     finally:
         ws.cleanup()
     assert not ws.root.exists()
 
 
-def test_three_way_conflicts_and_against_base_semantics(tmp_path: Path) -> None:
+def test_unified_three_way_conflict_rule_and_disjoint_edits_apply_cleanly(tmp_path: Path) -> None:
     real = tmp_path / "project"
     real.mkdir()
     (real / "a.txt").write_text("v0\n", encoding="utf-8")
     (real / "b.txt").write_text("v0\n", encoding="utf-8")
     (real / "c.txt").write_text("v0\n", encoding="utf-8")
 
-    ws = IsolatedWorkspace.create(real, exclude_prefixes=(".atlas/",))
+    ws = IsolatedWorkspace.create(real)
     try:
         # Both sides edit a.txt differently -> conflict.
-        (ws.project_copy / "a.txt").write_text("copy\n", encoding="utf-8")
         (real / "a.txt").write_text("user\n", encoding="utf-8")
-        # Both sides make the identical edit to b.txt -> not a 3-way conflict.
-        (ws.project_copy / "b.txt").write_text("same\n", encoding="utf-8")
+        (ws.project_copy / "a.txt").write_text("agent\n", encoding="utf-8")
+        # Both sides edit b.txt identically -> NOT a conflict (clean no-op).
         (real / "b.txt").write_text("same\n", encoding="utf-8")
-        # User edits c.txt, copy does not touch it -> ignored when against_base=True.
+        (ws.project_copy / "b.txt").write_text("same\n", encoding="utf-8")
+        # User edits c.txt, agent does not touch it -> ignored (disjoint).
         (real / "c.txt").write_text("user-only\n", encoding="utf-8")
-        # .atlas/ changes are excluded.
-        (ws.project_copy / ".atlas").mkdir()
-        (ws.project_copy / ".atlas" / "plan.md").write_text("ignored\n", encoding="utf-8")
+        # Agent edits new file d.txt -> clean.
+        (ws.project_copy / "d.txt").write_text("agent-new\n", encoding="utf-8")
 
-        (ch,) = ws.changes(against_base=True, max_diff_chars=60_000)
-        assert ch.modified == ["a.txt", "b.txt"]
+        (ch,) = ws.changes(max_diff_chars=60_000)
         assert ch.conflicts == ["a.txt"]
         assert "c.txt" not in ch.files
-        assert ".atlas/plan.md" not in ch.files
-        # State map tracks (now_real, now_copy) hashes for TOCTOU verification.
-        assert "a.txt" in ch.state and ch.state["a.txt"][0] != ch.state["a.txt"][1]
+        assert "d.txt" in ch.created
+
+        # Default apply() refuses because a.txt conflicts — writes NOTHING (not even d.txt).
+        blocked = ws.apply([ch])
+        assert blocked.applied is False
+        assert blocked.conflicts == [str(real / "a.txt")]
+        assert blocked.stale_files == []
+        assert (real / "a.txt").read_text(encoding="utf-8") == "user\n"
+        assert not (real / "d.txt").exists()
+
+        # Explicit overwrite_conflicts=True applies when real hasn't moved since changes().
+        forced = ws.apply([ch], overwrite_conflicts=True)
+        assert forced.applied is True
+        assert (real / "a.txt").read_text(encoding="utf-8") == "agent\n"
+        assert (real / "c.txt").read_text(encoding="utf-8") == "user-only\n"
+        assert (real / "d.txt").read_text(encoding="utf-8") == "agent-new\n"
     finally:
         ws.cleanup()
 
 
-def test_extra_dirs_link_env_dirs_and_generated_dirs_relocation(tmp_path: Path) -> None:
+def test_apply_enforces_fail_closed_toctou_check_even_with_overwrite_conflicts(
+    tmp_path: Path,
+) -> None:
     real = tmp_path / "project"
-    extra = tmp_path / "shared-lib"
     real.mkdir()
-    extra.mkdir()
-    (real / ".venv").mkdir()
-    (real / ".venv" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
-    (real / "app.py").write_text("ok = True\n", encoding="utf-8")
-    (extra / "lib.py").write_text("v = 1\n", encoding="utf-8")
+    (real / "a.txt").write_text("v0\n", encoding="utf-8")
+    (real / "ok.txt").write_text("v0\n", encoding="utf-8")
 
-    ws = IsolatedWorkspace.create(real, extras=[extra], link_env_dirs=True)
+    ws = IsolatedWorkspace.create(real)
     try:
-        assert (ws.project_copy / ".venv").is_symlink()
-        assert len(ws.add_dirs) == 1
-        assert "ADDED FOLDERS:" in ws.added_folders_note()
-        assert str(extra.resolve()) in ws.added_folders_note()
+        (ws.project_copy / "a.txt").write_text("agent-a\n", encoding="utf-8")
+        (ws.project_copy / "ok.txt").write_text("agent-ok\n", encoding="utf-8")
 
-        # Edit extra folder and create dist/ + a copy-local venv/.
-        (ws.add_dirs[0] / "lib.py").write_text("v = 2\n", encoding="utf-8")
+        changes = ws.changes()
+        assert changes[0].conflicts == []
+
+        # User edits a.txt AFTER changes() was shown for approval (TOCTOU race).
+        (real / "a.txt").write_text("user-while-approving\n", encoding="utf-8")
+
+        # Even with overwrite_conflicts=True, apply() MUST refuse and write NOTHING.
+        res = ws.apply(changes, overwrite_conflicts=True)
+        assert res.applied is False
+        assert res.stale_files == [str(real / "a.txt")]
+        assert (real / "a.txt").read_text(encoding="utf-8") == "user-while-approving\n"
+        assert (real / "ok.txt").read_text(encoding="utf-8") == "v0\n"
+    finally:
+        ws.cleanup()
+
+
+def test_disjoint_edit_during_approval_still_applies_cleanly(tmp_path: Path) -> None:
+    real = tmp_path / "project"
+    real.mkdir()
+    (real / "agent.txt").write_text("v0\n", encoding="utf-8")
+    (real / "unrelated.txt").write_text("u0\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace.create(real)
+    try:
+        (ws.project_copy / "agent.txt").write_text("v1\n", encoding="utf-8")
+        changes = ws.changes()
+
+        # User edits an unrelated file while the approval card is open.
+        (real / "unrelated.txt").write_text("u1\n", encoding="utf-8")
+
+        res = ws.apply(changes)
+        assert res.applied is True
+        assert (real / "agent.txt").read_text(encoding="utf-8") == "v1\n"
+        assert (real / "unrelated.txt").read_text(encoding="utf-8") == "u1\n"
+    finally:
+        ws.cleanup()
+
+
+def test_copies_never_symlink_env_dirs_and_relocate_generated_dirs(tmp_path: Path) -> None:
+    real = tmp_path / "project"
+    real.mkdir()
+    (real / ".venv" / "bin").mkdir(parents=True)
+    (real / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    (real / "node_modules" / "oldpkg").mkdir(parents=True)
+    (real / "node_modules" / "oldpkg" / "index.js").write_text("old\n", encoding="utf-8")
+    (real / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "lib.py").write_text("X = 1\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace.create(real, extras=[extra])
+    try:
+        # Copies NEVER symlink .venv or node_modules back into real.
+        assert not (ws.project_copy / ".venv").exists()
+        assert not (ws.project_copy / ".venv").is_symlink()
+        assert not (ws.project_copy / "node_modules").exists()
+        assert not (ws.project_copy / "node_modules").is_symlink()
+
+        assert len(ws.extras) == 1
+        assert ws.add_dirs == [ws.extras[0][1]]
+        assert "ADDED FOLDERS" in ws.added_folders_note()
+
+        # Agent creates dist/ and a new .venv in copy, plus edits extra/lib.py.
         (ws.project_copy / "dist").mkdir()
-        (ws.project_copy / "dist" / "bundle.js").write_text("console.log(1);\n", encoding="utf-8")
-        (ws.project_copy / "venv").mkdir()
+        (ws.project_copy / "dist" / "out.js").write_text("ok\n", encoding="utf-8")
+        (ws.project_copy / ".venv" / "bin").mkdir(parents=True)
+        (ws.extras[0][1] / "lib.py").write_text("X = 2\n", encoding="utf-8")
 
         changes = ws.changes()
         assert len(changes) == 1 and changes[0].real == extra.resolve()
-        diff = ws.combined_diff(changes)
-        assert f"# {extra.resolve()}" in diff
-
-        note = ws.apply(changes, move_generated=True)
-        assert (extra / "lib.py").read_text(encoding="utf-8") == "v = 2\n"
-        assert (real / "dist" / "bundle.js").is_file()
-        assert "`dist/`" in note
-        assert "`venv/`" in note
+        diff_all = ws.combined_diff(changes)
+        assert f"# {extra.resolve()}" in diff_all
+        res = ws.apply(changes, move_generated=True)
+        assert res.applied is True
+        assert (extra / "lib.py").read_text(encoding="utf-8") == "X = 2\n"
+        assert (real / "dist" / "out.js").is_file()
+        assert "`dist/`" in res.note
+        # Real .venv already existed so new copy .venv wasn't moved over it.
+        assert (real / ".venv" / "bin" / "python").is_file()
     finally:
         ws.cleanup()
 
 
-def test_isolation_guards_and_attach_rehydrate(tmp_path: Path) -> None:
+def test_attach_reattaches_persisted_copy_and_checks_conflicts(tmp_path: Path) -> None:
     real = tmp_path / "project"
     real.mkdir()
-    (real / "f.py").write_text("a = 1\n", encoding="utf-8")
+    (real / "a.py").write_text("a = 1\n", encoding="utf-8")
+    copy_dir = tmp_path / "sandbox"
 
-    with pytest.raises(ValueError, match="isolated"):
-        IsolatedWorkspace.create(real, project_copy=real / "sub")
-
-    copy_dir = tmp_path / "persisted-sandbox"
     ws = IsolatedWorkspace.create(real, project_copy=copy_dir, exclude_prefixes=(".atlas/",))
-    saved_base = dict(ws.base[real.resolve()])
-    (copy_dir / "f.py").write_text("a = 2\n", encoding="utf-8")
+    base_hashes = dict(ws.base[real.resolve()])
+    (copy_dir / "a.py").write_text("a = 2\n", encoding="utf-8")
 
     reattached = IsolatedWorkspace.attach(
-        real, copy_dir, base=saved_base, exclude_prefixes=(".atlas/",)
+        real, copy_dir, base=base_hashes, exclude_prefixes=(".atlas/",)
     )
-    (ch,) = reattached.changes(against_base=True)
-    assert ch.modified == ["f.py"]
-    assert reattached.stale_folders() == []
-    (real / "f.py").write_text("a = 3\n", encoding="utf-8")
-    assert reattached.stale_folders() == ["project"]
+    (ch,) = reattached.changes()
+    assert ch.modified == ["a.py"]
+    assert ch.conflicts == []
+    # User edits a.py after attach -> apply() fails closed on TOCTOU.
+    (real / "a.py").write_text("a = 9\n", encoding="utf-8")
+    res = reattached.apply([ch])
+    assert res.applied is False
+    assert res.stale_files == [str(real / "a.py")]
     reattached.cleanup()
     assert not copy_dir.exists()
 
 
 def test_move_generated_dirs_skips_symlinked_parent_in_real_workspace(tmp_path: Path) -> None:
-    from atlas.isolated_workspace import move_generated_dirs
-
     outside = tmp_path / "outside"
     outside.mkdir()
     real = tmp_path / "real"
@@ -165,8 +249,6 @@ def test_move_generated_dirs_skips_symlinked_parent_in_real_workspace(tmp_path: 
 def test_apply_workspace_changes_blocks_intermediate_scratch_symlink_and_bad_rel(
     tmp_path: Path,
 ) -> None:
-    from atlas.isolated_workspace import apply_workspace_changes
-
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "secret.txt"

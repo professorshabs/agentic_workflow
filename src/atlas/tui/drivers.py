@@ -1045,10 +1045,10 @@ class HarnessChatDriver:
                     if changed
                     else ""
                 )
-            if isolated is None or permission_mode == "read-only" or isolated.stale_folders():
+            if isolated is None or permission_mode == "read-only":
                 return ""
             changes = isolated.changes()
-            if not changes:
+            if not changes or any(c.conflicts for c in changes):
                 return ""
             if permission_mode == "auto-edit":
                 keep = True
@@ -1061,12 +1061,13 @@ class HarnessChatDriver:
             else:
                 keep = False
             count = sum(len(c.files) for c in changes)
-            if keep and not isolated.stale_folders():
-                extra = isolated.apply(changes, move_generated=True)
-                return (
-                    f"Atlas applied the {count} file change(s) {self.driver_name} made before "
-                    f"it stopped.{extra}"
-                )
+            if keep:
+                res = isolated.apply(changes, move_generated=True)
+                if res.applied:
+                    return (
+                        f"Atlas applied the {count} file change(s) {self.driver_name} made before "
+                        f"it stopped.{res.note}"
+                    )
             return (
                 f"The {count} file change(s) {self.driver_name} made before it stopped "
                 "were discarded."
@@ -1098,7 +1099,6 @@ class HarnessChatDriver:
                     extras=added,
                     project_copy=resolved_session_ws,
                     extras_root=dirs_root if added else None,
-                    link_env_dirs=True,
                 )
                 effective_prompt = (
                     f"WORKING COPY: you are working in a copy of the user's folder {resolved_ws}. "
@@ -1218,11 +1218,7 @@ class HarnessChatDriver:
             except asyncio.CancelledError:
                 # Esc: keep what was done so far, as edits made before an interrupt are kept
                 # in Claude Code itself; only auto-edit, since there's no one to ask now.
-                if (
-                    isolated is not None
-                    and permission_mode == "auto-edit"
-                    and not isolated.stale_folders()
-                ):
+                if isolated is not None and permission_mode == "auto-edit":
                     with contextlib.suppress(Exception):
                         isolated.apply(isolated.changes(), move_generated=True)
                 raise
@@ -1248,20 +1244,27 @@ class HarnessChatDriver:
             if in_folder:
                 if changed := _folder_changes():
                     status_text += f"\n\nChanged in {resolved_ws}: {_short_list(changed)}."
-            elif isolated is not None and (stale := isolated.stale_folders()):
-                status_text += (
-                    f"\n\nThe {_folders_label(stale)} changed while the harness was working; "
-                    "its diff was not applied. Review and retry."
-                )
             elif isolated is not None:
                 changes = isolated.changes()
                 diff_text = isolated.combined_diff(changes)
+                conflict_folders = [
+                    "project" if c.real == resolved_ws else str(c.real)
+                    for c in changes
+                    if c.conflicts
+                ]
+                conflict_files = [rel for c in changes for rel in c.conflicts]
                 if permission_mode == "read-only":
                     if changes:
                         status_text += (
                             "\n\nThe harness changed its isolated copy; "
                             "read-only mode discarded those changes."
                         )
+                elif conflict_folders:
+                    status_text += (
+                        f"\n\nThe {_folders_label(conflict_folders)} changed while the harness "
+                        f"was working ({', '.join(conflict_files[:5])}); its diff was not "
+                        "applied. Review and retry."
+                    )
                 else:
                     keep = True
                     if changes:
@@ -1278,13 +1281,17 @@ class HarnessChatDriver:
                         status_text += (
                             "\n\nChanges were declined and the project folder was left unchanged."
                         )
-                    elif stale := isolated.stale_folders():
-                        status_text += (
-                            f"\n\nThe {_folders_label(stale)} changed while awaiting approval; "
-                            "its diff was not applied. Review and retry."
-                        )
                     else:
-                        status_text += isolated.apply(changes, move_generated=True)
+                        res = isolated.apply(changes, move_generated=True)
+                        if not res.applied:
+                            clashes = res.stale_files or res.conflicts
+                            status_text += (
+                                "\n\nTarget file(s) changed while awaiting approval "
+                                f"({', '.join(clashes[:5])}); its diff was not applied. "
+                                "Review and retry."
+                            )
+                        else:
+                            status_text += res.note
 
             api_cost, _ = api_equivalent_cost(inv.model_dump(mode="json"), self.router.pricing())
             return DriverTurnResult(

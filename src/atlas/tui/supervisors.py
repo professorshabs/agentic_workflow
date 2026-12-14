@@ -701,7 +701,10 @@ async def apply_supervisor_edits(
             if permission_mode == "read-only":
                 notices.append(f"{who} changed {files} in its copy; read-only mode discarded it.")
                 continue
-            clashes = edit.copies.conflicts(edit.changes)
+            fresh = edit.copies.changes()
+            if not fresh:
+                continue
+            clashes = [str(c.real / rel) for c in fresh for rel in c.conflicts]
             if clashes:
                 notices.append(
                     f"Skipped {who}'s changes: {', '.join(clashes[:5])} changed since it started "
@@ -717,10 +720,10 @@ async def apply_supervisor_edits(
             if not approved:
                 notices.append(f"{who}'s changes were declined; nothing was changed.")
                 continue
-            if edit.copies.conflicts(edit.changes):
+            res = edit.copies.apply(fresh, move_generated=False)
+            if not res.applied:
                 notices.append(f"Skipped {who}'s changes: the files changed while you decided.")
                 continue
-            edit.copies.apply(edit.changes, move_generated=False)
             notices.append(f"Applied {who}'s changes: {files}.")
     finally:
         for edit in edits:
@@ -888,7 +891,7 @@ async def review_answer_parallel(
             timeout_seconds=max(timeout_seconds, 600.0),
             max_budget_usd=2.00,
         )
-        edit.changes = await asyncio.to_thread(copies.changes, against_base=True)
+        edit.changes = await asyncio.to_thread(copies.changes)
         return res
 
     async def _review(harness: str, model_id: str, name: str) -> ReviewerReport:

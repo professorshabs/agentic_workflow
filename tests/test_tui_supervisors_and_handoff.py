@@ -289,27 +289,46 @@ async def test_handoff_starts_from_dirty_workspace_and_excludes_credentials(tmp_
 async def test_handoff_does_not_apply_if_workspace_changes_mid_run_or_approval(tmp_path):
     (tmp_path / "main.py").write_text("original\n", encoding="utf-8")
 
-    class _MutatingClaude(_FakeClaude):
+    class _DisjointMutatingClaude(_FakeClaude):
         async def run_workspace_task(self, **kwargs):
             result = await super().run_workspace_task(**kwargs)
-            (workspace / "user-edit.txt").write_text("changed during model run\n", encoding="utf-8")
+            (workspace / "user-edit.txt").write_text("unrelated user edit\n", encoding="utf-8")
+            return result
+
+    class _ConflictingMutatingClaude(_FakeClaude):
+        async def run_workspace_task(self, **kwargs):
+            result = await super().run_workspace_task(**kwargs)
+            (workspace / "main.py").write_text("user edited main\n", encoding="utf-8")
             return result
 
     workspace = tmp_path
+    # Disjoint user edits to another file do not discard the hand-off's changes.
+    disjoint = await run_scratch_handoff(
+        prompt_text="Fix main.py",
+        workspace=workspace,
+        permission_mode="auto-edit",
+        claude_adapter=_DisjointMutatingClaude(RuntimeError("unused")),  # type: ignore[arg-type]
+    )
+    assert disjoint.applied is True
+    assert (workspace / "user-edit.txt").read_text(encoding="utf-8") == "unrelated user edit\n"
+
+    # Same-file edit mid-run conflicts and is refused.
+    (workspace / "main.py").write_text("original\n", encoding="utf-8")
     mid_run = await run_scratch_handoff(
         prompt_text="Fix main.py",
         workspace=workspace,
         permission_mode="auto-edit",
-        claude_adapter=_MutatingClaude(RuntimeError("unused")),  # type: ignore[arg-type]
+        claude_adapter=_ConflictingMutatingClaude(RuntimeError("unused")),  # type: ignore[arg-type]
     )
     assert mid_run.applied is False
     assert "changed during the hand-off" in mid_run.summary
-    assert (workspace / "main.py").read_text(encoding="utf-8") == "original\n"
+    assert (workspace / "main.py").read_text(encoding="utf-8") == "user edited main\n"
 
-    (workspace / "user-edit.txt").unlink()
+    # TOCTOU edit to target file while approval card is open is refused inside apply().
+    (workspace / "main.py").write_text("original\n", encoding="utf-8")
 
     async def approve_after_external_edit(_title: str, _diff: str) -> bool:
-        (workspace / "user-edit.txt").write_text("changed while approving\n", encoding="utf-8")
+        (workspace / "main.py").write_text("changed while approving\n", encoding="utf-8")
         return True
 
     while_approving = await run_scratch_handoff(
@@ -322,7 +341,7 @@ async def test_handoff_does_not_apply_if_workspace_changes_mid_run_or_approval(t
     assert while_approving.applied is False
     assert "while awaiting approval" in " ".join(while_approving.notices)
     assert "not applied" in while_approving.summary.lower()
-    assert (workspace / "main.py").read_text(encoding="utf-8") == "original\n"
+    assert (workspace / "main.py").read_text(encoding="utf-8") == "changed while approving\n"
 
 
 def test_apply_workspace_changes_rejects_symlink_escape(tmp_path):
@@ -373,8 +392,10 @@ async def test_harness_chat_runs_in_stable_scratch_and_applies_only_after_approv
             assert not (cwd / ".env").exists()
             assert not (cwd / ".git").exists()
             (cwd / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
-            if self.mutate_project:
+            if self.mutate_project == "disjoint":
                 (self.project / "user-edit.txt").write_text("concurrent edit\n", encoding="utf-8")
+            elif self.mutate_project == "conflict":
+                (self.project / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
             return (
                 "Updated VALUE.",
                 "provider-session-1",
@@ -435,7 +456,21 @@ async def test_harness_chat_runs_in_stable_scratch_and_applies_only_after_approv
     assert "read-only mode discarded" in read_only.text
     assert "VALUE = 1" in (workspace / "app.py").read_text(encoding="utf-8")
 
-    claude.mutate_project = True
+    # Disjoint user edit to another file applies cleanly and keeps user-edit.txt.
+    claude.mutate_project = "disjoint"  # type: ignore[assignment]
+    disjoint = await driver.run_turn(
+        user_text="Change VALUE",
+        workspace=workspace,
+        permission_mode="auto-edit",
+        session_workspace=session_workspace,
+    )
+    assert "VALUE = 2" in (workspace / "app.py").read_text(encoding="utf-8")
+    assert "concurrent edit" in (workspace / "user-edit.txt").read_text(encoding="utf-8")
+    assert "not applied" not in disjoint.text
+
+    # Same-file concurrent edit conflicts and leaves the user's version untouched.
+    (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    claude.mutate_project = "conflict"  # type: ignore[assignment]
     raced = await driver.run_turn(
         user_text="Change VALUE",
         workspace=workspace,
@@ -443,11 +478,11 @@ async def test_harness_chat_runs_in_stable_scratch_and_applies_only_after_approv
         session_workspace=session_workspace,
     )
     assert "project changed while the harness was working" in raced.text
-    assert "VALUE = 1" in (workspace / "app.py").read_text(encoding="utf-8")
-    assert "concurrent edit" in (workspace / "user-edit.txt").read_text(encoding="utf-8")
+    assert "VALUE = 99" in (workspace / "app.py").read_text(encoding="utf-8")
 
     # Shallow custom session_workspace path also works cleanly (no parents[2] assumption)
     (workspace / "user-edit.txt").unlink()
+    (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     claude.mutate_project = False
     shallow_ws = Path("/private/tmp") / f"atlas-shallow-{tmp_path.name}"
     if not shallow_ws.parent.exists():

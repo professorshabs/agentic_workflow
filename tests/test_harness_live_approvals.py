@@ -241,8 +241,8 @@ async def test_driver_gives_claude_commands_and_web_with_live_approvals(tmp_path
 
     def factory(copy: Path):
         copies.append(copy)
-        assert (copy / ".venv").is_symlink()  # tests can run in the copy
-        assert (copy / ".venv").resolve() == (workspace / ".venv").resolve()
+        # Isolated copies never symlink the real .venv back into the user's folder.
+        assert not (copy / ".venv").exists() and not (copy / ".venv").is_symlink()
 
         async def approve(req: ApprovalRequest) -> ApprovalDecision:
             return ApprovalDecision(True)

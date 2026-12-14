@@ -25,10 +25,6 @@ from atlas.harnesses.base import (
 )
 from atlas.workspace_checkpoints import clone_file_fast
 
-# Environments a copy may use to run tests (`.venv/bin/pytest`, `npm test`), linked rather
-# than copied. They are ignored by the diff, so nothing in them is ever applied back.
-LINKED_ENV_DIRS = (".venv", "venv", "node_modules")
-
 # Folders install and build commands make. A harness turn's copy leaves them out of its
 # diff, so they are moved into the user's folder after the diff is applied.
 MOVABLE_GENERATED_DIRS = frozenset({"node_modules", "dist", "build"})
@@ -60,19 +56,9 @@ def filtered_workspace_hashes(
     }
 
 
-def copy_workspace_tree(src: Path, dst: Path, *, link_env_dirs: bool = False) -> None:
-    """Copy `src` into `dst`, leaving out ignored folders, credential files and links.
-
-    `link_env_dirs` links top-level `.venv`, `venv` and `node_modules` into the copy, so a
-    harness can run the project's tests there. Commands that write into them change the real
-    folders, so they still need the user's approval.
-    """
-    if link_env_dirs:
-        dst.mkdir(parents=True, exist_ok=True)
-        for name in LINKED_ENV_DIRS:
-            env_dir = src / name
-            if env_dir.is_dir() and not env_dir.is_symlink() and not (dst / name).exists():
-                (dst / name).symlink_to(env_dir.resolve(), target_is_directory=True)
+def copy_workspace_tree(src: Path, dst: Path) -> None:
+    """Copy `src` into `dst`, leaving out ignored folders (`.venv`, `node_modules`, ...),
+    credential files, and symlinks so nothing in the copy can mutate `src`."""
     for dirpath, dirnames, filenames in os.walk(src):
         rel_dir = Path(dirpath).relative_to(src)
         dirnames[:] = [
@@ -337,9 +323,21 @@ class FolderChange:
 
 
 @dataclass
+class ApplyResult:
+    """Outcome of `IsolatedWorkspace.apply()` after conflict and TOCTOU verification."""
+
+    applied: bool
+    files_applied: int = 0
+    conflicts: list[str] = field(default_factory=list)
+    stale_files: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
 class IsolatedWorkspace:
     """Isolated copy of a project (and optional `/add-dir` folders) with base hashes,
-    3-way conflict diffing, atomic apply, generated-folder moves, and cleanup."""
+    unified 3-way conflict diffing, fail-closed TOCTOU `apply()`, generated-dir moves,
+    and cleanup."""
 
     root: Path
     project: tuple[Path, Path]
@@ -372,7 +370,6 @@ class IsolatedWorkspace:
         *,
         project_copy: Path | None = None,
         extras_root: Path | None = None,
-        link_env_dirs: bool = False,
         exclude_prefixes: Sequence[str] = (),
         temp_prefix: str = "atlas-copy-",
     ) -> IsolatedWorkspace:
@@ -409,7 +406,7 @@ class IsolatedWorkspace:
             ws.base[real_project] = filtered_workspace_hashes(
                 real_project, exclude_sensitive=True, exclude_prefixes=prefixes
             )
-            copy_workspace_tree(real_project, copy_dir, link_env_dirs=link_env_dirs)
+            copy_workspace_tree(real_project, copy_dir)
 
             if real_extras:
                 if extras_root is not None:
@@ -462,24 +459,14 @@ class IsolatedWorkspace:
             cleanup_paths=[copy_resolved],
         )
 
-    def stale_folders(self) -> list[str]:
-        """Labels of real folders that changed anywhere since the copy was created."""
-        stale: list[str] = []
-        for idx, (real, _copy) in enumerate(self.pairs):
-            now = filtered_workspace_hashes(
-                real, exclude_sensitive=True, exclude_prefixes=self.exclude_prefixes
-            )
-            if now != self.base.get(real, {}):
-                stale.append("project" if idx == 0 else str(real))
-        return stale
+    def changes(self, *, max_diff_chars: int = 12_000) -> list[FolderChange]:
+        """Compute per-folder 3-way changes against `base`, unified diffs, and conflicts.
 
-    def changes(
-        self,
-        *,
-        max_diff_chars: int = 12_000,
-        against_base: bool = False,
-    ) -> list[FolderChange]:
-        """Compute per-folder changes, unified diffs, 3-way conflicts, and hash states."""
+        One rule everywhere:
+        - Agent edits are `copy != base` (disjoint user edits in `real` are ignored).
+        - Files where `real` already equals `copy` are no-ops (not conflicts).
+        - Files where `real != base` and `real != copy` are recorded in `conflicts`.
+        """
         out: list[FolderChange] = []
         for real, copy in self.pairs:
             if not copy.is_dir():
@@ -492,34 +479,25 @@ class IsolatedWorkspace:
             )
             before = self.base.get(real, {})
 
-            if against_base:
-                changed = sorted(
-                    rel
-                    for rel in set(before) | set(now_copy)
-                    if before.get(rel) != now_copy.get(rel)
-                )
-                created = [r for r in changed if r not in before]
-                deleted = [r for r in changed if r not in now_copy]
-                modified = [r for r in changed if r in before and r in now_copy]
-                diff_order = changed
-            else:
-                real_keys = set(now_real)
-                copy_keys = set(now_copy)
-                created = sorted(copy_keys - real_keys)
-                deleted = sorted(real_keys - copy_keys)
-                modified = sorted(k for k in (real_keys & copy_keys) if now_real[k] != now_copy[k])
-                diff_order = [*modified, *created, *deleted]
-
-            if not (created or modified or deleted):
+            changed = sorted(
+                rel
+                for rel in set(before) | set(now_copy)
+                if before.get(rel) != now_copy.get(rel)
+                and now_real.get(rel) != now_copy.get(rel)
+            )
+            if not changed:
                 continue
 
+            created = [r for r in changed if r not in before]
+            deleted = [r for r in changed if r not in now_copy]
+            modified = [r for r in changed if r in before and r in now_copy]
             conflicts = [
                 rel
-                for rel in diff_order
+                for rel in changed
                 if now_real.get(rel) != before.get(rel) and now_real.get(rel) != now_copy.get(rel)
             ]
-            diff_text = _unified_diff_text(real, copy, diff_order, max_diff_chars=max_diff_chars)
-            state = {rel: (now_real.get(rel), now_copy.get(rel)) for rel in diff_order}
+            diff_text = _unified_diff_text(real, copy, changed, max_diff_chars=max_diff_chars)
+            state = {rel: (now_real.get(rel), now_copy.get(rel)) for rel in changed}
             out.append(
                 FolderChange(
                     real=real,
@@ -534,28 +512,6 @@ class IsolatedWorkspace:
             )
         return out
 
-    def conflicts(self, changes: Sequence[FolderChange], *, three_way: bool = True) -> list[str]:
-        """Files in `changes` that also changed in the real folder since the copy was made."""
-        clashes: list[str] = []
-        for change in changes:
-            now_real = filtered_workspace_hashes(
-                change.real, exclude_sensitive=True, exclude_prefixes=self.exclude_prefixes
-            )
-            now_copy = (
-                filtered_workspace_hashes(
-                    change.copy, exclude_sensitive=True, exclude_prefixes=self.exclude_prefixes
-                )
-                if three_way
-                else {}
-            )
-            before = self.base.get(change.real, {})
-            for rel in change.files:
-                if now_real.get(rel) != before.get(rel) and (
-                    not three_way or now_real.get(rel) != now_copy.get(rel)
-                ):
-                    clashes.append(str(change.real / rel))
-        return clashes
-
     def combined_diff(
         self, changes: Sequence[FolderChange], *, headers: bool | None = None
     ) -> str:
@@ -563,8 +519,72 @@ class IsolatedWorkspace:
         use_headers = len(self.pairs) > 1 if headers is None else headers
         return combined_diff(changes, headers=use_headers)
 
-    def apply(self, changes: Sequence[FolderChange], *, move_generated: bool = True) -> str:
-        """Apply all changes atomically and optionally relocate generated dirs from the project."""
+    def apply(
+        self,
+        changes: Sequence[FolderChange],
+        *,
+        overwrite_conflicts: bool = False,
+        move_generated: bool = True,
+    ) -> ApplyResult:
+        """Verify conflicts and TOCTOU state right before writing, then apply atomically.
+
+        Fail-closed pre-flight across all folders before any file is written:
+        1. If any target file's `real` or `copy` hash drifted since `changes()` was computed
+           (or the copy's changed-file set drifted), nothing is written and `stale_files`
+           is returned — even when `overwrite_conflicts=True`.
+        2. If any target file conflicts with `real` (`real != base and real != copy`) and
+           `overwrite_conflicts=False`, nothing is written and `conflicts` is returned.
+        """
+        conflicts: list[str] = []
+        stale_files: list[str] = []
+
+        for change in changes:
+            real_resolved = change.real.resolve()
+            now_real = filtered_workspace_hashes(
+                real_resolved, exclude_sensitive=True, exclude_prefixes=self.exclude_prefixes
+            )
+            now_copy = filtered_workspace_hashes(
+                change.copy, exclude_sensitive=True, exclude_prefixes=self.exclude_prefixes
+            )
+            before = self.base.get(real_resolved, self.base.get(change.real, {}))
+
+            current_changed = {
+                rel
+                for rel in set(before) | set(now_copy)
+                if before.get(rel) != now_copy.get(rel)
+                and now_real.get(rel) != now_copy.get(rel)
+            }
+            expected_files = set(change.files)
+            for drifted in sorted(current_changed ^ expected_files):
+                stale_files.append(str(real_resolved / drifted))
+
+            for rel in change.files:
+                label = str(real_resolved / rel)
+                if change.state:
+                    expected_pair = change.state.get(rel)
+                    actual_pair = (now_real.get(rel), now_copy.get(rel))
+                    if expected_pair != actual_pair and label not in stale_files:
+                        stale_files.append(label)
+                if (
+                    now_real.get(rel) != before.get(rel)
+                    and now_real.get(rel) != now_copy.get(rel)
+                    and label not in conflicts
+                ):
+                    conflicts.append(label)
+
+        if stale_files:
+            return ApplyResult(
+                applied=False,
+                conflicts=conflicts,
+                stale_files=stale_files,
+            )
+        if conflicts and not overwrite_conflicts:
+            return ApplyResult(
+                applied=False,
+                conflicts=conflicts,
+            )
+
+        files_applied = 0
         for change in changes:
             apply_workspace_changes(
                 change.copy,
@@ -573,10 +593,12 @@ class IsolatedWorkspace:
                 modified=change.modified,
                 deleted=change.deleted,
             )
-        if not move_generated:
-            return ""
-        moved, venvs = move_generated_dirs(self.project_copy, self.project_real)
-        return generated_dirs_note(moved, venvs)
+            files_applied += len(change.files)
+        note = ""
+        if move_generated:
+            moved, venvs = move_generated_dirs(self.project_copy, self.project_real)
+            note = generated_dirs_note(moved, venvs)
+        return ApplyResult(applied=True, files_applied=files_applied, note=note)
 
     def added_folders_note(self, *, one_diff: bool = False) -> str:
         """Prompt lines mapping each added folder to its copy ("" without added folders)."""
@@ -608,9 +630,9 @@ def added_folders_note(copies: IsolatedWorkspace) -> str:
 
 
 __all__ = [
+    "ApplyResult",
     "FolderChange",
     "IsolatedWorkspace",
-    "LINKED_ENV_DIRS",
     "MOVABLE_GENERATED_DIRS",
     "UNMOVABLE_GENERATED_DIRS",
     "added_folders_note",

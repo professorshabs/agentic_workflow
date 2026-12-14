@@ -136,3 +136,13 @@ async def test_scripted_ui_drives_sandbox_apply_end_to_end_and_legacy_hooks_remo
     assert (sess.real_workspace / "hello.txt").read_text(encoding="utf-8") == "v1\n"
     assert any("Overwrite your version?" in q for q in ui.confirm_questions)
     assert any("Apply the sandbox build" in t for t in ui.pick_titles)
+
+    # ScriptedUI also drives _harness_works_in_folder and _approval_cb without mutating sess._*.
+    sess2, _ = _session(tmp_path / "s2", CFG + "  plan_review: false\n")
+    ui2 = ScriptedUI(picks=["yes"], confirms=[True], interactive=True)
+    sess2.ui = ui2
+    assert await sess2._harness_works_in_folder() is True
+    assert any("Trust " in q for q in ui2.confirm_questions)
+    decision = await sess2._approval_cb("write_file", "Write a.py", "+x = 1")
+    assert decision == "yes"
+    assert any("Write a.py" in t for t in ui2.pick_titles)

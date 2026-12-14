@@ -311,6 +311,11 @@ def is_protected_system_path(
             candidates.append(str(p.resolve()))
         except OSError:
             pass
+    elif match_subpath_anywhere:
+        try:
+            candidates.append(str(Path(text).resolve()))
+        except OSError:
+            pass
     homes = [str(resolved_home_arg).rstrip("/")]
     try:
         resolved_home = str(resolved_home_arg.resolve()).rstrip("/")
@@ -341,7 +346,12 @@ def is_protected_system_path(
                 target = os.path.normpath(f"{home_s}/{sub}")
                 matched = inside(cand, target) or (
                     match_subpath_anywhere
-                    and (f"/{sub}/" in posix or posix.endswith(f"/{sub}"))
+                    and (
+                        posix == sub
+                        or posix.startswith(f"{sub}/")
+                        or f"/{sub}/" in posix
+                        or posix.endswith(f"/{sub}")
+                    )
                 )
                 if not matched:
                     continue
@@ -361,12 +371,12 @@ def _is_sensitive(raw: str, home: Path, *, workspace_root: Path | None = None) -
 def _workspace_relative_for_check(raw: str, workspace_root: Path, home: Path) -> Path:
     text = _expand_home(raw, home)
     cand = Path(text)
-    if cand.is_absolute():
-        try:
-            return cand.resolve().relative_to(workspace_root.resolve())
-        except (OSError, ValueError):
-            return Path(cand.name)
-    return cand
+    ws_resolved = workspace_root.resolve()
+    target = cand if cand.is_absolute() else (ws_resolved / cand)
+    try:
+        return target.resolve().relative_to(ws_resolved)
+    except (OSError, ValueError):
+        return Path(os.path.normpath(text)) if not cand.is_absolute() else Path(cand.name)
 
 
 def _outside(raw: str, workspace_root: Path, home: Path) -> bool:

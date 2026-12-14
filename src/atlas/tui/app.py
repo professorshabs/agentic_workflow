@@ -519,7 +519,7 @@ class AtlasInteractiveSession:
         folder, or a session worktree (already isolated). Asks once per terminal session."""
         if self._worktree_dir is not None or self._sandbox is not None or self.folder_trusted():
             return True
-        if not self._interactive or self._trust_asked:
+        if not self.ui.interactive or self._trust_asked:
             return False
         self._trust_asked = True
         folder = self._real_workspace
@@ -1433,7 +1433,7 @@ class AtlasInteractiveSession:
         else:
             self.renderer.render_notice(f"{title}\n  {preview}", style="cyan")
 
-        if self._use_interactive_picker():
+        if self.ui.use_interactive_picker():
             # Deny is highlighted first: a stray Enter must never approve (the old text
             # prompt defaulted to "no" too). Letters match the old `[y/n/a]` prompt.
             cards = [
@@ -2284,7 +2284,7 @@ class AtlasInteractiveSession:
                     self.router.backend_for("builder"),
                     self.router.chat_config().get("local_bootstrap"),
                     on_status=self.renderer.render_bootstrap_line,
-                    confirm_unload_fn=self._confirm_yes_no,
+                    confirm_unload_fn=self.ui.confirm_yes_no,
                 )
                 if not self.bootstrap_result.ready:
                     self.renderer.render_error(self.bootstrap_result.reason)
@@ -2334,7 +2334,7 @@ class AtlasInteractiveSession:
                     self.router.backend_for("builder"),
                     self.router.chat_config().get("local_bootstrap"),
                     on_status=self.renderer.render_bootstrap_line,
-                    confirm_unload_fn=self._confirm_yes_no,
+                    confirm_unload_fn=self.ui.confirm_yes_no,
                 )
             else:
                 if (

@@ -208,6 +208,37 @@ def test_policy_rail_flags_all_workspace_sensitive_writes_and_keeps_examples_saf
     example = rail.analyze("write_file", {"path": ".env.example"}, workspace_root=tmp_path)
     assert example.risk is SecurityRisk.LOW and not example.hard_deny
 
+    # Relative symlink to .env is caught, and normalized secrets/../safe.txt is LOW.
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "link.txt").symlink_to(tmp_path / ".env")
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "safe.txt").write_text("ok\n", encoding="utf-8")
+    sym_verdict = rail.analyze("write_file", {"path": "link.txt"}, workspace_root=tmp_path)
+    assert sym_verdict.risk is SecurityRisk.HIGH and sym_verdict.rule_id == "secret-file"
+    norm_verdict = rail.analyze(
+        "write_file", {"path": "secrets/../safe.txt"}, workspace_root=tmp_path
+    )
+    assert norm_verdict.risk is SecurityRisk.LOW and not norm_verdict.hard_deny
+
+
+def test_is_protected_path_catches_relative_paths_and_relative_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.skill_gen.resolve import is_protected_path
+
+    personal_dir = tmp_path / "Documents" / "brain" / "personal"
+    personal_dir.mkdir(parents=True)
+    secret_note = personal_dir / "diary.md"
+    secret_note.write_text("private\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "harmless_link.md").symlink_to(secret_note)
+
+    monkeypatch.chdir(work)
+    assert is_protected_path(Path("./harmless_link.md")) is True
+    assert is_protected_path(Path("Documents/brain/personal/diary.md")) is True
+    assert is_protected_path(Path("./Documents/brain/personal/diary.md")) is True
+
 
 def test_apply_policy_choice_persists_auto_edit_even_inside_plan_sandbox(tmp_path: Path) -> None:
     from rich.console import Console

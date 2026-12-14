@@ -334,3 +334,61 @@ def test_apply_fails_closed_when_change_state_is_missing_and_is_multi_folder_ato
         assert (extra / "b.txt").read_text(encoding="utf-8") == "user-b\n"
     finally:
         ws.cleanup()
+
+
+def test_isolated_workspace_preserves_and_applies_github_workflows(tmp_path: Path) -> None:
+    real = tmp_path / "project"
+    (real / ".github" / "workflows").mkdir(parents=True)
+    (real / ".github" / "workflows" / "ci.yml").write_text("name: CI v1\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace.create(real)
+    try:
+        copy_ci = ws.project_copy / ".github" / "workflows" / "ci.yml"
+        assert copy_ci.is_file()
+        assert copy_ci.read_text(encoding="utf-8") == "name: CI v1\n"
+
+        copy_ci.write_text("name: CI v2\n", encoding="utf-8")
+        new_wf = ws.project_copy / ".github" / "workflows" / "release.yml"
+        new_wf.write_text("name: Release\n", encoding="utf-8")
+
+        changes = ws.changes()
+        assert len(changes) == 1
+        assert ".github/workflows/ci.yml" in changes[0].modified
+        assert ".github/workflows/release.yml" in changes[0].created
+
+        res = ws.apply(changes)
+        assert res.applied is True
+        assert (real / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8") == (
+            "name: CI v2\n"
+        )
+        assert (real / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8") == (
+            "name: Release\n"
+        )
+    finally:
+        ws.cleanup()
+
+
+def test_apply_validates_all_folders_before_writing_any_folder(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = tmp_path / "project"
+    real.mkdir()
+    (real / "ok.txt").write_text("v0\n", encoding="utf-8")
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "x.txt").write_text("x0\n", encoding="utf-8")
+
+    ws = IsolatedWorkspace.create(real, extras=[extra])
+    try:
+        (ws.project_copy / "ok.txt").write_text("v1\n", encoding="utf-8")
+        (ws.extras[0][1] / "new.txt").write_text("bad\n", encoding="utf-8")
+        changes = ws.changes()
+        # Race: target in added folder becomes a symlink to outside right before apply().
+        (extra / "new.txt").symlink_to(outside / "pwned.txt")
+
+        with pytest.raises(ValueError, match="workspace symlink"):
+            ws.apply(changes)
+        # Project folder MUST remain untouched because all folders are pre-validated first.
+        assert (real / "ok.txt").read_text(encoding="utf-8") == "v0\n"
+    finally:
+        ws.cleanup()

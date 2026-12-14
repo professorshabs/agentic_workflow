@@ -231,7 +231,11 @@ def find_git_changes_outside_app(app_dir: Path, before: tuple[Path, set[str]] | 
 
 
 def snapshot_file_hashes(
-    app_dir: Path, *, skip_escaping_symlinks: bool = False, include_ignored: bool = False
+    app_dir: Path,
+    *,
+    skip_escaping_symlinks: bool = False,
+    include_ignored: bool = False,
+    ignored_dirs: frozenset[str] | set[str] | None = None,
 ) -> dict[str, str]:
     """Return `{rel_path: sha256}` for files inside `app_dir`.
 
@@ -242,13 +246,15 @@ def snapshot_file_hashes(
     """
     if not app_dir.is_dir():
         return {}
+    active_ignored = _WORKSPACE_IGNORED_DIRS if ignored_dirs is None else ignored_dirs
+    allow_github = not include_ignored and ".github" not in active_ignored
     root = app_dir.resolve()
     hashes: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur_dir = Path(dirpath)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
-            if not include_ignored and dname in _WORKSPACE_IGNORED_DIRS:
+            if not include_ignored and dname in active_ignored:
                 continue
             full_dir = cur_dir / dname
             if full_dir.is_symlink():
@@ -260,7 +266,7 @@ def snapshot_file_hashes(
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
-            if not include_ignored and (fname == ".gitkeep" or fname in _WORKSPACE_IGNORED_DIRS):
+            if not include_ignored and (fname == ".gitkeep" or fname in active_ignored):
                 continue
             path = cur_dir / fname
             if path.is_symlink():
@@ -271,11 +277,15 @@ def snapshot_file_hashes(
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
-            rel_str = (
-                rel.as_posix()
-                if include_ignored
-                else _validate_relative_app_path(rel.as_posix())
-            )
+            rel_posix = rel.as_posix()
+            if include_ignored:
+                rel_str = rel_posix
+            elif allow_github and rel.parts and rel.parts[0] == ".github":
+                if any(p in ("", ".", "..") for p in rel.parts):
+                    raise ValueError(f"Unsafe relative path: {rel_posix}")
+                rel_str = rel_posix
+            else:
+                rel_str = _validate_relative_app_path(rel_posix)
             hashes[rel_str] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
 

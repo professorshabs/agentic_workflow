@@ -80,6 +80,11 @@ async def run_scratch_handoff(
     notices: list[str] = []
 
     isolated = IsolatedWorkspace.create(resolved_ws, temp_prefix="atlas-handoff-")
+    copy_prompt = (
+        f"WORKING COPY: you are working in an isolated copy of {resolved_ws}. "
+        "Project dependency folders (.venv, venv, node_modules) are omitted from this copy.\n\n"
+        + prompt_text
+    )
     try:
         invocation: HarnessInvocationResult | None = None
         summary = ""
@@ -97,7 +102,7 @@ async def run_scratch_handoff(
                     provider,
                     model_id,
                     role="builder",
-                    prompt_text=prompt_text,
+                    prompt_text=copy_prompt,
                     app_dir=isolated.project_copy,
                     timeout_seconds=timeout_seconds,
                     sandbox=True,

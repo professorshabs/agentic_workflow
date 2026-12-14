@@ -1048,8 +1048,14 @@ class HarnessChatDriver:
             if isolated is None or permission_mode == "read-only":
                 return ""
             changes = isolated.changes()
-            if not changes or any(c.conflicts for c in changes):
+            if not changes:
                 return ""
+            conflict_files = [rel for c in changes for rel in c.conflicts]
+            if conflict_files:
+                return (
+                    f"Partial changes {self.driver_name} made before stopping conflicted with "
+                    f"edits in your folder ({', '.join(conflict_files[:5])}) and were not applied."
+                )
             if permission_mode == "auto-edit":
                 keep = True
             elif permission_mode == "ask" and diff_approval_cb is not None:
@@ -1068,6 +1074,12 @@ class HarnessChatDriver:
                         f"Atlas applied the {count} file change(s) {self.driver_name} made before "
                         f"it stopped.{res.note}"
                     )
+                clashes = res.stale_files or res.conflicts
+                return (
+                    f"The {count} file change(s) {self.driver_name} made before stopping were not "
+                    f"applied because target file(s) changed while deciding "
+                    f"({', '.join(clashes[:5])})."
+                )
             return (
                 f"The {count} file change(s) {self.driver_name} made before it stopped "
                 "were discarded."
@@ -1102,6 +1114,9 @@ class HarnessChatDriver:
                 )
                 effective_prompt = (
                     f"WORKING COPY: you are working in a copy of the user's folder {resolved_ws}. "
+                    "Project dependency folders (.venv, venv, node_modules) are omitted from this "
+                    "copy so installs cannot mutate the real folder; do not assume pre-installed "
+                    "packages are present here. "
                     f"Atlas applies your file changes to {resolved_ws} when this turn ends, so "
                     "the user will find them there.\n\n" + effective_prompt
                 )
@@ -1285,8 +1300,13 @@ class HarnessChatDriver:
                         res = isolated.apply(changes, move_generated=True)
                         if not res.applied:
                             clashes = res.stale_files or res.conflicts
+                            when = (
+                                "while awaiting approval"
+                                if permission_mode == "ask"
+                                else "before apply"
+                            )
                             status_text += (
-                                "\n\nTarget file(s) changed while awaiting approval "
+                                f"\n\nTarget file(s) changed {when} "
                                 f"({', '.join(clashes[:5])}); its diff was not applied. "
                                 "Review and retry."
                             )

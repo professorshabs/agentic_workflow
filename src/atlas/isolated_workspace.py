@@ -32,9 +32,16 @@ MOVABLE_GENERATED_DIRS = frozenset({"node_modules", "dist", "build"})
 UNMOVABLE_GENERATED_DIRS = frozenset({".venv", "venv"})
 
 
+# Isolated copies omit caches, VCS metadata, and env folders, but KEEP `.github/` so CI
+# workflow edits made in a copy or `/plan` sandbox are never silently dropped.
+_COPY_IGNORED_DIRS = frozenset(_WORKSPACE_IGNORED_DIRS - {".github"})
+
+
 def workspace_hashes(folder: Path) -> dict[str, str]:
     """File hashes of a chat workspace; links to data outside it are skipped, not fatal."""
-    return snapshot_file_hashes(folder, skip_escaping_symlinks=True)
+    return snapshot_file_hashes(
+        folder, skip_escaping_symlinks=True, ignored_dirs=_COPY_IGNORED_DIRS
+    )
 
 
 def filtered_workspace_hashes(
@@ -64,7 +71,7 @@ def copy_workspace_tree(src: Path, dst: Path) -> None:
         dirnames[:] = [
             d
             for d in dirnames
-            if d not in _WORKSPACE_IGNORED_DIRS
+            if d not in _COPY_IGNORED_DIRS
             and not (Path(dirpath) / d).is_symlink()
             and not is_sensitive_relative_path(rel_dir / d)
         ]
@@ -74,7 +81,7 @@ def copy_workspace_tree(src: Path, dst: Path) -> None:
             if (
                 sfile.is_symlink()
                 or not sfile.is_file()
-                or fname in _WORKSPACE_IGNORED_DIRS
+                or fname in _COPY_IGNORED_DIRS
                 or is_sensitive_relative_path(rel_dir / fname)
             ):
                 continue
@@ -128,7 +135,7 @@ def move_generated_dirs(copy_root: Path, real_root: Path) -> tuple[list[str], li
                 shutil.move(str(src), str(dst))
                 moved.append(rel.as_posix())
                 continue
-            if name in _WORKSPACE_IGNORED_DIRS:
+            if name in _COPY_IGNORED_DIRS:
                 continue
             keep.append(name)
         dirnames[:] = keep
@@ -206,15 +213,15 @@ def compute_workspace_diff(
     return diff_text, created, modified, deleted
 
 
-def apply_workspace_changes(
+def _prepare_workspace_changes(
     src_scratch: Path,
     dest_workspace: Path,
     *,
     created: Sequence[str],
     modified: Sequence[str],
     deleted: Sequence[str],
-) -> None:
-    """Atomically copy created/modified files and remove deleted files with strict path guards."""
+) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    """Validate all source and destination paths up front before mutating any file."""
     root = dest_workspace.resolve()
 
     def destination_for(rel: str) -> Path:
@@ -259,7 +266,12 @@ def apply_workspace_changes(
 
     writes = [(destination_for(rel), source_for(rel)) for rel in [*created, *modified]]
     removals = [destination_for(rel) for rel in deleted]
+    return writes, removals
 
+
+def _execute_prepared_changes(
+    writes: Sequence[tuple[Path, Path]], removals: Sequence[Path]
+) -> None:
     for dst, src in writes:
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -275,6 +287,21 @@ def apply_workspace_changes(
     for dst in removals:
         if dst.is_file():
             dst.unlink()
+
+
+def apply_workspace_changes(
+    src_scratch: Path,
+    dest_workspace: Path,
+    *,
+    created: Sequence[str],
+    modified: Sequence[str],
+    deleted: Sequence[str],
+) -> None:
+    """Atomically copy created/modified files and remove deleted files with strict path guards."""
+    writes, removals = _prepare_workspace_changes(
+        src_scratch, dest_workspace, created=created, modified=modified, deleted=deleted
+    )
+    _execute_prepared_changes(writes, removals)
 
 
 def _ensure_isolated(candidate: Path, protected: Sequence[Path], message: str) -> Path:
@@ -582,15 +609,20 @@ class IsolatedWorkspace:
                 conflicts=conflicts,
             )
 
-        files_applied = 0
-        for change in changes:
-            apply_workspace_changes(
+        # Pre-validate every folder's write/delete paths before mutating ANY folder.
+        prepared = [
+            _prepare_workspace_changes(
                 change.copy,
                 change.real,
                 created=change.created,
                 modified=change.modified,
                 deleted=change.deleted,
             )
+            for change in changes
+        ]
+        files_applied = 0
+        for change, (writes, removals) in zip(changes, prepared, strict=True):
+            _execute_prepared_changes(writes, removals)
             files_applied += len(change.files)
         note = ""
         if move_generated:

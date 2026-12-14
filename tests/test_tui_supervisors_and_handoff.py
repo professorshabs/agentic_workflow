@@ -500,3 +500,68 @@ async def test_harness_chat_runs_in_stable_scratch_and_applies_only_after_approv
         import shutil
 
         shutil.rmtree(shallow_ws, ignore_errors=True)
+
+
+async def test_copy_prompts_note_omitted_env_dirs_and_salvage_reports_conflicts(tmp_path) -> None:
+    from atlas.schemas import WorkspaceBuildResult
+    from atlas.tui.supervisors import _REVIEWER_SYSTEM_FULL
+
+    assert ".venv" in _REVIEWER_SYSTEM_FULL and "node_modules" in _REVIEWER_SYSTEM_FULL
+
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("v0\n", encoding="utf-8")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+    router = ModelRouter(cfg)
+
+    seen_prompts: list[str] = []
+
+    class _FailingConflictingClaude:
+        async def run_chat_turn(self, **kwargs):
+            seen_prompts.append(kwargs["prompt_text"])
+            cwd = Path(kwargs["cwd"])
+            (cwd / "app.py").write_text("agent\n", encoding="utf-8")
+            (workspace / "app.py").write_text("user\n", encoding="utf-8")
+            raise RuntimeError("boom")
+
+        async def run_workspace_task(self, **kwargs):
+            seen_prompts.append(kwargs["prompt_text"])
+            return (
+                WorkspaceBuildResult(
+                    app_dir=str(kwargs["app_dir"]),
+                    summary="ok",
+                    harness="claude_code",
+                    model="sonnet",
+                ),
+                HarnessInvocationResult(text="ok", used_model="sonnet", harness="claude_code"),
+            )
+
+    adapter = _FailingConflictingClaude()
+    driver = HarnessChatDriver(
+        driver_name="sonnet", router=router, claude_adapter=adapter  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        await driver.run_turn(
+            user_text="fix app",
+            workspace=workspace,
+            permission_mode="auto-edit",
+            session_workspace=tmp_path / "s" / "harness-workspaces" / "sonnet",
+        )
+    assert ".venv" in seen_prompts[0] and "node_modules" in seen_prompts[0]
+    assert "conflict" in str(exc_info.value).lower() and "app.py" in str(exc_info.value)
+    assert (workspace / "app.py").read_text(encoding="utf-8") == "user\n"
+
+    await run_scratch_handoff(
+        prompt_text="fix app",
+        workspace=workspace,
+        handoff_order=["sonnet"],
+        permission_mode="auto-edit",
+        claude_adapter=adapter,  # type: ignore[arg-type]
+        agy_adapter=adapter,  # type: ignore[arg-type]
+    )
+    assert ".venv" in seen_prompts[1] and "node_modules" in seen_prompts[1]

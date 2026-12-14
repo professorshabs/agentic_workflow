@@ -756,11 +756,12 @@ _REVIEWER_SYSTEM_FULL = _REVIEWER_SYSTEM.replace(
     "and `workspace`, a folder you may read to check facts but must not\n"
     "change (do not create, edit or delete files or run commands that change anything).",
     "`workspace`, a copy of the user's project folder; and `added_folders`, copies of other\n"
-    "folders the user added (real path -> copy). You may read and change files in these copies,\n"
-    "run commands (for example the tests) and read web pages. The user approves each command and\n"
-    "web page as you go, and sees your file changes as a diff to apply or not. Change files only\n"
-    "when the question is about the code or files and a change is needed; keep changes small.\n"
-    "If you changed files, say which and why in `better_answer`.",
+    "folders the user added (real path -> copy). Project dependency folders (.venv, venv,\n"
+    "node_modules) are omitted from these copies so installs cannot mutate the real folder.\n"
+    "You may read and change files in these copies, run commands and read web pages. The user\n"
+    "approves each command and web page as you go, and sees your file changes as a diff to\n"
+    "apply or not. Change files only when the question is about the code or files and a change\n"
+    "is needed; keep changes small. If you changed files, say which and why in `better_answer`.",
 )
 
 _ANSWER_MERGE_SYSTEM = """\

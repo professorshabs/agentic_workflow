@@ -155,6 +155,7 @@ Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgra
 | `src/atlas/trust.py` | Trusted folders: `TrustStore` (`~/.atlas/trusted-folders.json`, written 0600 and atomically) |
 | `src/atlas/tui/plan_review.py`, `src/atlas/review_lenses/` | The `/plan` review schema, merge, formatting, coverage check and check lint; the 14 role/platform review lenses vendored from Lungisi (MIT) and their selection |
 | `src/atlas/tui/effort.py`, `src/atlas/tui/plan_sandbox.py` | Effort levels, agy model variants, labels and `format_duration`; the `/plan` sandbox (`PlanSandbox`, `SandboxChanges`, `run_check`) |
+| `src/atlas/isolated_workspace.py` | Isolated folder copy, 3-way conflict diffing, atomic apply, generated-dir moves, and cleanup (`IsolatedWorkspace`, `FolderChange`) shared by `HarnessChatDriver`, `PlanSandbox`, `run_scratch_handoff`, and `/supervise` |
 | `src/atlas/workspace_checkpoints.py` | Per-turn checkpoints for `/rewind --files` (temporary-index git snapshots; a shadow repo for non-git folders), session worktrees (`--worktree`, `/worktree`), APFS `clonefile` copies, cached file hashes |
 | `src/atlas/installer.py` | `atlas update` and `atlas uninstall` for the `scripts/install.sh` install |
 | `src/atlas/local_bootstrap.py`, `local_models.py` | Local model start-up and discovery |

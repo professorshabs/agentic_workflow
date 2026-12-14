@@ -30,16 +30,11 @@ from atlas.harnesses import (
 )
 from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
 from atlas.harnesses.base import snapshot_file_hashes
+from atlas.isolated_workspace import FolderChange, IsolatedWorkspace, combined_diff
 from atlas.llm_utils import extract_json_object
 from atlas.schemas import StrictModel
 
-from .handoff import (
-    FolderChange,
-    FolderCopies,
-    apply_workspace_changes,
-    combined_diff,
-    copy_folders,
-)
+from .handoff import copy_folders
 from .models import format_supervisor_display, resolve_harness_model
 
 _WORD_RE = re.compile(r"[a-z0-9_]{4,}")
@@ -664,7 +659,7 @@ class SupervisorEdit:
     """A full-access supervisor's copy of the folders and the changes it made there."""
 
     name: str
-    copies: FolderCopies
+    copies: IsolatedWorkspace
     changes: list[FolderChange] = field(default_factory=list)
 
     @property
@@ -715,14 +710,7 @@ async def apply_supervisor_edits(
             if edit.copies.conflicts(edit.changes):
                 notices.append(f"Skipped {who}'s changes: the files changed while you decided.")
                 continue
-            for change in edit.changes:
-                apply_workspace_changes(
-                    change.copy,
-                    change.real,
-                    created=change.created,
-                    modified=change.modified,
-                    deleted=change.deleted,
-                )
+            edit.copies.apply(edit.changes, move_generated=False)
             notices.append(f"Applied {who}'s changes: {files}.")
     finally:
         for edit in edits:

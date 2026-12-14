@@ -56,21 +56,13 @@ from atlas.harnesses import (
 from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.harnesses.local_openai import make_local_summarizer, run_openai_tool_loop
 from atlas.harnesses.process_group import _pid_is_alive
+from atlas.isolated_workspace import IsolatedWorkspace, workspace_hashes
 from atlas.local_models import LocalModelCandidate
 from atlas.router import ModelRouter
 from atlas.skills import resolve_chat_skills, sync_skill_copies
 from atlas.telemetry import api_equivalent_cost
 
-from .handoff import (
-    HandoffResult,
-    _copy_workspace_tree,
-    apply_workspace_changes,
-    compute_workspace_diff,
-    generated_dirs_note,
-    move_generated_dirs,
-    run_scratch_handoff,
-    workspace_hashes,
-)
+from .handoff import HandoffResult, run_scratch_handoff
 from .models import AGY_FALLBACK_MODELS, CLAUDE_CODE_MODELS, resolve_harness_model
 from .supervisors import (
     ConsolidatedGuidance,
@@ -1024,10 +1016,8 @@ class HarnessChatDriver:
         for real in [resolved_ws, *added]:
             if dirs_root == real or real in dirs_root.parents or dirs_root in real.parents:
                 raise ValueError("Copies of added folders must be isolated from the folders.")
-        # (label, real folder, its copy, hashes before the turn); the project comes first.
-        folders: list[tuple[str, Path, Path, dict[str, str]]] = [
-            ("project", resolved_ws, resolved_session_ws, workspace_hashes(resolved_ws))
-        ]
+        base_in_folder = workspace_hashes(resolved_ws)
+        isolated: IsolatedWorkspace | None = None
         turn_marker = resolved_session_ws.parent / f".turn-{os.getpid()}"
         # A build can take an hour: stop on silence, not on total time alone.
         chat_cfg = self.router.chat_config() or {}
@@ -1041,51 +1031,13 @@ class HarnessChatDriver:
         # Where the harness runs: the folder itself (trusted) or this turn's copy.
         work_ws = resolved_ws if in_folder else resolved_session_ws
 
-        def _stale() -> list[str]:
-            return [
-                label for label, real, _copy, base in folders
-                if workspace_hashes(real) != base
-            ]
-
-        def _collect_changes() -> list[
-            tuple[str, Path, Path, str, list[str], list[str], list[str]]
-        ]:
-            found: list[tuple[str, Path, Path, str, list[str], list[str], list[str]]] = []
-            for label, real, copy, _base in folders:
-                if not copy.is_dir():
-                    continue
-                fdiff, created, modified, deleted = compute_workspace_diff(
-                    real, copy, exclude_sensitive=True
-                )
-                if created or modified or deleted:
-                    found.append((label, real, copy, fdiff, created, modified, deleted))
-            return found
-
-        def _diff_of(
-            changes: list[tuple[str, Path, Path, str, list[str], list[str], list[str]]],
-        ) -> str:
-            if len(folders) > 1:
-                return "\n".join(f"# {c[1]}\n{c[3]}" for c in changes)
-            return changes[0][3] if changes else ""
-
-        def _apply_changes(
-            changes: list[tuple[str, Path, Path, str, list[str], list[str], list[str]]],
-        ) -> str:
-            """Apply the diff, then move what install/build commands made (`node_modules/`,
-            `dist/`) into the folder; returns a note for the reply ("" when nothing moved)."""
-            for _label, real, copy, _d, created, modified, deleted in changes:
-                apply_workspace_changes(
-                    copy, real, created=created, modified=modified, deleted=deleted
-                )
-            moved, venvs = move_generated_dirs(resolved_session_ws, resolved_ws)
-            return generated_dirs_note(moved, venvs)
-
         def _folder_changes() -> list[str]:
             """Files changed in the folder this turn (working in the folder)."""
-            before = folders[0][3]
             after = workspace_hashes(resolved_ws)
             return sorted(
-                rel for rel in set(before) | set(after) if before.get(rel) != after.get(rel)
+                rel
+                for rel in set(base_in_folder) | set(after)
+                if base_in_folder.get(rel) != after.get(rel)
             )
 
         async def _salvage_after_failure() -> str:
@@ -1098,9 +1050,9 @@ class HarnessChatDriver:
                     if changed
                     else ""
                 )
-            if permission_mode == "read-only" or _stale():
+            if isolated is None or permission_mode == "read-only" or isolated.stale_folders():
                 return ""
-            changes = _collect_changes()
+            changes = isolated.changes()
             if not changes:
                 return ""
             if permission_mode == "auto-edit":
@@ -1109,13 +1061,13 @@ class HarnessChatDriver:
                 keep = await diff_approval_cb(
                     f"{self.driver_name} stopped before finishing. Apply the changes it made "
                     "before it stopped?",
-                    _diff_of(changes),
+                    isolated.combined_diff(changes),
                 )
             else:
                 keep = False
-            count = sum(len(c[4]) + len(c[5]) + len(c[6]) for c in changes)
-            if keep and not _stale():
-                extra = _apply_changes(changes)
+            count = sum(len(c.files) for c in changes)
+            if keep and not isolated.stale_folders():
+                extra = isolated.apply(changes, move_generated=True)
                 return (
                     f"Atlas applied the {count} file change(s) {self.driver_name} made before "
                     f"it stopped.{extra}"
@@ -1124,6 +1076,7 @@ class HarnessChatDriver:
                 f"The {count} file change(s) {self.driver_name} made before it stopped "
                 "were discarded."
             )
+
         try:
             for private_dir in reversed(resolved_session_ws.parents[:3]):
                 if private_dir == private_dir.anchor or not str(private_dir):
@@ -1136,38 +1089,31 @@ class HarnessChatDriver:
             turn_marker.write_text("", encoding="utf-8")
             if resolved_session_ws.exists():
                 shutil.rmtree(resolved_session_ws)
-            if not in_folder:
-                resolved_session_ws.mkdir(parents=True, mode=0o700)
-                _copy_workspace_tree(resolved_ws, resolved_session_ws, link_env_dirs=True)
+            if dirs_root.exists():
+                shutil.rmtree(dirs_root)
+            add_dirs: list[Path] = []
+            if skill_res.skill_dir_map or skill_copy_root.exists():
+                add_dirs.extend(sync_skill_copies(skill_res.skill_dir_map, skill_copy_root))
+            if in_folder:
+                if added:
+                    add_dirs.extend(added)  # the folders themselves, like the project
+            else:
+                isolated = IsolatedWorkspace.create(
+                    resolved_ws,
+                    extras=added,
+                    project_copy=resolved_session_ws,
+                    extras_root=dirs_root if added else None,
+                    link_env_dirs=True,
+                )
                 effective_prompt = (
                     f"WORKING COPY: you are working in a copy of the user's folder {resolved_ws}. "
                     f"Atlas applies your file changes to {resolved_ws} when this turn ends, so "
                     "the user will find them there.\n\n" + effective_prompt
                 )
-            add_dirs: list[Path] = []
-            if skill_res.skill_dir_map or skill_copy_root.exists():
-                add_dirs.extend(sync_skill_copies(skill_res.skill_dir_map, skill_copy_root))
-            if dirs_root.exists():
-                shutil.rmtree(dirs_root)
-            if added and in_folder:
-                add_dirs.extend(added)  # the folders themselves, like the project
-            elif added:
-                dirs_root.mkdir(parents=True, mode=0o700)
-                mapping: list[str] = []
-                for idx, real in enumerate(added):
-                    copy = dirs_root / f"{idx}-{real.name or 'root'}"
-                    copy.mkdir(mode=0o700)
-                    _copy_workspace_tree(real, copy)
-                    folders.append((str(real), real, copy, workspace_hashes(real)))
-                    add_dirs.append(copy)
-                    mapping.append(f"- {real} is at {copy}")
-                effective_prompt = (
-                    "ADDED FOLDERS: the user also added these folders. Work on them at these "
-                    "copies; your changes come back to the user as one diff.\n"
-                    + "\n".join(mapping)
-                    + "\n\n"
-                    + effective_prompt
-                )
+                if isolated.add_dirs:
+                    add_dirs.extend(isolated.add_dirs)
+                    note = isolated.added_folders_note(one_diff=True)
+                    effective_prompt = f"{note}\n\n{effective_prompt}"
             if add_dirs:
                 extra_dir_kw["add_dirs"] = add_dirs
             try:
@@ -1296,9 +1242,13 @@ class HarnessChatDriver:
             except asyncio.CancelledError:
                 # Esc: keep what was done so far, as edits made before an interrupt are kept
                 # in Claude Code itself; only auto-edit, since there's no one to ask now.
-                if not in_folder and permission_mode == "auto-edit" and not _stale():
+                if (
+                    isolated is not None
+                    and permission_mode == "auto-edit"
+                    and not isolated.stale_folders()
+                ):
                     with contextlib.suppress(Exception):
-                        _apply_changes(_collect_changes())
+                        isolated.apply(isolated.changes(), move_generated=True)
                 raise
             except Exception as exc:
                 note = await _salvage_after_failure()
@@ -1322,14 +1272,14 @@ class HarnessChatDriver:
             if in_folder:
                 if changed := _folder_changes():
                     status_text += f"\n\nChanged in {resolved_ws}: {_short_list(changed)}."
-            elif stale := _stale():
+            elif isolated is not None and (stale := isolated.stale_folders()):
                 status_text += (
                     f"\n\nThe {_folders_label(stale)} changed while the harness was working; "
                     "its diff was not applied. Review and retry."
                 )
-            else:
-                changes = _collect_changes()
-                diff_text = _diff_of(changes)
+            elif isolated is not None:
+                changes = isolated.changes()
+                diff_text = isolated.combined_diff(changes)
                 if permission_mode == "read-only":
                     if changes:
                         status_text += (
@@ -1352,13 +1302,13 @@ class HarnessChatDriver:
                         status_text += (
                             "\n\nChanges were declined and the project folder was left unchanged."
                         )
-                    elif stale := _stale():
+                    elif stale := isolated.stale_folders():
                         status_text += (
                             f"\n\nThe {_folders_label(stale)} changed while awaiting approval; "
                             "its diff was not applied. Review and retry."
                         )
                     else:
-                        status_text += _apply_changes(changes)
+                        status_text += isolated.apply(changes, move_generated=True)
 
             api_cost, _ = api_equivalent_cost(inv.model_dump(mode="json"), self.router.pricing())
             return DriverTurnResult(
@@ -1383,15 +1333,8 @@ class HarnessChatDriver:
             )
         finally:
             # The copy only lives for the turn: nothing of it stays on disk afterwards.
-            try:
-                if resolved_session_ws.is_symlink():
-                    resolved_session_ws.unlink()
-                elif resolved_session_ws.exists():
-                    shutil.rmtree(resolved_session_ws)
-            except OSError:
-                pass
-            if not dirs_root.is_symlink():
-                shutil.rmtree(dirs_root, ignore_errors=True)
+            if isolated is not None:
+                isolated.cleanup()
             with contextlib.suppress(OSError):
                 agy_settings_file.unlink()
             with contextlib.suppress(OSError):

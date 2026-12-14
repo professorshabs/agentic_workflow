@@ -8,25 +8,15 @@ reattach it and an edit you made in the folder meanwhile is never overwritten si
 
 from __future__ import annotations
 
-import difflib
 import json
-import shutil
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from atlas.engine.edit import atomic_write_text
-from atlas.harnesses.base import _is_sensitive_snapshot_path
 from atlas.harnesses.process_group import IdleTimeoutError, run_streaming_lines
+from atlas.isolated_workspace import FolderChange, IsolatedWorkspace
 from atlas.verify import credential_free_env, verify_app
-
-from .handoff import (
-    _copy_workspace_tree,
-    apply_workspace_changes,
-    generated_dirs_note,
-    move_generated_dirs,
-    workspace_hashes,
-)
 
 SANDBOX_DIR = "plan-sandbox"
 SANDBOX_META = "plan-sandbox.json"
@@ -34,14 +24,6 @@ SANDBOX_META = "plan-sandbox.json"
 _ATLAS_DATA_PREFIXES = (".atlas/",)
 _MAX_DIFF_CHARS = 60_000
 _MAX_OUTPUT_CHARS = 6_000
-
-
-def _project_hashes(folder: Path) -> dict[str, str]:
-    return {
-        rel: digest
-        for rel, digest in workspace_hashes(folder).items()
-        if not _is_sensitive_snapshot_path(Path(rel)) and not rel.startswith(_ATLAS_DATA_PREFIXES)
-    }
 
 
 @dataclass
@@ -79,23 +61,29 @@ class PlanSandbox:
     def meta_path(self) -> Path:
         return self.root.parent / SANDBOX_META
 
+    def _isolated(self) -> IsolatedWorkspace:
+        return IsolatedWorkspace.attach(
+            self.real, self.root, base=self.base, exclude_prefixes=_ATLAS_DATA_PREFIXES
+        )
+
     @classmethod
     def create(cls, session_dir: Path, real: Path, check: str | None) -> PlanSandbox:
         root = session_dir / SANDBOX_DIR
         if root.is_symlink():
             root.unlink()
-        elif root.exists():
-            shutil.rmtree(root)
-        root.mkdir(parents=True, mode=0o700)
-        real = real.resolve()
         # A plain copy: nothing is linked back into the real folder (a sandbox `npm install`
         # must not write into your `node_modules`).
-        _copy_workspace_tree(real, root)
+        isolated = IsolatedWorkspace.create(
+            real,
+            project_copy=root,
+            link_env_dirs=False,
+            exclude_prefixes=_ATLAS_DATA_PREFIXES,
+        )
         sandbox = cls(
-            root=root.resolve(),
-            real=real,
+            root=isolated.project_copy,
+            real=isolated.project_real,
             check=check,
-            base=_project_hashes(real),
+            base=dict(isolated.base[isolated.project_real]),
             created_at=datetime.now(UTC).isoformat(),
         )
         sandbox.save()
@@ -134,59 +122,35 @@ class PlanSandbox:
 
     def changes(self) -> SandboxChanges:
         """What the build changed (against the folder as it was when the sandbox was made)."""
-        now_sandbox = _project_hashes(self.root)
-        now_real = _project_hashes(self.real)
-        changed = sorted(
-            rel for rel in set(self.base) | set(now_sandbox)
-            if self.base.get(rel) != now_sandbox.get(rel)
+        found = self._isolated().changes(max_diff_chars=_MAX_DIFF_CHARS, against_base=True)
+        if not found:
+            return SandboxChanges([], [], [], [], "", {})
+        ch = found[0]
+        return SandboxChanges(
+            created=ch.created,
+            modified=ch.modified,
+            deleted=ch.deleted,
+            conflicts=ch.conflicts,
+            diff=ch.diff_text,
+            state=ch.state,
         )
-        created = [r for r in changed if r not in self.base]
-        deleted = [r for r in changed if r not in now_sandbox]
-        modified = [r for r in changed if r in self.base and r in now_sandbox]
-        conflicts = [
-            r for r in changed
-            if now_real.get(r) != self.base.get(r) and now_real.get(r) != now_sandbox.get(r)
-        ]
-        chunks: list[str] = []
-        for rel in changed:
-            old = self.real / rel
-            new = self.root / rel
-            old_lines = (
-                old.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-                if old.is_file()
-                else []
-            )
-            new_lines = (
-                new.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-                if new.is_file()
-                else []
-            )
-            chunks.extend(
-                difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}")
-            )
-        diff = "".join(chunks)
-        if len(diff) > _MAX_DIFF_CHARS:
-            diff = diff[:_MAX_DIFF_CHARS] + "\n... [diff truncated]"
-        state = {rel: (now_real.get(rel), now_sandbox.get(rel)) for rel in changed}
-        return SandboxChanges(created, modified, deleted, conflicts, diff, state)
 
     def apply(self, changes: SandboxChanges) -> str:
         """Copy the build into the start folder; returns a note about moved folders."""
-        apply_workspace_changes(
-            self.root,
-            self.real,
+        folder_change = FolderChange(
+            real=self.real.resolve(),
+            copy=self.root.resolve(),
+            diff_text=changes.diff,
             created=changes.created,
             modified=changes.modified,
             deleted=changes.deleted,
+            conflicts=changes.conflicts,
+            state=changes.state,
         )
-        moved, venvs = move_generated_dirs(self.root, self.real)
-        return generated_dirs_note(moved, venvs)
+        return self._isolated().apply([folder_change], move_generated=True)
 
     def discard(self) -> None:
-        if self.root.is_symlink():
-            self.root.unlink()
-        else:
-            shutil.rmtree(self.root, ignore_errors=True)
+        self._isolated().cleanup()
         self.meta_path.unlink(missing_ok=True)
 
 

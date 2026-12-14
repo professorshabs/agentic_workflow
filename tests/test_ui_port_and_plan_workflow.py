@@ -8,6 +8,7 @@ from pathlib import Path
 from atlas.tui.plan_check_lint import (
     check_shell_syntax,
     lint_check_command,
+    lint_check_command_split,
     lint_plan_structure,
     missing_check_tests,
     plan_check_command,
@@ -65,3 +66,45 @@ def test_tui_delegated_modules_have_no_private_session_attribute_leaks() -> None
         text = (root / name).read_text(encoding="utf-8")
         leaks = pattern.findall(text)
         assert leaks == [], f"{name} still reaches into private session members: {leaks}"
+
+
+def test_real_env_and_credentials_check_lint_stay_blocking_while_grep_is_advisory(
+    tmp_path: Path,
+) -> None:
+    blocking, advisory = lint_check_command_split(
+        "grep -q ok README.md && terraform apply -auto-approve && aws s3 ls"
+    )
+    assert len(advisory) == 1 and "grep" in advisory[0]
+    assert len(blocking) == 2
+    assert any("real environment" in b for b in blocking)
+    assert any("cloud credentials" in b for b in blocking)
+
+    sess, _ = _session(tmp_path)
+    plan_file = tmp_path / "PLAN.md"
+    plan_file.write_text(
+        "## Goal\nDeploy\n"
+        "## Requirements\n| Requirement | Step(s) | Test |\n|---|---|---|\n"
+        "| R1 | 1 | `tests/test_app.py` |\n"
+        "## Approach\nOption A vs Option B.\n"
+        "## Steps\n1. Do it\n"
+        "## Check\n```sh\npytest tests/test_app.py && terraform apply\n```\n",
+        encoding="utf-8",
+    )
+    plan_blocking, plan_advisory = sess.ergonomics._plan_workflow._plan_lint_split(plan_file)
+    assert any("real environment" in item for item in plan_blocking)
+    assert plan_advisory == []
+
+
+def test_quote_aware_check_splitter_handles_compound_bash_and_sh_commands() -> None:
+    plan = (
+        "## Goal\nMonorepo\n"
+        "## Requirements\n| Requirement | Step(s) | Test |\n|---|---|---|\n"
+        "| R1 | 1 | `backend/tests/test_a.py` |\n"
+        "| R2 | 2 | `web/app.test.ts` |\n"
+        "## Steps\n1. Backend\n2. Web\n"
+        "## Check\n```sh\n"
+        "bash -c 'cd backend && pytest tests/test_a.py' && "
+        'sh -c "cd web && npm test"\n'
+        "```\n"
+    )
+    assert missing_check_tests(plan) == []

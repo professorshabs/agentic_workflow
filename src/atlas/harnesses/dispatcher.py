@@ -19,6 +19,12 @@ async def _deny_all(_request: ApprovalRequest) -> ApprovalDecision:
     return ApprovalDecision(False, "No one can approve this here.")
 
 
+def _validate_provider(provider: str) -> str:
+    if provider in ("claude_code", "agy", "antigravity"):
+        return provider
+    raise ValueError(f"Unsupported harness provider: {provider!r}")
+
+
 class HarnessDispatcher:
     """Single deep seam over Claude Code and Antigravity CLI adapters.
 
@@ -52,6 +58,7 @@ class HarnessDispatcher:
         auth: str = "subscription",
     ) -> HarnessInvocationResult:
         """Run a read-only structured (or plain-text) call on `provider`."""
+        _validate_provider(provider)
         if provider == "claude_code":
             tools = ["Read", "Grep", "Glob"] if read_only_tools else None
             return await self.claude.run_structured(
@@ -74,7 +81,7 @@ class HarnessDispatcher:
             json_schema=json_schema,
             timeout_seconds=timeout_seconds,
             cwd=cwd,
-            mode="plan",
+            mode="plan" if read_only_tools else None,
         )
 
     async def run_review_task(
@@ -97,6 +104,7 @@ class HarnessDispatcher:
         auth: str = "subscription",
     ) -> HarnessInvocationResult:
         """Run a full-access review task inside an isolated copy on `provider`."""
+        _validate_provider(provider)
         dirs_list = list(add_dirs) if add_dirs else None
         if provider == "claude_code":
             resolved_approver = (
@@ -153,6 +161,7 @@ class HarnessDispatcher:
         auth: str = "subscription",
     ) -> tuple[WorkspaceBuildResult, HarnessInvocationResult]:
         """Run an isolated workspace editing task (e.g. scratch hand-off) on `provider`."""
+        _validate_provider(provider)
         if provider == "claude_code":
             return await self.claude.run_workspace_task(
                 role=role,

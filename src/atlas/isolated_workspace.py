@@ -120,7 +120,22 @@ def move_generated_dirs(copy_root: Path, real_root: Path) -> tuple[list[str], li
             rel = rel_dir / name
             dst = real_root / rel
             if name in MOVABLE_GENERATED_DIRS or name in UNMOVABLE_GENERATED_DIRS:
-                if dst.exists() or dst.is_symlink() or not dst.parent.is_dir():
+                if dst.exists() or dst.is_symlink():
+                    continue
+                # Reject any symlinked parent directory under `real_root` so a crafted copy
+                # cannot escape the workspace boundary via `shutil.move`.
+                cur = real_root
+                parent_escaped = False
+                for part in rel.parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        parent_escaped = True
+                        break
+                if parent_escaped or not dst.parent.is_dir():
+                    continue
+                try:
+                    dst.parent.resolve().relative_to(real_root)
+                except ValueError:
                     continue
                 if name in UNMOVABLE_GENERATED_DIRS:
                     venvs.append(rel.as_posix())
@@ -241,11 +256,25 @@ def apply_workspace_changes(
             raise ValueError(f"Workspace change escapes project directory: {rel}") from exc
         return target
 
+    src_root = src_scratch.resolve()
+
+    def source_for(rel: str) -> Path:
+        relative = Path(rel)
+        current = src_root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"Refusing to apply scratch symlink: {rel}")
+        target = src_root / relative
+        try:
+            target.resolve().relative_to(src_root)
+        except ValueError as exc:
+            raise ValueError(f"Scratch change escapes copy directory: {rel}") from exc
+        return target
+
     for rel in [*created, *modified]:
-        src = src_scratch / rel
-        if src.is_symlink():
-            raise ValueError(f"Refusing to apply scratch symlink: {rel}")
         dst = destination_for(rel)
+        src = source_for(rel)
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
@@ -356,8 +385,8 @@ class IsolatedWorkspace:
         if project_copy is not None:
             copy_dir = _ensure_isolated(
                 project_copy,
-                [real_project],
-                "Isolated workspace must be isolated from the project folder.",
+                protected,
+                "Isolated workspace must be isolated from the project and added folders.",
             )
             root = copy_dir
             cleanup_paths = [copy_dir]
@@ -386,7 +415,7 @@ class IsolatedWorkspace:
                 if extras_root is not None:
                     extra_parent = _ensure_isolated(
                         extras_root,
-                        protected,
+                        [*protected, copy_dir],
                         "Copies of added folders must be isolated from the folders.",
                     )
                     if extra_parent.exists():
@@ -420,7 +449,11 @@ class IsolatedWorkspace:
     ) -> IsolatedWorkspace:
         """Reattach an existing persisted copy (such as a resumed `/plan` sandbox)."""
         real_resolved = real.resolve()
-        copy_resolved = copy.resolve()
+        copy_resolved = _ensure_isolated(
+            copy,
+            [real_resolved],
+            "Isolated workspace must be isolated from the project folder.",
+        )
         return cls(
             root=copy_resolved,
             project=(real_resolved, copy_resolved),

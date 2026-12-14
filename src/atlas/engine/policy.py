@@ -133,12 +133,21 @@ CLAUDE_SENSITIVE_READ_RULES: tuple[str, ...] = (
     "Read(**/.env.*)",
     "Read(**/.envrc)",
     "Read(**/.netrc)",
+    "Read(**/.npmrc)",
+    "Read(**/.pypirc)",
     "Read(**/*.pem)",
     "Read(**/*.key)",
+    "Read(**/*.p12)",
+    "Read(**/*.pfx)",
+    "Read(**/*.tfstate)",
+    "Read(**/*.token)",
     "Read(**/id_rsa)",
     "Read(**/id_ed25519)",
     "Read(**/credentials.json)",
     "Read(**/secrets.json)",
+    "Read(**/.aws/**)",
+    "Read(**/.ssh/**)",
+    "Read(**/secrets/**)",
 )
 
 
@@ -731,7 +740,11 @@ class SessionPolicy:
         if assessment.hard_deny:
             return "deny"
         if self.permission_mode == "read-only":
-            return "allow" if tool_name in READ_ONLY_TOOLS else "deny"
+            if tool_name in READ_ONLY_TOOLS:
+                return "allow"
+            if tool_name == "web_fetch":
+                return "allow" if self.allow_web else "ask"
+            return "deny"
         if tool_name in SHELL_TOOLS:
             cmd = str(args.get("command") or "")
             ruled = self._rule_for(cmd)

@@ -473,12 +473,25 @@ _AGY_HELP_FLAGS: dict[str, frozenset[str]] = {}
 _AGY_WARNED: set[str] = set()
 
 
-async def _agy_help_flags(binary: str, env: dict[str, str]) -> frozenset[str]:
-    cached = _AGY_HELP_FLAGS.get(binary)
-    if cached is not None:
-        return cached
+async def _agy_help_flags(
+    binary: str, env: dict[str, str], *, runner: CLIRunner | None = None
+) -> frozenset[str]:
+    if runner is None:
+        cached = _AGY_HELP_FLAGS.get(binary)
+        if cached is not None:
+            return cached
     try:
-        _rc, out, err = await _run_agy([binary, "--help"], env=env, timeout_seconds=10.0)
+        if runner is not None:
+            _rc, out, err = await run_streaming_or_raise(
+                [binary, "--help"],
+                env=env,
+                cwd=None,
+                timeout_seconds=10.0,
+                cli_name="Antigravity CLI",
+                runner=runner,
+            )
+        else:
+            _rc, out, err = await _run_agy([binary, "--help"], env=env, timeout_seconds=10.0)
     except HarnessError:
         return frozenset()  # not cached: the next call may succeed
     text = f"{out}\n{err}"
@@ -486,7 +499,8 @@ async def _agy_help_flags(binary: str, env: dict[str, str]) -> frozenset[str]:
     if "stream-json" in text:
         flags.add("stream-json")
     found = frozenset(flags)
-    _AGY_HELP_FLAGS[binary] = found
+    if runner is None:
+        _AGY_HELP_FLAGS[binary] = found
     return found
 
 
@@ -503,6 +517,7 @@ async def _agy_optional_args(
     effort: str | None = None,
     add_dirs: list[Path] | None = None,
     settings_path: Path | None = None,
+    runner: CLIRunner | None = None,
 ) -> list[str]:
     """Extra `agy` flags for the options that were set; empty when none were.
 
@@ -511,7 +526,11 @@ async def _agy_optional_args(
     """
     if effort is None and not add_dirs and settings_path is None:
         return []
-    flags = await _agy_help_flags(binary, env)
+    flags = (
+        await _agy_help_flags(binary, env, runner=runner)
+        if runner is not None
+        else await _agy_help_flags(binary, env)
+    )
     out: list[str] = []
     if effort is not None:
         level = str(effort).strip().lower()
@@ -742,20 +761,38 @@ class AntigravityCLIAdapter(HarnessAdapter):
         which_fn = self._runner.which if self._runner is not None else shutil.which
         return resolve_cli_binary("agy", which_fn=which_fn)
 
+    async def _exec(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        timeout_seconds: float,
+        cwd: Path | None = None,
+    ) -> tuple[int, str, str]:
+        if self._runner is not None:
+            is_probe = any(flag in args for flag in ("--version", "--help", "models"))
+            if not is_probe:
+                cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("agy")
+                if cooldown_reason:
+                    raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
+            return await run_streaming_or_raise(
+                args,
+                env=env,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                cli_name="Antigravity CLI",
+                runner=self._runner,
+            )
+        if cwd is not None:
+            return await _run_agy(args, env=env, timeout_seconds=timeout_seconds, cwd=cwd)
+        return await _run_agy(args, env=env, timeout_seconds=timeout_seconds)
+
     async def _version(self, binary: str) -> str | None:
         async def _probe() -> str | None:
             try:
-                if self._runner is not None:
-                    rc, out, _ = await self._runner.run_streaming(
-                        [binary, "--version"],
-                        env=_antigravity_env(),
-                        cwd=None,
-                        timeout_seconds=5.0,
-                    )
-                else:
-                    rc, out, _ = await _run_agy(
-                        [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
-                    )
+                rc, out, _ = await self._exec(
+                    [binary, "--version"], env=_antigravity_env(), timeout_seconds=5.0
+                )
                 if rc == 0 and out.strip():
                     return out.strip().splitlines()[0]
             except Exception:
@@ -774,7 +811,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
         if not binary:
             return []
         try:
-            rc, out, _ = await _run_agy(
+            rc, out, _ = await self._exec(
                 [binary, "models"], env=_antigravity_env(auth), timeout_seconds=timeout_seconds
             )
         except Exception:
@@ -803,7 +840,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
         env = _antigravity_env(auth)
         auth_mode = _agy_auth_mode(env)
         try:
-            rc, out, err = await _run_agy([binary, "models"], env=env, timeout_seconds=15.0)
+            rc, out, err = await self._exec([binary, "models"], env=env, timeout_seconds=15.0)
         except HarnessError as exc:
             rc, out, err = 1, "", str(exc)
         combined = f"{out}\n{err}".strip()
@@ -897,8 +934,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 ro_path = Path(tmpdir) / "read_only_settings.json"
                 ro_path.write_text(json.dumps(_READ_ONLY_SETTINGS), encoding="utf-8")
                 effective_settings = ro_path
-            optional = await _agy_optional_args(
-                binary, env, effort=effort, add_dirs=add_dirs, settings_path=effective_settings
+            optional = (
+                await _agy_optional_args(
+                    binary,
+                    env,
+                    effort=effort,
+                    add_dirs=add_dirs,
+                    settings_path=effective_settings,
+                    runner=self._runner,
+                )
+                if self._runner is not None
+                else await _agy_optional_args(
+                    binary, env, effort=effort, add_dirs=add_dirs, settings_path=effective_settings
+                )
             )
             args = [
                 binary,
@@ -921,7 +969,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 schema_path.write_text(json.dumps(json_schema), encoding="utf-8")
                 args.extend(["--json-schema", str(schema_path)])
             run_cwd = cwd if cwd is not None else Path(tmpdir)
-            rc, out, err = await _run_agy(
+            rc, out, err = await self._exec(
                 args, env=env, timeout_seconds=timeout_seconds + 10.0, cwd=run_cwd
             )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
@@ -1030,10 +1078,28 @@ class AntigravityCLIAdapter(HarnessAdapter):
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
-        optional = await _agy_optional_args(
-            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+        optional = (
+            await _agy_optional_args(
+                binary,
+                env,
+                effort=effort,
+                add_dirs=add_dirs,
+                settings_path=settings_path,
+                runner=self._runner,
+            )
+            if self._runner is not None
+            else await _agy_optional_args(
+                binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+            )
         )
-        use_stream = stream_json and "stream-json" in await _agy_help_flags(binary, env)
+        use_stream = False
+        if stream_json:
+            help_flags = (
+                await _agy_help_flags(binary, env, runner=self._runner)
+                if self._runner is not None
+                else await _agy_help_flags(binary, env)
+            )
+            use_stream = "stream-json" in help_flags
         args = [
             binary,
             "-p",
@@ -1091,7 +1157,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     stream_fn=run_streaming_lines,
                 )
         else:
-            rc, out, err = await _run_agy(
+            rc, out, err = await self._exec(
                 args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=cwd.resolve()
             )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
@@ -1169,8 +1235,19 @@ class AntigravityCLIAdapter(HarnessAdapter):
 
         version = await self._version(binary)
         env = _antigravity_env(auth)
-        optional = await _agy_optional_args(
-            binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+        optional = (
+            await _agy_optional_args(
+                binary,
+                env,
+                effort=effort,
+                add_dirs=add_dirs,
+                settings_path=settings_path,
+                runner=self._runner,
+            )
+            if self._runner is not None
+            else await _agy_optional_args(
+                binary, env, effort=effort, add_dirs=add_dirs, settings_path=settings_path
+            )
         )
         app_dir.mkdir(parents=True, exist_ok=True)
         resolved_app_dir = app_dir.resolve()
@@ -1193,7 +1270,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
             f"{max(1, int(timeout_seconds))}s",
         ]
         started = time.monotonic()
-        rc, out, err = await _run_agy(
+        rc, out, err = await self._exec(
             args, env=env, timeout_seconds=timeout_seconds + 15.0, cwd=resolved_app_dir
         )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)

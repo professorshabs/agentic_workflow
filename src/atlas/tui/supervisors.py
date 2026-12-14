@@ -27,7 +27,7 @@ from atlas.harnesses import (
     HarnessDispatcher,
     HarnessInvocationResult,
 )
-from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
+from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.harnesses.base import snapshot_file_hashes
 from atlas.isolated_workspace import FolderChange, IsolatedWorkspace, combined_diff
 from atlas.llm_utils import extract_json_object
@@ -728,10 +728,6 @@ async def apply_supervisor_edits(
     return notices
 
 
-async def _deny_all(request: ApprovalRequest) -> ApprovalDecision:
-    return ApprovalDecision(False, "No one can approve this here.")
-
-
 _REVIEWER_SYSTEM = """\
 You are a senior expert reviewing another AI model's answer to a user's question.
 The brief (JSON) holds: `question`; `answer`, written by `answered_by`; `focus`, what the user
@@ -892,7 +888,7 @@ async def review_answer_parallel(
             timeout_seconds=max(timeout_seconds, 600.0),
             max_budget_usd=2.00,
         )
-        edit.changes = await asyncio.to_thread(copies.changes)
+        edit.changes = await asyncio.to_thread(copies.changes, against_base=True)
         return res
 
     async def _review(harness: str, model_id: str, name: str) -> ReviewerReport:

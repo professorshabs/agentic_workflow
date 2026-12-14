@@ -139,3 +139,72 @@ def test_isolation_guards_and_attach_rehydrate(tmp_path: Path) -> None:
     assert reattached.stale_folders() == ["project"]
     reattached.cleanup()
     assert not copy_dir.exists()
+
+
+def test_move_generated_dirs_skips_symlinked_parent_in_real_workspace(tmp_path: Path) -> None:
+    from atlas.isolated_workspace import move_generated_dirs
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "packages").mkdir()
+    (real / "packages" / "app").symlink_to(outside)
+
+    copy = tmp_path / "copy"
+    nm = copy / "packages" / "app" / "node_modules"
+    nm.mkdir(parents=True)
+    (nm / "pkg.js").write_text("x", encoding="utf-8")
+
+    moved, venvs = move_generated_dirs(copy, real)
+    assert moved == [] and venvs == []
+    assert not (outside / "node_modules").exists()
+    assert nm.exists()
+
+
+def test_apply_workspace_changes_blocks_intermediate_scratch_symlink_and_bad_rel(
+    tmp_path: Path,
+) -> None:
+    from atlas.isolated_workspace import apply_workspace_changes
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "sub").symlink_to(outside)
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    with pytest.raises(ValueError, match="scratch symlink"):
+        apply_workspace_changes(
+            scratch, dest, created=["sub/secret.txt"], modified=[], deleted=[]
+        )
+    assert not (dest / "sub" / "secret.txt").exists()
+
+    with pytest.raises(ValueError, match="Unsafe workspace change path"):
+        apply_workspace_changes(
+            scratch, dest, created=["../outside/secret.txt"], modified=[], deleted=[]
+        )
+
+
+def test_isolated_workspace_guards_overlap_with_extras_and_attach(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "keep.txt").write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="isolated"):
+        IsolatedWorkspace.create(proj, [extra], project_copy=extra)
+    assert (extra / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    copy_dir = tmp_path / "copy_dir"
+    with pytest.raises(ValueError, match="isolated"):
+        IsolatedWorkspace.create(proj, [extra], project_copy=copy_dir, extras_root=copy_dir / "ex")
+
+    with pytest.raises(ValueError, match="isolated"):
+        IsolatedWorkspace.attach(proj, proj / "nested", base={})

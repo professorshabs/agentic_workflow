@@ -154,7 +154,6 @@ _NEGATED_GREP_RE = re.compile(r"^!\s*(?:grep|egrep|fgrep|rg|git\s+grep)\s")
 _ENV_PREFIX_RE = re.compile(
     r"""^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+)+"""
 )
-_LINT_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
 
 
 def _has_unquoted_pipe(part: str) -> bool:
@@ -170,37 +169,108 @@ def _has_unquoted_pipe(part: str) -> bool:
     return False
 
 
-def lint_check_command(check: str) -> list[str]:
-    """Flag bare/negated `grep`, real-environment commands, and cloud-credential commands."""
-    issues: list[str] = []
-    for raw in _LINT_SPLIT_RE.split(check):
+def _split_shell_segments(command: str, *, split_pipe: bool) -> list[str]:
+    """Split a shell command on unquoted control operators (`&&`, `||`, `;`, `\\n`, and
+    optionally `|`), keeping quoted strings like `bash -c 'cd sub && pytest'` intact."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                quote = ""
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ";\n":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if command[i : i + 2] in ("&&", "||"):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if split_pipe and ch == "|":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def lint_check_command_split(check: str) -> tuple[list[str], list[str]]:
+    """Split check-command lint into `(blocking, advisory)`.
+
+    Real-environment mutations and cloud-credential requirements are blocking; bare or
+    negated `grep` checks are advisory (flagged to reviewers and the user without forcing
+    a revision when supervisors approve).
+    """
+    blocking: list[str] = []
+    advisory: list[str] = []
+    for raw in _split_shell_segments(check, split_pipe=False):
         part = raw.strip()
         if not part:
             continue
         cmd = _ENV_PREFIX_RE.sub("", part)
         if _NEGATED_GREP_RE.match(cmd):
-            issues.append(
+            advisory.append(
                 f"`{part}` also passes on a missing or empty folder, and fails on code that "
                 "names the thing in order to deny it: assert the property with a test instead "
                 "(a test on the output, or a policy test on the generated config)."
             )
         elif _GREP_RE.match(cmd) and not _has_unquoted_pipe(cmd):
-            issues.append(
+            advisory.append(
                 f"`{part}` passes only when it finds a match, and `! grep` also passes on a "
                 "missing or empty folder: assert the property with a test instead (a test on "
                 "the output, or a policy test on the generated config)."
             )
         if _REAL_ENV_RE.search(part):
-            issues.append(
+            blocking.append(
                 f"`{part}` changes or targets a real environment; the check must not "
                 "(plan and validate only, against a synthetic or dev target)."
             )
         elif _CREDENTIALS_RE.match(cmd):
-            issues.append(
+            blocking.append(
                 f"`{part}` needs cloud credentials, which the check (run from a clean "
                 "folder) does not have; run it in CI instead and keep the check offline."
             )
-    return issues
+    return blocking, advisory
+
+
+def lint_check_command(check: str) -> list[str]:
+    """Flag bare/negated `grep`, real-environment commands, and cloud-credential commands."""
+    blocking, advisory = lint_check_command_split(check)
+    return [*advisory, *blocking]
 
 
 def check_shell_syntax(check: str) -> str | None:
@@ -239,7 +309,6 @@ _TEST_FILE_RE = re.compile(
     r"(?<![\w./-])((?:[\w.-]+/)*(?:test_[\w-]+\.py|[\w-]+_test\.(?:py|go|rs)"
     r"|[\w-]+\.(?:test|spec)\.[cm]?[jt]sx?|tests/(?:[\w-]+/)*[\w-]+\.rs))(?![\w.-])"
 )
-_COMMAND_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _REDIRECT_RE = re.compile(r"^\d*[<>]")
 _RUN_WRAPPERS = {"uv", "poetry", "pdm", "hatch", "pipenv", "rye", "coverage"}
@@ -670,7 +739,7 @@ def _risks_section(plan_text: str) -> str | None:
 
 def _runs_test_file(check: str, test_file: str) -> bool:
     cwd = ""
-    for part in _COMMAND_SPLIT_RE.split(check):
+    for part in _split_shell_segments(check, split_pipe=True):
         words, program = _bare_command(_shell_tokens(part.strip()))
         if not words:
             continue

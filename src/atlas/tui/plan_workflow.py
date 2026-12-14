@@ -39,7 +39,7 @@ from .models import (
 from .pickers import PickerOption
 from .plan_check_lint import (
     check_shell_syntax,
-    lint_check_command,
+    lint_check_command_split,
     lint_plan_structure,
     lint_requirements_tests,
     missing_check_tests,
@@ -433,7 +433,9 @@ class PlanWorkflow:
         blocking: list[str] = []
         advisory: list[str] = []
         if check:
-            advisory.extend(lint_check_command(check))
+            check_blocking, check_advisory = lint_check_command_split(check)
+            blocking.extend(check_blocking)
+            advisory.extend(check_advisory)
             syntax_err = check_shell_syntax(check)
             if syntax_err:
                 blocking.append(syntax_err)

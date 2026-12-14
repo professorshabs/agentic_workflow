@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -176,3 +177,74 @@ async def test_harness_dispatcher_routes_structured_review_and_workspace_tasks(
     # Temp settings file created for agy review task was cleaned up on exit.
     agy_review_settings = calls[2][2]["settings_path"]
     assert agy_review_settings is not None and not Path(agy_review_settings).exists()
+
+
+async def test_mock_cli_runner_covers_non_streaming_claude_and_agy_methods(
+    tmp_path: Path,
+) -> None:
+    claude_json = json.dumps({"type": "result", "result": "structured ok", "session_id": "s1"})
+    claude_runner = MockCLIRunner(
+        binaries={"claude": "/fake/claude"},
+        responses=[
+            (0, "2.1.0\n", ""),  # --version
+            (0, "--safe-mode\n", ""),  # --help
+            (0, claude_json, ""),  # run_structured
+            (0, "2.1.0\n", ""),  # --version
+            (0, claude_json, ""),  # non-streaming run_chat_turn
+        ],
+    )
+    claude = ClaudeCodeAdapter(runner=claude_runner)
+    res = await claude.run_structured(role="judge", model="sonnet", system="s", user="u")
+    assert res.text == "structured ok"
+    reply, sid, _ = await claude.run_chat_turn(model="sonnet", prompt_text="hi", cwd=tmp_path)
+    assert reply == "structured ok" and sid == "s1"
+    assert len(claude_runner.calls) == 5
+
+    agy_json = json.dumps({"response": "agy ok", "conversation_id": "c1"})
+    agy_runner = MockCLIRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[
+            (0, "gemini-4-neon-medium  Gemini 4 Neon\n", ""),  # list_models
+            (0, "1.9.0\n", ""),  # --version
+            (0, agy_json, ""),  # run_structured
+            (0, "1.9.0\n", ""),  # --version
+            (0, agy_json, ""),  # non-streaming run_chat_turn
+        ],
+    )
+    agy = AntigravityCLIAdapter(runner=agy_runner)
+    models = await agy.list_models()
+    assert models and models[0][0] == "gemini-4-neon-medium"
+    agy_res = await agy.run_structured(
+        role="judge", model="gemini-4-neon-medium", system="s", user="u"
+    )
+    assert agy_res.text == "agy ok"
+    agy_reply, conv, _ = await agy.run_chat_turn(
+        model="gemini-4-neon-medium", prompt_text="hi", cwd=tmp_path
+    )
+    assert agy_reply == "agy ok" and conv == "c1"
+
+
+async def test_harness_dispatcher_rejects_unknown_provider_and_honors_read_only_mode(
+    tmp_path: Path,
+) -> None:
+    seen_modes: list[str | None] = []
+
+    class FakeAgy:
+        async def run_structured(self, **kw: Any) -> HarnessInvocationResult:
+            seen_modes.append(kw.get("mode"))
+            return HarnessInvocationResult(text="ok", used_model="m", harness="agy")
+
+    dispatcher = HarnessDispatcher(agy=FakeAgy())  # type: ignore[arg-type]
+    await dispatcher.run_structured(
+        "agy", "gemini-4-neon-medium", role="chat_side", system="s", user="u", read_only_tools=False
+    )
+    await dispatcher.run_structured(
+        "agy", "gemini-4-neon-medium", role="chat_supervisor", system="s", user="u",
+        read_only_tools=True, cwd=tmp_path,
+    )
+    assert seen_modes == [None, "plan"]
+
+    with pytest.raises(ValueError, match="Unsupported harness provider"):
+        await dispatcher.run_structured(
+            "unknown_provider", "m", role="chat_side", system="s", user="u"
+        )

@@ -714,8 +714,8 @@ def write_temp_json_settings(
     fd, raw_path = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(parent))
     path = Path(raw_path)
     try:
-        os.chmod(path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.chmod(path, 0o600)
             json.dump(payload, fh)
         yield path
     finally:

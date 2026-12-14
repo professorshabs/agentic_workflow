@@ -132,8 +132,18 @@ SAFE_MODE_FLAG = "--safe-mode"
 _SAFE_MODE_SUPPORT: dict[str, bool] = {}
 
 
-async def _supports_safe_mode(binary: str, env: dict[str, str]) -> bool:
+async def _supports_safe_mode(
+    binary: str, env: dict[str, str], *, runner: CLIRunner | None = None
+) -> bool:
     """Return whether `binary --help` lists `--safe-mode` (cached per binary path)."""
+    if runner is not None:
+        try:
+            _rc, out, _err = await runner.run_streaming(
+                [binary, "--help"], env=env, cwd=None, timeout_seconds=15.0
+            )
+            return SAFE_MODE_FLAG in out
+        except Exception:
+            return False
     if binary in _SAFE_MODE_SUPPORT:
         return _SAFE_MODE_SUPPORT[binary]
     supported = False
@@ -170,9 +180,16 @@ async def _supports_safe_mode(binary: str, env: dict[str, str]) -> bool:
     return supported
 
 
-async def role_isolation_args(binary: str, env: dict[str, str]) -> list[str]:
+async def role_isolation_args(
+    binary: str, env: dict[str, str], *, runner: CLIRunner | None = None
+) -> list[str]:
     """Flags that keep a pipeline role call free of the user's ambient Claude Code setup."""
-    return [SAFE_MODE_FLAG] if await _supports_safe_mode(binary, env) else []
+    supported = (
+        await _supports_safe_mode(binary, env, runner=runner)
+        if runner is not None
+        else await _supports_safe_mode(binary, env)
+    )
+    return [SAFE_MODE_FLAG] if supported else []
 
 
 async def _communicate_with_pauses(
@@ -545,19 +562,49 @@ class ClaudeCodeAdapter(HarnessAdapter):
         which_fn = self._runner.which if self._runner is not None else shutil.which
         return resolve_cli_binary("claude", which_fn=which_fn)
 
+    async def _exec(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        timeout_seconds: float,
+        cwd: Path | None = None,
+        input_text: str | None = None,
+        paused_seconds: Callable[[], float] | None = None,
+    ) -> tuple[int, str, str]:
+        if self._runner is not None:
+            is_probe = any(flag in args for flag in ("--version", "--help", "auth"))
+            if not is_probe:
+                cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
+                if cooldown_reason:
+                    raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
+            return await run_streaming_or_raise(
+                args,
+                env=env,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                input_text=input_text,
+                paused_seconds=paused_seconds,
+                cli_name="Claude Code CLI",
+                runner=self._runner,
+            )
+        kw: dict[str, Any] = {}
+        if cwd is not None:
+            kw["cwd"] = cwd
+        if input_text is not None:
+            kw["input_text"] = input_text
+        if paused_seconds is not None:
+            kw["paused_seconds"] = paused_seconds
+        return await _run_cli(args, env=env, timeout_seconds=timeout_seconds, **kw)
+
     async def _version(self, binary: str, env: dict[str, str] | None = None) -> str | None:
         run_env = _claude_env() if env is None else env
 
         async def _probe() -> str | None:
             try:
-                if self._runner is not None:
-                    rc, out, _ = await self._runner.run_streaming(
-                        [binary, "--version"], env=run_env, cwd=None, timeout_seconds=5.0
-                    )
-                else:
-                    rc, out, _ = await _run_cli(
-                        [binary, "--version"], env=run_env, timeout_seconds=5.0
-                    )
+                rc, out, _ = await self._exec(
+                    [binary, "--version"], env=run_env, timeout_seconds=5.0
+                )
                 if rc == 0 and out.strip():
                     return out.strip().splitlines()[0]
             except Exception:
@@ -615,7 +662,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
         try:
             # Prints JSON (`loggedIn`, `authMethod`, ...); exits 0 if logged in, 1 if not.
-            rc, out, err = await _run_cli(
+            rc, out, err = await self._exec(
                 [binary, "auth", "status"], env=env, timeout_seconds=15.0
             )
         except HarnessError as exc:
@@ -734,10 +781,15 @@ class ClaudeCodeAdapter(HarnessAdapter):
         # The prompt goes in on stdin (`claude -p` with no positional prompt reads it, up to
         # 10 MB): judge/supervisor prompts embed app code and can exceed the per-argument
         # argv limit (128 KiB on Linux).
+        isolation = (
+            await role_isolation_args(binary, env, runner=self._runner)
+            if self._runner is not None
+            else await role_isolation_args(binary, env)
+        )
         args = [
             binary,
             "-p",
-            *await role_isolation_args(binary, env),
+            *isolation,
             "--model",
             model,
             *(["--effort", effort] if effort is not None else []),
@@ -754,7 +806,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
 
         started = time.monotonic()
-        rc, out, err = await _run_cli(
+        rc, out, err = await self._exec(
             args, env=env, timeout_seconds=timeout_seconds, cwd=cwd, input_text=prompt_text
         )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
@@ -821,10 +873,15 @@ class ClaudeCodeAdapter(HarnessAdapter):
         before_git = snapshot_git_status(resolved_app_dir)
 
         tools_csv = ",".join(ALLOWED_WORKSPACE_TOOLS)
+        isolation = (
+            await role_isolation_args(binary, env, runner=self._runner)
+            if self._runner is not None
+            else await role_isolation_args(binary, env)
+        )
         args = [
             binary,
             "-p",
-            *await role_isolation_args(binary, env),
+            *isolation,
             "--model",
             model,
             *(["--effort", effort] if effort is not None else []),
@@ -841,7 +898,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             args.extend(["--max-budget-usd", format(max_budget_usd, "g")])
 
         started = time.monotonic()
-        rc, out, err = await _run_cli(
+        rc, out, err = await self._exec(
             args,
             env=env,
             timeout_seconds=timeout_seconds,
@@ -1026,7 +1083,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                         stream_fn=run_streaming_lines,
                     )
                 else:
-                    rc_i, out_i, err_i = await _run_cli(
+                    rc_i, out_i, err_i = await self._exec(
                         cmd,
                         env=run_env,
                         timeout_seconds=timeout_seconds,
@@ -1144,7 +1201,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         started = time.monotonic()
         async with ApprovalBridge(approver) as bridge:
             args.extend(bridge.claude_args(strict=True))
-            rc, out, err = await _run_cli(
+            rc, out, err = await self._exec(
                 args,
                 env={**env, **bridge.claude_env()},
                 timeout_seconds=timeout_seconds,

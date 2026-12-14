@@ -162,6 +162,7 @@ from .streaming import LiveMarkdownStreamer
 from .supervisors import (
     ReviewedAnswer,
     SupervisorEdit,
+    SupervisorPanel,
     apply_supervisor_edits,
     format_guidance_for_gemma,
     format_raw_reports,
@@ -225,7 +226,9 @@ class AtlasInteractiveSession:
         renderer: TUIRenderer,
         bootstrap_result: BootstrapResult | None = None,
         use_worktree: bool = False,
+        supervisor_panel: SupervisorPanel | None = None,
     ) -> None:
+        self._supervisor_panel = supervisor_panel
         self._real_workspace = workspace.resolve()
         self.workspace = self._real_workspace
         self._worktree_dir: Path | None = None
@@ -1581,7 +1584,12 @@ class AtlasInteractiveSession:
             if merger_spec is not None and merger_spec[0] == "claude_code"
             else sups[0]
         )
-        reviewed = await review_answer_parallel(
+        review_fn = (
+            self._supervisor_panel.review_answer
+            if self._supervisor_panel is not None
+            else review_answer_parallel
+        )
+        reviewed = await review_fn(
             question=question,
             answer="",
             answered_by=self.meta.driver,
@@ -1996,7 +2004,12 @@ class AtlasInteractiveSession:
         self._working.start(f"Waiting for {sup_label}...")
         edits: list[SupervisorEdit] = []
         try:
-            reviewed = await review_answer_parallel(
+            review_fn = (
+                self._supervisor_panel.review_answer
+                if self._supervisor_panel is not None
+                else review_answer_parallel
+            )
+            reviewed = await review_fn(
                 question=question,
                 answer=answer,
                 answered_by=answered_by,

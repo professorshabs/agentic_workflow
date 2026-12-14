@@ -53,7 +53,7 @@ class HarnessDispatcher:
     ) -> HarnessInvocationResult:
         """Run a read-only structured (or plain-text) call on `provider`."""
         if provider == "claude_code":
-            tools = ["Read", "Grep", "Glob"] if read_only_tools else []
+            tools = ["Read", "Grep", "Glob"] if read_only_tools else None
             return await self.claude.run_structured(
                 role=role,
                 model=model_id,

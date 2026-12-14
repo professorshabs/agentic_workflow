@@ -239,6 +239,90 @@ class StructuredRun(Generic[ModelT]):
     mutated: list[str] = field(default_factory=list)
 
 
+def resolve_supervisor_specs(
+    supervisors: Sequence[str], *, notices: list[str]
+) -> list[tuple[str, str, str]]:
+    """Resolve and case-insensitively deduplicate supervisor names, noting unknown entries."""
+    selected: list[tuple[str, str, str]] = []
+    seen_names: set[str] = set()
+    for raw_sup in supervisors:
+        spec = resolve_harness_model(raw_sup)
+        if spec is None:
+            notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
+            continue
+        if spec[2].lower() in seen_names:
+            continue
+        seen_names.add(spec[2].lower())
+        selected.append(spec)
+    return selected
+
+
+def diff_workspace_hashes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Sorted list of relative paths created, modified, or deleted between two hash snapshots."""
+    return sorted(
+        (set(after) ^ set(before))
+        | {k for k in (set(after) & set(before)) if after[k] != before[k]}
+    )
+
+
+async def blind_arbitrate(
+    dispatcher: HarnessDispatcher,
+    *,
+    items: Sequence[Any],
+    label_prefix: str,
+    base_payload: dict[str, Any],
+    serialize_item: Callable[[Any], Any],
+    system: str,
+    output_model: type[ModelT],
+    merge_order: Sequence[tuple[str, str, str]],
+    timeout_seconds: float,
+    notices: list[str],
+    rng: random.Random | None = None,
+    action_label: str = "merge",
+    final_fallback_label: str = "using fallback summary",
+) -> tuple[ModelT | None, HarnessInvocationResult | None, str]:
+    """Shuffle items behind blind labels (`advisor_a`/`reviewer_a`) and run ordered mergers."""
+    rand = rng or random.Random()
+    shuffled = list(items)
+    rand.shuffle(shuffled)
+    payload = dict(base_payload)
+    for idx, item in enumerate(shuffled):
+        key = f"{label_prefix}_{chr(97 + idx)}" if idx < 26 else f"{label_prefix}_{idx + 1}"
+        payload[key] = serialize_item(item)
+    merge_prompt = json.dumps(payload, indent=2)
+    merge_schema = output_model.model_json_schema()
+
+    for idx, (m_harness, m_model, m_name) in enumerate(merge_order):
+        try:
+            res = await dispatcher.run_structured(
+                m_harness,
+                m_model,
+                role="chat_consolidator",
+                system=system,
+                user=merge_prompt,
+                json_schema=merge_schema,
+                cwd=None,
+                timeout_seconds=timeout_seconds,
+                read_only_tools=False,
+                max_budget_usd=0.75,
+            )
+            merged = output_model.model_validate(extract_json_object(res.text))
+            return merged, res, f"{m_harness}/{m_model}"
+        except Exception as exc:
+            who = format_supervisor_display(m_name)
+            if idx + 1 < len(merge_order):
+                nxt_who = format_supervisor_display(merge_order[idx + 1][2])
+                then = (
+                    f"falling back to {nxt_who}"
+                    if action_label == "consolidation"
+                    else f"trying {nxt_who}"
+                )
+            else:
+                then = final_fallback_label
+            notices.append(f"{who} {action_label} failed ({short_error(exc)}); {then}.")
+    return None, None, ""
+
+
 async def run_supervisors_structured(
     *,
     supervisors: list[str],
@@ -261,17 +345,7 @@ async def run_supervisors_structured(
     schema = output_model.model_json_schema()
     run: StructuredRun[ModelT] = StructuredRun()
 
-    selected: list[tuple[str, str, str]] = []
-    seen_names: set[str] = set()
-    for raw_sup in supervisors:
-        spec = resolve_harness_model(raw_sup)
-        if spec is None:
-            run.notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
-            continue
-        if spec[2].lower() in seen_names:
-            continue
-        seen_names.add(spec[2].lower())
-        selected.append(spec)
+    selected = resolve_supervisor_specs(supervisors, notices=run.notices)
     if not selected:
         return run
 
@@ -308,14 +382,7 @@ async def run_supervisors_structured(
 
     if has_agy:
         after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-        run.mutated = sorted(
-            (set(after_hashes) ^ set(before_hashes))
-            | {
-                k
-                for k in (set(after_hashes) & set(before_hashes))
-                if after_hashes[k] != before_hashes[k]
-            }
-        )
+        run.mutated = diff_workspace_hashes(before_hashes, after_hashes)
 
     failed_slots: list[tuple[str, str, str]] = []
     for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
@@ -373,15 +440,7 @@ async def run_supervisors_structured(
                     if fb_harness == "agy":
                         agy_used_in_fb.append(fb_name)
                         fb_after = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-                        fb_mut = sorted(
-                            (set(fb_after) ^ set(fb_before))
-                            | {
-                                k
-                                for k in (set(fb_after) & set(fb_before))
-                                if fb_after[k] != fb_before[k]
-                            }
-                        )
-                        for changed in fb_mut:
+                        for changed in diff_workspace_hashes(fb_before, fb_after):
                             if changed not in run.mutated:
                                 run.mutated.append(changed)
                 run.notices.append(f"Supervisor '{name}' failed; fell back to '{fb_name}'.")
@@ -469,53 +528,27 @@ async def consult_supervisors_parallel(
         return merge_consensus_advice(reports, mutated=mutated, notices=notices)
 
     # Neon Medium consolidates (always, or on conflict): blind order, empty temp dir.
-    rand = rng or random.Random()
-    pair = list(valid)
-    rand.shuffle(pair)
-    arbiter_payload: dict[str, Any] = {"question": question}
-    for idx, rep in enumerate(pair):
-        key = f"advisor_{chr(97 + idx)}" if idx < 26 else f"advisor_{idx + 1}"
-        arbiter_payload[key] = rep.advice.model_dump(mode="json") if rep.advice else {}
-    arbiter_schema = ConflictMergeOutput.model_json_schema()
-    arbiter_res: HarnessInvocationResult | None = None
-    arbiter_label = "agy/gemini-4-neon-medium"
-    try:
-        arbiter_res = await agy.run_structured(
-            role="chat_consolidator",
-            model="gemini-4-neon-medium",
-            system=_CONSOLIDATOR_SYSTEM,
-            user=json.dumps(arbiter_payload, indent=2),
-            json_schema=arbiter_schema,
-            timeout_seconds=min(timeout_seconds, 120.0),
-            cwd=None,
-        )
-        merged = ConflictMergeOutput.model_validate(extract_json_object(arbiter_res.text))
-    except Exception as exc:
-        notices.append(
-            f"{format_supervisor_display('neon-medium')} consolidation failed "
-            f"({short_error(exc)}); falling back to {format_supervisor_display('sonnet')}."
-        )
-        try:
-            arbiter_res = await claude.run_structured(
-                role="chat_consolidator",
-                model="sonnet",
-                system=_CONSOLIDATOR_SYSTEM,
-                user=json.dumps(arbiter_payload, indent=2),
-                json_schema=arbiter_schema,
-                timeout_seconds=min(timeout_seconds, 120.0),
-                auth="subscription",
-                max_budget_usd=0.75,
-                tools=None,
-                cwd=None,
-            )
-            arbiter_label = "claude_code/sonnet"
-            merged = ConflictMergeOutput.model_validate(extract_json_object(arbiter_res.text))
-        except Exception as exc2:
-            notices.append(
-                f"{format_supervisor_display('sonnet')} consolidation also failed "
-                f"({short_error(exc2)}); using merged summary."
-            )
-            return merge_consensus_advice(reports, mutated=mutated, notices=notices)
+    dispatcher = HarnessDispatcher(claude=claude, agy=agy)
+    merged, arbiter_res, arbiter_label = await blind_arbitrate(
+        dispatcher,
+        items=valid,
+        label_prefix="advisor",
+        base_payload={"question": question},
+        serialize_item=lambda rep: rep.advice.model_dump(mode="json") if rep.advice else {},
+        system=_CONSOLIDATOR_SYSTEM,
+        output_model=ConflictMergeOutput,
+        merge_order=[
+            ("agy", "gemini-4-neon-medium", "neon-medium"),
+            ("claude_code", "sonnet", "sonnet"),
+        ],
+        timeout_seconds=min(timeout_seconds, 120.0),
+        notices=notices,
+        rng=rng,
+        action_label="consolidation",
+        final_fallback_label="using merged summary",
+    )
+    if merged is None:
+        return merge_consensus_advice(reports, mutated=mutated, notices=notices)
 
     return ConsolidatedGuidance(
         diagnosis=merged.diagnosis,
@@ -799,23 +832,11 @@ async def review_answer_parallel(
     Returns `None` when no supervisor could review.
     """
     resolved_ws = workspace.resolve()
-    claude = claude_adapter or ClaudeCodeAdapter()
-    agy = agy_adapter or AntigravityCLIAdapter()
     schema = AnswerReview.model_json_schema()
 
     requested = list(supervisors) if supervisors is not None else ["sonnet", "neon-medium"]
-    selected: list[tuple[str, str, str]] = []
-    seen_names: set[str] = set()
     notices: list[str] = []
-    for raw_sup in requested:
-        spec = resolve_harness_model(raw_sup)
-        if spec is None:
-            notices.append(f"Unknown supervisor '{raw_sup}'; skipping.")
-            continue
-        if spec[2].lower() in seen_names:
-            continue
-        seen_names.add(spec[2].lower())
-        selected.append(spec)
+    selected = resolve_supervisor_specs(requested, notices=notices)
     if not selected:
         return None
 
@@ -913,14 +934,7 @@ async def review_answer_parallel(
     mutated: list[str] = []
     if has_agy:
         after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-        mutated = sorted(
-            (set(after_hashes) ^ set(before_hashes))
-            | {
-                k
-                for k in (set(after_hashes) & set(before_hashes))
-                if after_hashes[k] != before_hashes[k]
-            }
-        )
+        mutated = diff_workspace_hashes(before_hashes, after_hashes)
         if mutated:
             notices.append(
                 f"Warning: workspace changed during a read-only agy review: {', '.join(mutated)}"
@@ -957,26 +971,6 @@ async def review_answer_parallel(
         return _from_single(valid[0], "single_supervisor")
 
     # Several reviews: merge them blind (shuffled, unnamed) with the chosen merger.
-    rand = rng or random.Random()
-    shuffled = list(valid)
-    rand.shuffle(shuffled)
-    payload: dict[str, Any] = {
-        "question": _clip(question, 8000),
-        "original_answer": _clip(answer, 6000),
-        "focus": focus.strip(),
-    }
-    for idx, rep in enumerate(shuffled):
-        assert rep.review is not None
-        key = f"reviewer_{chr(97 + idx)}" if idx < 26 else f"reviewer_{idx + 1}"
-        payload[key] = {
-            "verdict": rep.review.verdict,
-            "problems": rep.review.problems,
-            "better_answer": _clip(rep.review.better_answer, 12000),
-        }
-    merge_prompt = json.dumps(payload, indent=2)
-    merge_schema = MergedAnswer.model_json_schema()
-    merge_timeout = min(timeout_seconds, 150.0)
-    # The chosen merger first; if it fails, the other of Sonnet / Neon Medium.
     chosen = resolve_harness_model(merger)
     if chosen is None:
         notices.append(
@@ -995,47 +989,29 @@ async def review_answer_parallel(
         if (not allow_agy_merge_fallback and backup[0] != "claude_code")
         else [chosen, backup]
     )
-    arbiter_res: HarnessInvocationResult | None = None
-    arbiter_label = ""
-    merged: MergedAnswer | None = None
-    for m_harness, m_model, m_name in merge_order:
-        try:
-            if m_harness == "claude_code":
-                arbiter_res = await claude.run_structured(
-                    role="chat_consolidator",
-                    model=m_model,
-                    system=_ANSWER_MERGE_SYSTEM,
-                    user=merge_prompt,
-                    json_schema=merge_schema,
-                    timeout_seconds=merge_timeout,
-                    auth="subscription",
-                    max_budget_usd=0.75,
-                    tools=None,
-                    cwd=None,
-                )
-            else:
-                arbiter_res = await agy.run_structured(
-                    role="chat_consolidator",
-                    model=m_model,
-                    system=_ANSWER_MERGE_SYSTEM,
-                    user=merge_prompt,
-                    json_schema=merge_schema,
-                    timeout_seconds=merge_timeout,
-                    cwd=None,
-                )
-            merged = MergedAnswer.model_validate(extract_json_object(arbiter_res.text))
-            arbiter_label = f"{m_harness}/{m_model}"
-            break
-        except Exception as exc:
-            arbiter_res = None
-            who = format_supervisor_display(m_name)
-            nxt = merge_order.index((m_harness, m_model, m_name)) + 1
-            then = (
-                f"trying {format_supervisor_display(merge_order[nxt][2])}"
-                if nxt < len(merge_order)
-                else "showing the most confident review"
-            )
-            notices.append(f"{who} merge failed ({short_error(exc)}); {then}.")
+    merged, arbiter_res, arbiter_label = await blind_arbitrate(
+        dispatcher,
+        items=valid,
+        label_prefix="reviewer",
+        base_payload={
+            "question": _clip(question, 8000),
+            "original_answer": _clip(answer, 6000),
+            "focus": focus.strip(),
+        },
+        serialize_item=lambda rep: {
+            "verdict": rep.review.verdict,
+            "problems": rep.review.problems,
+            "better_answer": _clip(rep.review.better_answer, 12000),
+        },
+        system=_ANSWER_MERGE_SYSTEM,
+        output_model=MergedAnswer,
+        merge_order=merge_order,
+        timeout_seconds=min(timeout_seconds, 150.0),
+        notices=notices,
+        rng=rng,
+        action_label="merge",
+        final_fallback_label="showing the most confident review",
+    )
     if merged is None:
         best = max(
             valid,
@@ -1085,3 +1061,45 @@ def format_reviewer_reports(reviewed: ReviewedAnswer) -> str:
     if reviewed.consolidator not in ("single_supervisor",):
         chunks.append(f"_Merged by {reviewed.consolidator}._")
     return "\n\n".join(chunks)
+
+
+class SupervisorPanel:
+    """Injectable panel seam uniting coding guidance, `/supervise`, and structured review runs."""
+
+    def __init__(self, *, dispatcher: HarnessDispatcher | None = None) -> None:
+        self.dispatcher = dispatcher or HarnessDispatcher()
+
+    async def run_structured(
+        self,
+        *,
+        supervisors: list[str],
+        system: str,
+        user_prompt: str,
+        output_model: type[ModelT],
+        workspace: Path,
+        timeout_seconds: float = 180.0,
+        max_budget_usd: float = 1.00,
+        fallbacks: dict[str, list[str]] | None = None,
+    ) -> StructuredRun[ModelT]:
+        return await run_supervisors_structured(
+            supervisors=supervisors,
+            system=system,
+            user_prompt=user_prompt,
+            output_model=output_model,
+            workspace=workspace,
+            timeout_seconds=timeout_seconds,
+            claude_adapter=self.dispatcher.claude,
+            agy_adapter=self.dispatcher.agy,
+            max_budget_usd=max_budget_usd,
+            fallbacks=fallbacks,
+        )
+
+    async def consult(self, **kwargs: Any) -> ConsolidatedGuidance | None:
+        kwargs.setdefault("claude_adapter", self.dispatcher.claude)
+        kwargs.setdefault("agy_adapter", self.dispatcher.agy)
+        return await consult_supervisors_parallel(**kwargs)
+
+    async def review_answer(self, **kwargs: Any) -> ReviewedAnswer | None:
+        kwargs.setdefault("claude_adapter", self.dispatcher.claude)
+        kwargs.setdefault("agy_adapter", self.dispatcher.agy)
+        return await review_answer_parallel(**kwargs)

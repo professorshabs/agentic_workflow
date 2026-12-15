@@ -175,7 +175,7 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 | `/goal [--check 'pytest -q'] <objective>` | Keep working until the checks pass. |
 | `/grill-me <topic>` | Design interview, one question at a time; saves `design.md`. |
 | `/learn @path <note>`, `/btw <question>`, `/artifact [name]` | Save a lesson about a file after you confirm it; ask a side question that isn't added to the conversation; list saved plans and designs, or show one. |
-| `/diff`, `/rewind`, `/undo`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. `/undo` is `/rewind 1`; rewinding keeps files unless you add `--files` (`/rewind 2 --files`), which restores the folder as it was before those turns. |
+| `/diff`, `/rewind`, `/undo`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. `/undo` is `/rewind 1`; rewinding keeps files unless you add `--files` (`/rewind 2 --files`), which restores the folder as it was before those turns (disabled while `/history off` is active, since no checkpoints are written). |
 | `/trust [status\|on\|off]` | Whether Claude Code and `agy` work in this folder itself (trusted) or in a copy per turn; `on` trusts it and its subfolders. |
 | `/sandbox [status\|diff\|apply\|discard]` | A `/plan` build waiting in its sandbox: show it, apply it to your folder (after its check), or drop it. |
 | `/worktree [status\|on\|diff\|apply\|off]` | Work in a git worktree of this repository (with your uncommitted and untracked files), then copy the changes back with `apply`. Your staging area is left alone. |

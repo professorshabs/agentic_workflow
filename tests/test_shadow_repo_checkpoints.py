@@ -12,6 +12,7 @@ from atlas.workspace_checkpoints import (
     WorkspaceCheckpointStore,
     _snapshot_commit,
     create_session_worktree,
+    prune_old_shadow_repos,
     remove_session_worktree,
 )
 
@@ -216,9 +217,13 @@ def test_checkpoints_inside_session_worktree_stay_in_shadow_git(tmp_path: Path) 
         rec1 = store.capture(1)
         assert rec1 is not None and rec1.storage == "shadow"
 
-        # Repo refs/atlas contains ONLY the worktree base ref (zero turn-* checkpoint refs).
+        # Repo refs/atlas contains ONLY the worktree base ref (zero turn-* checkpoint refs),
+        # and shadow-git configures alternates to the owning repo's shared objects dir.
         repo_refs = _git("for-each-ref", "--format=%(refname)", "refs/atlas", cwd=repo).split()
         assert repo_refs == ["refs/atlas/sessions/s-wt/base"]
+        alt_file = sdir / "shadow-git" / "objects" / "info" / "alternates"
+        assert alt_file.is_file()
+        assert str((repo / ".git" / "objects").resolve()) in alt_file.read_text(encoding="utf-8")
 
         # Restore works inside the worktree.
         changed = store.restore(0)
@@ -367,3 +372,174 @@ def test_prune_keep_last_zero_and_hardening_edges(
     rec_new = ow_store.capture(0)
     assert rec_new is not None and rec_new.storage == "shadow"
     assert _git("for-each-ref", "--format=%(refname)", "refs/atlas", cwd=repo).strip() == ""
+
+
+def test_shadow_repo_uses_git_alternates_and_root_commits(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    # Commit a 100 KB tracked file so we can prove shadow-git reuses its blob via alternates.
+    (repo / "big.bin").write_bytes(b"A" * 100_000)
+    _git("add", "big.bin", cwd=repo)
+    _git("commit", "-qm", "add big", cwd=repo)
+    big_oid = _git("hash-object", "big.bin", cwd=repo).strip()
+    objs_before = _object_files(repo / ".git")
+
+    sdir = tmp_path / "sessions" / "s-alt"
+    store = WorkspaceCheckpointStore(workspace=repo, session_id="s-alt", session_dir=sdir)
+    rec0 = store.capture(0)
+    assert rec0 is not None
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    rec1 = store.capture(1)
+    assert rec1 is not None
+
+    shadow = sdir / "shadow-git"
+    alternates = shadow / "objects" / "info" / "alternates"
+    assert alternates.is_file()
+    assert str((repo / ".git" / "objects").resolve()) in alternates.read_text(encoding="utf-8")
+
+    # big.bin's blob must NOT be copied into shadow-git/objects, and repo/.git stays untouched.
+    assert not (shadow / "objects" / big_oid[:2] / big_oid[2:]).exists()
+    assert _object_files(repo / ".git") == objs_before
+
+    # Checkpoints are root commits (no parent links) so pruning stale refs frees unreachable data.
+    commit_text = _git("cat-file", "-p", rec1.commit, cwd=repo, git_dir=shadow)
+    assert "\nparent " not in f"\n{commit_text}"
+
+    # Restore still recovers big.bin and app.py cleanly via alternates.
+    (repo / "big.bin").write_bytes(b"corrupted")
+    changed = store.restore(0)
+    assert set(changed) >= {"big.bin", "app.py"}
+    assert (repo / "big.bin").read_bytes() == b"A" * 100_000
+
+
+def test_restore_fails_closed_when_alternate_object_was_pruned_by_gc(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    (repo / "ephemeral.txt").write_text("only in rewritten commit\n", encoding="utf-8")
+    _git("add", "ephemeral.txt", cwd=repo)
+    _git("commit", "-qm", "ephemeral", cwd=repo)
+
+    sdir = tmp_path / "sessions" / "s-gc"
+    store = WorkspaceCheckpointStore(workspace=repo, session_id="s-gc", session_dir=sdir)
+    rec0 = store.capture(0)
+    assert rec0 is not None
+
+    # Rewrite history and run `git gc --prune=now` so ephemeral.txt's blob disappears from repo.
+    (repo / "ephemeral.txt").write_text("rewritten content\n", encoding="utf-8")
+    _git("add", "ephemeral.txt", cwd=repo)
+    _git("commit", "--amend", "-qm", "rewritten", cwd=repo)
+    _git("reflog", "expire", "--expire=now", "--all", cwd=repo)
+    _git("gc", "--prune=now", "-q", cwd=repo)
+
+    # Add an extra workspace file that must NOT be deleted when restore fails closed.
+    (repo / "keep_me.txt").write_text("must survive\n", encoding="utf-8")
+    changed = store.restore(0)
+    assert changed == []
+    assert store.last_restore_error
+    err_low = store.last_restore_error.lower()
+    assert "pruned" in err_low or "missing" in err_low
+    assert (repo / "keep_me.txt").read_text(encoding="utf-8") == "must survive\n"
+    assert (repo / "ephemeral.txt").read_text(encoding="utf-8") == "rewritten content\n"
+
+
+def test_prune_old_shadow_repos_keeps_newest_and_excluded_and_preserves_transcripts(
+    tmp_path: Path,
+) -> None:
+    sessions_root = tmp_path / "sessions"
+    sessions_root.mkdir()
+    dirs: list[Path] = []
+    for i in range(5):
+        sdir = sessions_root / f"sess-{i}"
+        (sdir / "shadow-git" / "objects").mkdir(parents=True)
+        (sdir / "shadow-git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (sdir / "session.json").write_text("{}", encoding="utf-8")
+        (sdir / "transcript.jsonl").write_text("", encoding="utf-8")
+        t = 1_700_000_000 + i * 100
+        os.utime(sdir / "shadow-git", (t, t))
+        dirs.append(sdir)
+
+    # A symlinked shadow-git must never cause its target outside sessions_root to be deleted.
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    (outside / "safe.txt").write_text("ok\n", encoding="utf-8")
+    sym_sdir = sessions_root / "sess-sym"
+    sym_sdir.mkdir()
+    (sym_sdir / "shadow-git").symlink_to(outside)
+
+    # Keep 2 newest (sess-3, sess-4) plus excluded oldest (sess-0) -> prunes sess-1 and sess-2.
+    removed = prune_old_shadow_repos(sessions_root, keep_last=2, exclude=[dirs[0]])
+    assert removed == 2
+    assert (dirs[0] / "shadow-git").is_dir()
+    assert not (dirs[1] / "shadow-git").exists()
+    assert not (dirs[2] / "shadow-git").exists()
+    assert (dirs[3] / "shadow-git").is_dir()
+    assert (dirs[4] / "shadow-git").is_dir()
+    # Transcripts and session metadata survive shadow-git pruning.
+    assert (dirs[1] / "session.json").is_file()
+    assert (dirs[1] / "transcript.jsonl").is_file()
+    assert (outside / "safe.txt").read_text(encoding="utf-8") == "ok\n"
+
+    # Activity ranking uses max(shadow-git mtime, checkpoints.json mtime) so an older resumed
+    # session that recently captured a checkpoint is kept ahead of newer idle sessions.
+    resumed_root = tmp_path / "sessions_resumed"
+    resumed_root.mkdir()
+    old_active = resumed_root / "old-active"
+    (old_active / "shadow-git" / "objects").mkdir(parents=True)
+    (old_active / "shadow-git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (old_active / "checkpoints.json").write_text("[]\n", encoding="utf-8")
+    os.utime(old_active / "shadow-git", (1_600_000_000, 1_600_000_000))
+    os.utime(old_active / "checkpoints.json", (1_900_000_000, 1_900_000_000))
+
+    newer_idle = resumed_root / "newer-idle"
+    (newer_idle / "shadow-git" / "objects").mkdir(parents=True)
+    (newer_idle / "shadow-git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    os.utime(newer_idle / "shadow-git", (1_800_000_000, 1_800_000_000))
+
+    assert prune_old_shadow_repos(resumed_root, keep_last=1) == 1
+    assert (old_active / "shadow-git").is_dir()
+    assert not (newer_idle / "shadow-git").exists()
+
+
+async def test_rewind_files_surfaces_last_restore_error_when_shadow_pruned(tmp_path: Path) -> None:
+    import io
+    import shutil
+
+    from rich.console import Console
+
+    from atlas.router import ModelRouter
+    from atlas.tui import app as app_mod
+    from atlas.tui.branding import BrandIdentity
+    from atlas.tui.renderer import TUIRenderer
+    from atlas.tui.session import SessionStore
+
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+    buf = io.StringIO()
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    sess = app_mod.AtlasInteractiveSession(
+        workspace=repo,
+        router=ModelRouter(cfg),
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), Console(file=buf, no_color=True, width=200)),
+    )
+    sess._interactive = False
+
+    assert sess.checkpoints.capture(0) is not None
+    sess.history.extend(
+        [{"role": "user", "content": "edit"}, {"role": "assistant", "content": "ok"}]
+    )
+    sess.meta.turn_count = 1
+    store.append_event(meta.session_id, "user", text="edit")
+    store.append_event(meta.session_id, "assistant", text="ok")
+
+    # Simulate the session's shadow-git having been pruned.
+    shutil.rmtree(store.session_dir(meta.session_id) / "shadow-git")
+    await sess.ergonomics.rewind(["1", "--files"], "1 --files")
+    out = buf.getvalue().lower()
+    assert "missing" in out or "pruned" in out

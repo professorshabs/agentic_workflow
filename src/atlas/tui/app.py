@@ -77,6 +77,7 @@ from atlas.workspace_checkpoints import (
     apply_session_worktree,
     create_session_worktree,
     diff_session_worktree,
+    prune_old_shadow_repos,
     prune_old_worktrees,
     remove_session_worktree,
 )
@@ -342,6 +343,12 @@ class AtlasInteractiveSession:
                 self._real_workspace,
                 keep_last=15,
                 exclude=[self._worktree_dir] if self._worktree_dir is not None else [],
+            )
+        with contextlib.suppress(Exception):
+            prune_old_shadow_repos(
+                self.store.root,
+                keep_last=20,
+                exclude=[self.store.session_dir(self.meta.session_id)],
             )
 
     # -- Opt-in chat git worktree helpers ------------------------------------------------

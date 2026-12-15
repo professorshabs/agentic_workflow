@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -383,7 +384,12 @@ def record_usage_on_session(
 _CUMULATIVE_HARNESSES = frozenset({"claude_code", "agy", "antigravity"})
 
 
-def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> DriverTurnResult:
+def delta_harness_turn_usage(
+    meta: SessionMetadata,
+    res: DriverTurnResult,
+    *,
+    prices: Mapping[str, Mapping[str, Any]] | None = None,
+) -> DriverTurnResult:
     """Convert cumulative resumed harness usage envelopes into per-turn deltas.
 
     Both `claude -p --resume` (`modelUsage` / `total_cost_usd`) and `agy -p --conversation`
@@ -399,13 +405,10 @@ def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> Dr
     cur_cached = int(res.cached_tokens or 0)
     cur_reason = int(res.reasoning_tokens or 0)
     cur_total = int(res.total_tokens or (cur_prompt + cur_comp))
-    if (
-        cur_prompt <= 0
-        and cur_comp <= 0
-        and cur_total <= 0
-        and res.cost_usd is None
-        and res.api_cost_usd is None
-    ):
+    no_cost = (res.cost_usd is None or res.cost_usd <= 0.0) and (
+        res.api_cost_usd is None or res.api_cost_usd <= 0.0
+    )
+    if cur_prompt <= 0 and cur_comp <= 0 and cur_total <= 0 and no_cost:
         return res
 
     key = f"{res.harness}:{res.harness_session_id}"
@@ -421,6 +424,8 @@ def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> Dr
     prev = meta.harness_usage_totals.get(key)
     if prev is None:
         meta.harness_usage_totals[key] = current_snapshot
+        if res.total_tokens == 0 and cur_total > 0:
+            return dataclasses.replace(res, total_tokens=cur_total)
         return res
 
     prev_prompt = int(prev.get("prompt_tokens") or 0)
@@ -431,9 +436,20 @@ def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> Dr
     prev_cost = prev.get("cost_usd")
     prev_api = prev.get("api_cost_usd")
 
+    # `price_list` estimates (e.g. agy) are non-monotonic when cache_read jumps between turns,
+    # so never gate token deltaing on estimated `api_cost_usd`; recompute from delta tokens.
+    estimated_api_cost = res.api_cost_source == "price_list" or (
+        res.harness in ("agy", "antigravity") and res.cost_usd is None
+    )
     cost_ok = prev_cost is None or res.cost_usd is None or (res.cost_usd + 1e-9 >= float(prev_cost))
     api_ok = (
-        prev_api is None or res.api_cost_usd is None or (res.api_cost_usd + 1e-9 >= float(prev_api))
+        True
+        if estimated_api_cost
+        else (
+            prev_api is None
+            or res.api_cost_usd is None
+            or (res.api_cost_usd + 1e-9 >= float(prev_api))
+        )
     )
     monotonic = (
         cur_total >= prev_total
@@ -442,8 +458,21 @@ def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> Dr
         and cost_ok
         and api_ok
     )
+    cost_increased = (
+        res.cost_usd is not None
+        and prev_cost is not None
+        and res.cost_usd > float(prev_cost) + 1e-9
+    ) or (
+        not estimated_api_cost
+        and res.api_cost_usd is not None
+        and prev_api is not None
+        and res.api_cost_usd > float(prev_api) + 1e-9
+    )
     strictly_increased = (
-        cur_total > prev_total or cur_prompt > prev_prompt or cur_comp > prev_comp
+        cur_total > prev_total
+        or cur_prompt > prev_prompt
+        or cur_comp > prev_comp
+        or cost_increased
     )
     if not monotonic:
         # Smaller per-turn envelope (e.g. older CLI or reset conversation): treat as per-turn.
@@ -463,12 +492,39 @@ def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> Dr
         if res.cost_usd is not None and prev_cost is not None
         else res.cost_usd
     )
-    delta_api = (
-        round(max(0.0, res.api_cost_usd - float(prev_api)), 6)
-        if res.api_cost_usd is not None and prev_api is not None
-        else res.api_cost_usd
-    )
-    meta.harness_usage_totals[key] = current_snapshot
+    delta_api: float | None
+    if estimated_api_cost:
+        if res.api_cost_usd is None and prices is None:
+            delta_api = None
+        else:
+            from atlas.telemetry import api_equivalent_cost
+
+            recomputed, _ = api_equivalent_cost(
+                {
+                    "used_model": res.model,
+                    "prompt_tokens": delta_prompt,
+                    "completion_tokens": delta_comp,
+                    "cached_tokens": delta_cached,
+                    "reasoning_tokens": delta_reason,
+                    "total_tokens": delta_total,
+                    "cost_usd": None,
+                    "cost_source": res.cost_source,
+                },
+                prices,
+            )
+            delta_api = recomputed
+    else:
+        delta_api = (
+            round(max(0.0, res.api_cost_usd - float(prev_api)), 6)
+            if res.api_cost_usd is not None and prev_api is not None
+            else res.api_cost_usd
+        )
+    # Preserve prior cost baselines across a transient None-cost turn.
+    meta.harness_usage_totals[key] = {
+        **current_snapshot,
+        "cost_usd": res.cost_usd if res.cost_usd is not None else prev_cost,
+        "api_cost_usd": res.api_cost_usd if res.api_cost_usd is not None else prev_api,
+    }
     return dataclasses.replace(
         res,
         prompt_tokens=delta_prompt,

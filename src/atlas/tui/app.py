@@ -1748,7 +1748,7 @@ class AtlasInteractiveSession:
             self.meta.title = user_text.strip().splitlines()[0][:80]
         if res.harness_session_id:
             self.meta.harness_sessions[res.driver] = res.harness_session_id
-        res = delta_harness_turn_usage(self.meta, res)
+        res = delta_harness_turn_usage(self.meta, res, prices=self.router.pricing())
 
         main_call = {
             "role": "chat_driver",

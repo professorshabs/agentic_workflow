@@ -309,3 +309,222 @@ async def test_agy_intra_turn_continuation_does_not_double_count_cumulative_enve
     assert inv.prompt_tokens == 27820
     assert inv.completion_tokens == 806
     assert inv.total_tokens == 28626
+
+
+def test_agy_resumed_turns_with_price_list_api_cost_still_delta_when_cache_jumps(
+    tmp_path: Path,
+) -> None:
+    """Critical #1 regression: agy price_list api_equivalent_cost drops when cache_read jumps
+    on Turn 2 (e.g. $0.076 -> $0.018), which must NOT abort cumulative token deltaing."""
+    from atlas.telemetry import api_equivalent_cost
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
+        "pricing:\n"
+        "  gemini-4-neon:\n"
+        "    input: 3.0\n"
+        "    output: 15.0\n"
+        "    cache_read: 0.15\n",
+        encoding="utf-8",
+    )
+    router = ModelRouter(cfg)
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=ws, driver="neon-medium", permissions="ask")
+    sess = AtlasInteractiveSession(
+        workspace=ws,
+        router=router,
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), Console(record=True)),
+    )
+    cid = "13d0eeca-9d8f-41fd-ac63-bf86dafb84b8"
+    for i, (inp, comp, cached, think, total) in enumerate(
+        [
+            (25264, 35, 0, 33, 25299),
+            (27721, 70, 23059, 66, 27791),
+            (53489, 105, 23059, 99, 53594),
+        ],
+        start=1,
+    ):
+        raw_entry = {
+            "used_model": "gemini-4-neon-medium",
+            "prompt_tokens": inp,
+            "completion_tokens": comp,
+            "cached_tokens": cached,
+            "reasoning_tokens": think,
+            "total_tokens": total,
+            "cost_usd": None,
+            "cost_source": "unavailable",
+        }
+        est_cost, est_src = api_equivalent_cost(raw_entry, router.pricing())
+        assert est_cost is not None and est_src == "price_list"
+        sess._record_turn(
+            f"turn {i}",
+            DriverTurnResult(
+                text=str(i),
+                driver="neon-medium",
+                model="gemini-4-neon-medium",
+                harness="agy",
+                auth_mode="cached_login",
+                prompt_tokens=inp,
+                completion_tokens=comp,
+                cached_tokens=cached,
+                reasoning_tokens=think,
+                total_tokens=total,
+                cost_usd=None,
+                cost_source="unavailable",
+                api_cost_usd=est_cost,
+                api_cost_source=est_src,
+                harness_session_id=cid,
+            ),
+        )
+
+    # Must delta cleanly (53,594 total, NOT 78,893 from Turn 2 fallback).
+    assert sess.meta.total_tokens == 53594
+    assert [c["total_tokens"] for c in sess.session_calls] == [25299, 2492, 25803]
+    assert all(c["api_cost_usd"] is not None and c["api_cost_usd"] > 0 for c in sess.session_calls)
+
+
+def test_zero_cost_envelope_and_transient_none_cost_preserve_baseline() -> None:
+    meta = SessionMetadata(
+        session_id="s1",
+        cwd="/tmp",
+        created_at="2026-12-15T00:00:00Z",
+        updated_at="2026-12-15T00:00:00Z",
+    )
+    # Turn 1: establishes baseline
+    delta_harness_turn_usage(
+        meta,
+        DriverTurnResult(
+            text="1",
+            driver="sonnet",
+            model="sonnet",
+            harness="claude_code",
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            cost_usd=0.01,
+            cost_source="reported",
+            harness_session_id="sid-z",
+        ),
+    )
+    # Important #2: 0 tokens with cost_usd=0.0 must NOT clobber baseline.
+    delta_harness_turn_usage(
+        meta,
+        DriverTurnResult(
+            text="",
+            driver="sonnet",
+            model="sonnet",
+            harness="claude_code",
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
+            api_cost_usd=0.0,
+            harness_session_id="sid-z",
+        ),
+    )
+    assert meta.harness_usage_totals["claude_code:sid-z"]["total_tokens"] == 1100
+
+    # Important #3: transient cost_usd=None on Turn 2 must preserve Turn 1's cost baseline.
+    d2 = delta_harness_turn_usage(
+        meta,
+        DriverTurnResult(
+            text="2",
+            driver="sonnet",
+            model="sonnet",
+            harness="claude_code",
+            prompt_tokens=1500,
+            completion_tokens=150,
+            total_tokens=1650,
+            cost_usd=None,
+            harness_session_id="sid-z",
+        ),
+    )
+    assert d2.total_tokens == 550
+    assert meta.harness_usage_totals["claude_code:sid-z"]["cost_usd"] == pytest.approx(0.01)
+
+    d3 = delta_harness_turn_usage(
+        meta,
+        DriverTurnResult(
+            text="3",
+            driver="sonnet",
+            model="sonnet",
+            harness="claude_code",
+            prompt_tokens=2000,
+            completion_tokens=200,
+            total_tokens=2200,
+            cost_usd=0.03,
+            cost_source="reported",
+            harness_session_id="sid-z",
+        ),
+    )
+    assert d3.total_tokens == 550
+    assert d3.cost_usd == pytest.approx(0.02, abs=1e-6)
+
+
+async def test_agy_continuation_merge_guards_cached_drop_and_changed_conv_id(
+    tmp_path: Path,
+) -> None:
+    # Important #4a: if cached_tokens drops from 500 to 0, do not treat as cumulative (sum instead).
+    merged = _merge_agy_continuation_usage(
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "cached_tokens": 500,
+            "total_tokens": 1050,
+        },
+        {
+            "prompt_tokens": 1200,
+            "completion_tokens": 60,
+            "cached_tokens": 0,
+            "total_tokens": 1260,
+        },
+        same_conversation=True,
+    )
+    assert merged["cached_tokens"] == 500
+    assert merged["total_tokens"] == 2310
+
+    # Important #4b: run_structured checks conversation_id on the continuation response.
+    first_env = json.dumps(
+        {
+            "conversation_id": "conv-old",
+            "status": "SUCCESS",
+            "response": "",
+            "usage": {"input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050},
+            "denied_actions": [{"action": "write_file", "display_name": "WriteFile"}],
+        }
+    )
+    second_env = json.dumps(
+        {
+            "conversation_id": "conv-brand-new",
+            "status": "SUCCESS",
+            "response": '{"ok": true}',
+            "usage": {"input_tokens": 1200, "output_tokens": 60, "total_tokens": 1260},
+        }
+    )
+    runner = MockCLIRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[
+            (0, "1.5.15\n", ""),
+            (0, "--settings\n", ""),
+            (0, first_env, ""),
+            (0, second_env, ""),
+        ],
+    )
+    inv = await AntigravityCLIAdapter(runner=runner).run_structured(
+        role="chat_supervisor",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        json_schema={"type": "object"},
+        cwd=tmp_path,
+        allow_changes=False,
+    )
+    # Different conversation_id -> summed, not deduplicated.
+    assert inv.total_tokens == 2310

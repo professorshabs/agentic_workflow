@@ -193,12 +193,18 @@ def _merge_agy_continuation_usage(
     """
     f = {k: int(first_usage.get(k) or 0) for k in _AGY_USAGE_KEYS}
     s = {k: int(second_usage.get(k) or 0) for k in _AGY_USAGE_KEYS}
+    if f["total_tokens"] == 0 and (f["prompt_tokens"] or f["completion_tokens"]):
+        f["total_tokens"] = f["prompt_tokens"] + f["completion_tokens"]
+    if s["total_tokens"] == 0 and (s["prompt_tokens"] or s["completion_tokens"]):
+        s["total_tokens"] = s["prompt_tokens"] + s["completion_tokens"]
     is_cumulative = (
         same_conversation
         and s["total_tokens"] > 0
         and s["total_tokens"] >= f["total_tokens"]
         and s["prompt_tokens"] >= f["prompt_tokens"]
         and s["completion_tokens"] >= f["completion_tokens"]
+        and s["cached_tokens"] >= f["cached_tokens"]
+        and s["reasoning_tokens"] >= f["reasoning_tokens"]
     )
     if is_cumulative:
         return s
@@ -998,8 +1004,10 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     if rc2 != 0:
                         raise _agy_failure(role=role, rc=rc2, stdout=out2, stderr=err2)
                     text2, meta2 = _parse_agy_output(out2, requested_model=model)
+                    conv2 = meta2.get("conversation_id")
+                    same_conv = conv2 is None or str(conv2).strip() == resume_conv.strip()
                     merged_toks = _merge_agy_continuation_usage(
-                        meta, meta2, same_conversation=True
+                        meta, meta2, same_conversation=same_conv
                     )
                     meta2.update(merged_toks)
                     text, meta = text2, meta2
@@ -1041,7 +1049,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
 
         Headless agy can't ask before a command; when one is refused it often stops with no
         reply. Atlas then asks it once, in the same conversation, to carry on without that
-        command, and counts both runs' tokens.
+        command, merging usage without double-counting cumulative `--conversation` totals.
         """
         try:
             return await self._chat_turn_once(

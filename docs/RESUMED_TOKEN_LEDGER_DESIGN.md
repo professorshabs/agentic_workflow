@@ -27,8 +27,8 @@ Three minimal 1-line turns (`"Reply with only the digit 1/2/3"`) were run agains
 
 1. **Session-level cumulative-to-delta tracker (`src/atlas/tui/session.py`, `src/atlas/tui/app.py`):**
    - Add persisted `harness_usage_totals: dict[str, dict[str, Any]] = Field(default_factory=dict)` to `SessionMetadata`, keyed by `f"{harness}:{harness_session_id}"`.
-   - Add `delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> DriverTurnResult` called in `AtlasInteractiveSession._record_turn` before recording calls.
-   - On a monotonic cumulative continuation (`cur >= prev` on prompt/completion/total tokens and cost, with at least one token counter strictly increasing), emit exact per-turn deltas and update the stored baseline.
+   - Add `delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult, *, prices: dict[str, dict[str, float]] | None = None) -> DriverTurnResult` called in `AtlasInteractiveSession._record_turn` before recording calls.
+   - On a monotonic cumulative continuation (`cur >= prev` on prompt/completion/total tokens and provider-reported `cost_usd`, with at least one counter strictly increasing), emit exact per-turn deltas and update the stored baseline. Price-list `api_cost_usd` estimates (`api_cost_source == "price_list"`) never gate monotonicity (since cache-read jumps can lower cumulative estimated cost) and are recomputed from the delta tokens via `api_equivalent_cost`. All-zero envelopes never overwrite an existing baseline, and transient `None`-cost turns preserve prior cost baselines.
    - Fresh sessions (`resumed_fresh=True`, new session ID) start at zero automatically; non-monotonic envelopes (older per-turn CLIs or constant-fixture mocks) are never zeroed out.
 2. **Intra-turn `agy` continuation merge (`src/atlas/harnesses/antigravity.py`):**
    - Add `_merge_agy_continuation_usage(first_usage, second_usage, *, same_conversation: bool)` used by both `run_chat_turn` and `run_structured`: when `same_conversation=True` and `second` is cumulatively `>= first`, take `second` directly instead of double-counting `first + second`.

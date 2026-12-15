@@ -260,6 +260,7 @@ class DriverTurnResult:
     cost_usd: float | None = None
     cost_source: str = "unavailable"
     api_cost_usd: float | None = None
+    api_cost_source: str | None = None
     elapsed_ms: float = 0.0
     extra_calls: list[dict[str, Any]] = field(default_factory=list)
     guidance: ConsolidatedGuidance | None = None
@@ -1317,7 +1318,9 @@ class HarnessChatDriver:
                         else:
                             status_text += res.note
 
-            api_cost, _ = api_equivalent_cost(inv.model_dump(mode="json"), self.router.pricing())
+            api_cost, api_cost_source = api_equivalent_cost(
+                inv.model_dump(mode="json"), self.router.pricing()
+            )
             return DriverTurnResult(
                 text=status_text,
                 driver=self.driver_name,
@@ -1332,6 +1335,7 @@ class HarnessChatDriver:
                 cost_usd=inv.cost_usd,
                 cost_source=inv.cost_source,
                 api_cost_usd=api_cost,
+                api_cost_source=api_cost_source,
                 elapsed_ms=inv.elapsed_ms,
                 harness_session_id=next_sid,
                 diff_text=diff_text,

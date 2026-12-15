@@ -13,7 +13,7 @@ It includes:
   - session resume;
   - interrupts (`Esc` / `Ctrl+C`);
   - replies, tool calls and subagents streamed live from every chat model;
-  - a checkpoint before every turn (`/rewind <n> --files` restores the files) and optional session worktrees (`atlas --worktree`, `/worktree apply`);
+  - a shadow-repo checkpoint before every turn under `~/.atlas/sessions/<id>/shadow-git` (`/rewind <n> --files` restores the files without writing to your `.git/`) and resumable session worktrees (`atlas --worktree`, `/worktree apply`, reattached by `atlas -c` / `--resume`);
   - effort levels (`/effort`, `medium` by default; Claude Code `--effort`, the agy model variant), shown next to the model, and the time each turn took;
   - turn limits that follow activity: 15 minutes without output or 2 hours in all, and a stopped or failed turn keeps its work.
 - **Trusted folders** (`/trust`): Claude Code and `agy` work in your folder directly, with the session's permissions (in `ask`, Claude shows each edit as an approval card); an untrusted folder gets a per-turn copy that is deleted afterwards. The folder is shown first in the bar under the prompt.

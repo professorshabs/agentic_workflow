@@ -345,6 +345,9 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert ro["toolPermission"] == "strict"
     assert ro["disableSlashCommands"] is True
     assert ro["allowNonWorkspaceAccess"] is False
+    # Headless agy with toolPermission=strict auto-denies ReadFile unless read_file(*) is allowed;
+    # Deny > Allow ensures concrete sensitive read_file(<path>) entries still block secrets.
+    assert ro["permissions"]["allow"] == ["read_file(*)"]
     deny = ro["permissions"]["deny"]
     for base_rule in (
         "command(*)",

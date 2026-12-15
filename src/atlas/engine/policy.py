@@ -836,7 +836,13 @@ def agy_sensitive_read_deny_rules(
 
 
 def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
-    """Read-only `agy --settings` payload blocking writes, commands, URLs, MCP, and secrets."""
+    """Read-only `agy --settings` payload blocking writes, commands, URLs, MCP, and secrets.
+
+    Headless `agy` with `toolPermission: "strict"` auto-denies `ReadFile` unless `read_file(*)`
+    is explicitly allowed. Because `agy` evaluates `Deny > Ask > Allow`, concrete
+    `read_file(<sensitive_path>)` entries in `deny` still block credential files while
+    `allowNonWorkspaceAccess: False` keeps reads inside `cwd`.
+    """
     deny = [
         "command(*)",
         "write_file(*)",
@@ -851,7 +857,7 @@ def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
         "toolPermission": "strict",
         "allowNonWorkspaceAccess": False,
         "disableSlashCommands": True,
-        "permissions": {"deny": deny},
+        "permissions": {"allow": ["read_file(*)"], "deny": deny},
     }
 
 

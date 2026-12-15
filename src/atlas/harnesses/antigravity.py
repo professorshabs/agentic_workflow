@@ -366,6 +366,32 @@ def _agy_stream_denied_actions(stdout: str, *, limit: int = 5) -> list[str]:
     return specific or generic[:limit]
 
 
+def _agy_envelope_denied_actions(stdout: str, stderr: str, *, limit: int = 5) -> list[str]:
+    """Extract denied action labels from an `agy --output-format json` envelope or stderr."""
+    parsed = _parse_json_dict(stdout)
+    found: list[str] = []
+    if parsed is not None:
+        raw_denied = parsed.get("denied_actions")
+        if isinstance(raw_denied, list):
+            for item in raw_denied:
+                if isinstance(item, dict):
+                    display = str(item.get("display_name") or "").strip()
+                    action = str(item.get("action") or "").strip()
+                    label = f"{display} ({action})" if display and action else display or action
+                else:
+                    label = str(item).strip()
+                if label and label[:160] not in found:
+                    found.append(label[:160])
+                    if len(found) >= limit:
+                        return found
+    for line in agy_skipped_actions(stderr, limit=limit):
+        if line not in found:
+            found.append(line)
+            if len(found) >= limit:
+                break
+    return found
+
+
 def _parse_agy_output(stdout: str, *, requested_model: str) -> tuple[str, dict[str, Any]]:
     raw = stdout.strip()
     if not raw:
@@ -882,39 +908,78 @@ class AntigravityCLIAdapter(HarnessAdapter):
             # `--disable-slash-commands` disables `--mode plan` (and prints a warning to stderr);
             # read-only enforcement uses `--settings` deny rules instead of `--mode plan`.
             effective_mode = None if mode == "plan" else mode
-            args = [
-                binary,
-                "-p",
-                prompt_text,
-                "--model",
-                model,
-                *optional,
-                *(["--mode", effective_mode] if effective_mode is not None else []),
-                *(["--conversation", conversation_id] if conversation_id is not None else []),
-                "--sandbox",
-                "--disable-slash-commands",
-                "--output-format",
-                "json",
-                "--print-timeout",
-                f"{max(1, int(timeout_seconds))}s",
-            ]
+            schema_args: list[str] = []
             if json_schema is not None:
                 schema_path = Path(tmpdir) / "schema.json"
                 schema_path.write_text(json.dumps(json_schema), encoding="utf-8")
-                args.extend(["--json-schema", str(schema_path)])
+                schema_args = ["--json-schema", str(schema_path)]
+
+            def _build_args(prompt: str, conv_id: str | None) -> list[str]:
+                return [
+                    binary,
+                    "-p",
+                    prompt,
+                    "--model",
+                    model,
+                    *optional,
+                    *(["--mode", effective_mode] if effective_mode is not None else []),
+                    *(["--conversation", conv_id] if conv_id is not None else []),
+                    "--sandbox",
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "json",
+                    "--print-timeout",
+                    f"{max(1, int(timeout_seconds))}s",
+                    *schema_args,
+                ]
+
             run_cwd = cwd if cwd is not None else Path(tmpdir)
             rc, out, err = await self._exec(
-                args, env=env, timeout_seconds=timeout_seconds + 10.0, cwd=run_cwd
+                _build_args(prompt_text, conversation_id),
+                env=env,
+                timeout_seconds=timeout_seconds + 10.0,
+                cwd=run_cwd,
             )
+            if rc != 0:
+                raise _agy_failure(role=role, rc=rc, stdout=out, stderr=err)
+
+            text, meta = _parse_agy_output(out, requested_model=model)
+            denied: list[str] = []
+            if not text.strip():
+                denied = _agy_envelope_denied_actions(out, err)
+                resume_conv = meta.get("conversation_id") or conversation_id
+                if denied and isinstance(resume_conv, str) and resume_conv.strip() and tools != []:
+                    nudge = (
+                        "These tool actions were denied by the session permission rules: "
+                        f"{'; '.join(denied)}. Do NOT attempt them again; finish now and return "
+                        "ONLY the requested JSON object."
+                    )
+                    rc2, out2, err2 = await self._exec(
+                        _build_args(nudge, resume_conv.strip()),
+                        env=env,
+                        timeout_seconds=timeout_seconds + 10.0,
+                        cwd=run_cwd,
+                    )
+                    if rc2 != 0:
+                        raise _agy_failure(role=role, rc=rc2, stdout=out2, stderr=err2)
+                    text2, meta2 = _parse_agy_output(out2, requested_model=model)
+                    for tok_key in (
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "cached_tokens",
+                        "reasoning_tokens",
+                        "total_tokens",
+                    ):
+                        meta2[tok_key] = int(meta.get(tok_key) or 0) + int(meta2.get(tok_key) or 0)
+                    text, meta = text2, meta2
+                    if not text.strip():
+                        denied = _agy_envelope_denied_actions(out2, err2) or denied
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
 
-        if rc != 0:
-            raise _agy_failure(role=role, rc=rc, stdout=out, stderr=err)
-
-        text, meta = _parse_agy_output(out, requested_model=model)
         if not text.strip():
+            detail = f" (denied actions: {'; '.join(denied)})" if denied else ""
             raise HarnessError(
-                f"Antigravity CLI returned empty output for role '{role}' "
+                f"Antigravity CLI returned empty output for role '{role}'{detail} "
                 "(check non-TTY stdout support or set `fallback: router`).",
                 usage={k: v for k, v in meta.items() if k not in ("used_model", "conversation_id")},
             )

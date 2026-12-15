@@ -410,6 +410,60 @@ async def test_agy_trusted_folder_chat_turn_denies_sensitive_reads_in_settings(
     assert "command(sudo)" in seen_settings[0]["permissions"]["deny"]
 
 
+async def test_agy_run_structured_recovers_once_when_denied_action_produces_empty_response(
+    tmp_path: Path,
+) -> None:
+    from atlas.harnesses.process_group import MockCLIRunner
+
+    first_envelope = json.dumps(
+        {
+            "conversation_id": "conv-ro-1",
+            "status": "SUCCESS",
+            "response": "",
+            "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            "denied_actions": [{"action": "write_file", "display_name": "WriteFile"}],
+        }
+    )
+    second_envelope = json.dumps(
+        {
+            "conversation_id": "conv-ro-1",
+            "status": "SUCCESS",
+            "response": '{"project_code": "ATLAS_OK_42", "note": "write denied"}',
+            "usage": {"input_tokens": 50, "output_tokens": 15, "total_tokens": 65},
+        }
+    )
+    runner = MockCLIRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[
+            (0, "1.5.15\n", ""),  # --version
+            (0, "--settings\n", ""),  # --help
+            (0, first_envelope, "jetski: auto-denied write_file"),  # initial call
+            (0, second_envelope, ""),  # continuation nudge on --conversation conv-ro-1
+        ],
+    )
+    adapter = AntigravityCLIAdapter(runner=runner)
+    inv = await adapter.run_structured(
+        role="chat_supervisor",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        json_schema={"type": "object"},
+        cwd=tmp_path,
+        allow_changes=False,
+    )
+    assert "ATLAS_OK_42" in inv.text
+    assert inv.prompt_tokens == 150
+    assert inv.completion_tokens == 35
+    assert inv.total_tokens == 185
+    p_calls = [c["args"] for c in runner.calls if "-p" in c["args"]]
+    assert len(p_calls) == 2
+    assert "--conversation" in p_calls[1]
+    assert p_calls[1][p_calls[1].index("--conversation") + 1] == "conv-ro-1"
+    assert "--settings" in p_calls[1]
+    assert "--json-schema" in p_calls[1]
+
+
+
 @pytest.mark.skipif(
     os.getenv("ATLAS_LIVE_HARNESS_TESTS") != "1" or shutil.which("agy") is None,
     reason="Set ATLAS_LIVE_HARNESS_TESTS=1 with `agy` installed to run the live read-only probe.",

@@ -25,7 +25,8 @@ Three concrete gaps existed:
 
 1. **Single-source `agy` settings in `src/atlas/engine/policy.py`:**
    - Add `agy_sensitive_read_deny_rules(workspace: Path | None, *, max_rules: int = 200) -> list[str]` using pruned `os.walk` + `is_sensitive_relative_path` (plus symlink target check) to emit exact `read_file(<abs_path>)` deny rules.
-   - Add `agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]` (`toolPermission: strict`, `allowNonWorkspaceAccess: False`, `disableSlashCommands: True`, `permissions.deny` covering `command(*)`, `write_file(*)`, URLs, `mcp(*)`, and concrete workspace sensitive paths).
+   - Add `agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]` (`toolPermission: strict`, `allowNonWorkspaceAccess: False`, `disableSlashCommands: True`, `permissions.allow: ["read_file(*)"]` so headless `agy` does not auto-deny `ReadFile` on normal workspace files, and `permissions.deny` covering `command(*)`, `write_file(*)`, URLs, `mcp(*)`, and concrete workspace sensitive paths — which win via `Deny > Ask > Allow`).
+   - Add one-shot read-only continuation recovery in `AntigravityCLIAdapter.run_structured` when headless `agy -p` returns `response: ""` alongside `denied_actions` and a `conversation_id`, summing token usage across both turns and surfacing denied actions in any remaining empty-output error.
    - Extend `agy_permission_settings(..., read_only: bool = False, workspace: Path | None = None)` and `SessionPolicy.agy_settings()` to deny `write_file(*)` (and disable `command(*)` auto-run) in `read-only` mode, and append concrete sensitive-path denies when `workspace` is provided.
 2. **Drop `--mode plan` whenever `--disable-slash-commands` is active:**
    - `HarnessDispatcher.run_structured` passes `mode=None` (with `allow_changes=False`) to `agy`.

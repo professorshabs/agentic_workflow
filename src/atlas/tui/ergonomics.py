@@ -572,6 +572,11 @@ class SessionErgonomics:
                     f"#{target_turn}: {', '.join(restored[:12])}",
                     style="green",
                 )
+            elif getattr(self.s.checkpoints, "last_restore_error", ""):
+                self.s.renderer.render_notice(
+                    str(self.s.checkpoints.last_restore_error),
+                    style="yellow",
+                )
             else:
                 self.s.renderer.render_notice(
                     f"Workspace already matches checkpoint #{target_turn} "

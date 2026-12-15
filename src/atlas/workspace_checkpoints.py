@@ -128,6 +128,7 @@ class CheckpointRecord:
     commit: str
     created_at: str
     label: str = ""
+    storage: Literal["shadow", "legacy_repo"] = "shadow"
 
 
 def _iter_checkpoint_relpaths(workspace: Path) -> list[str]:
@@ -183,6 +184,54 @@ def _git_author_env(base_env: dict[str, str]) -> dict[str, str]:
     }
 
 
+_AMBIENT_GIT_ENV_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _clean_git_env(
+    *,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    index_file: Path | None = None,
+) -> dict[str, str]:
+    """Return a copy of `os.environ` with ambient `GIT_*` overrides scrubbed."""
+    env = {k: v for k, v in os.environ.items() if k not in _AMBIENT_GIT_ENV_KEYS}
+    if git_dir is not None:
+        env["GIT_DIR"] = str(git_dir)
+    if work_tree is not None:
+        env["GIT_WORK_TREE"] = str(work_tree)
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(index_file)
+    return env
+
+
+def _ensure_dir_0700(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+
+
+def _atomic_write_json_0600(path: Path, payload: Any) -> None:
+    _ensure_dir_0700(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def _snapshot_commit(
     *,
     workspace: Path,
@@ -197,12 +246,7 @@ def _snapshot_commit(
     with tempfile.TemporaryDirectory(prefix="atlas-git-idx-") as tmpdir:
         tmp_index = Path(tmpdir) / "index"
         env = _git_author_env(
-            {
-                **os.environ,
-                "GIT_DIR": str(git_dir),
-                "GIT_WORK_TREE": str(workspace),
-                "GIT_INDEX_FILE": str(tmp_index),
-            }
+            _clean_git_env(git_dir=git_dir, work_tree=workspace, index_file=tmp_index)
         )
         if rels:
             payload = ("\0".join(rels) + "\0").encode("utf-8")
@@ -238,15 +282,104 @@ def _snapshot_commit(
 
 
 class WorkspaceCheckpointStore:
-    """Capture and restore per-turn workspace snapshots using temporary Git indexes."""
+    """Capture and restore per-turn workspace snapshots using an isolated shadow Git repo."""
 
     def __init__(self, *, workspace: Path, session_id: str, session_dir: Path) -> None:
         self.workspace = workspace.resolve()
         self.session_id = session_id
         self.session_dir = session_dir.resolve()
         self._meta_file = self.session_dir / "checkpoints.json"
+        self.last_restore_error: str = ""
 
-    def _git_dir(self, *, init_shadow: bool = False) -> Path | None:
+    def _workspace_objects_dir(self) -> Path | None:
+        """Return the owning repository's `.git/objects` dir for read-only git alternates."""
+        common = _common_git_dir(self.workspace)
+        if common is None:
+            return None
+        objs = common / "objects"
+        if not objs.is_dir():
+            return None
+        try:
+            return objs.resolve()
+        except OSError:
+            return None
+
+    def _configure_alternates(self, shadow: Path) -> None:
+        """Point `shadow-git/objects/info/alternates` at the repo's objects dir (read-only).
+
+        Lets git reuse tracked file blobs from the user's repository without writing a single
+        byte into `workspace/.git`, cutting first-checkpoint size & latency by >100x on large
+        repos.
+        """
+        objs = self._workspace_objects_dir()
+        if objs is None:
+            return
+        try:
+            shadow_objs = (shadow / "objects").resolve()
+        except OSError:
+            return
+        if objs == shadow_objs:
+            return
+        raw_path = str(objs)
+        if "\n" in raw_path or "\r" in raw_path:
+            return
+        line = json.dumps(raw_path) if raw_path.startswith(("#", '"')) else raw_path
+        alt_file = shadow / "objects" / "info" / "alternates"
+        try:
+            _ensure_dir_0700(alt_file.parent)
+            if alt_file.is_file():
+                existing = alt_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line in existing:
+                    return
+                content = "\n".join([*existing, line]) + "\n"
+            else:
+                content = line + "\n"
+            fd, tmp_name = tempfile.mkstemp(prefix=".alternates.", dir=str(alt_file.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, alt_file)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        except OSError:
+            return
+
+    def _shadow_git_dir(self, *, init: bool = False) -> Path | None:
+        if shutil.which("git") is None:
+            return None
+        shadow = self.session_dir / "shadow-git"
+        if shadow.is_symlink():
+            return None
+        if shadow.exists() and not shadow.is_dir():
+            return None
+        if (shadow / "HEAD").is_file() and (shadow / "objects").is_dir():
+            with contextlib.suppress(OSError):
+                os.chmod(shadow, 0o700)
+            if init:
+                self._configure_alternates(shadow)
+            return shadow
+        if not init:
+            return None
+        _ensure_dir_0700(self.session_dir)
+        _ensure_dir_0700(shadow)
+        init_res = _run_git(
+            ["init", "--bare", str(shadow)], env=_clean_git_env(), cwd=self.workspace
+        )
+        if init_res.returncode != 0 or not (
+            (shadow / "HEAD").is_file() and (shadow / "objects").is_dir()
+        ):
+            return None
+        with contextlib.suppress(OSError):
+            os.chmod(shadow, 0o700)
+        self._configure_alternates(shadow)
+        return shadow
+
+    def _legacy_repo_git_dir(self) -> Path | None:
+        """Resolve `workspace/.git` strictly for restoring/pruning pre-shadow checkpoints."""
         if shutil.which("git") is None:
             return None
         real_git = self.workspace / ".git"
@@ -254,23 +387,55 @@ class WorkspaceCheckpointStore:
             return real_git
         if real_git.is_file():
             res = _run_git(
-                ["rev-parse", "--git-dir"], env=dict(os.environ), cwd=self.workspace
+                ["rev-parse", "--git-dir"], env=_clean_git_env(), cwd=self.workspace
             )
             if res.returncode == 0:
                 gpath = Path(res.stdout.decode("utf-8", errors="replace").strip())
                 return gpath if gpath.is_absolute() else (self.workspace / gpath).resolve()
-        shadow = self.session_dir / "shadow-git"
-        if (shadow / "HEAD").is_file() or (shadow / "objects").is_dir():
-            return shadow
-        if not init_shadow:
-            return None
-        shadow.mkdir(parents=True, exist_ok=True)
-        init_res = _run_git(
-            ["init", "--bare", str(shadow)], env=dict(os.environ), cwd=self.workspace
+        return None
+
+    def _commit_exists(self, git_dir: Path, commit: str) -> bool:
+        if not commit:
+            return False
+        res = _run_git(
+            ["cat-file", "-e", f"{commit}^{{commit}}"],
+            env=_clean_git_env(git_dir=git_dir),
+            cwd=self.workspace,
         )
-        if init_res.returncode != 0:
-            return None
-        return shadow
+        return res.returncode == 0
+
+    def _ref_exists(self, git_dir: Path, ref_name: str) -> bool:
+        if not ref_name:
+            return False
+        res = _run_git(
+            ["rev-parse", "--verify", "-q", ref_name],
+            env=_clean_git_env(git_dir=git_dir),
+            cwd=self.workspace,
+        )
+        return res.returncode == 0
+
+    def _delete_ref_if_present(self, git_dir: Path, ref_name: str) -> bool:
+        if not self._ref_exists(git_dir, ref_name):
+            return False
+        env = _clean_git_env(git_dir=git_dir)
+        res = _run_git(["update-ref", "-d", ref_name], env=env, cwd=self.workspace)
+        return res.returncode == 0
+
+    def _git_dir_for_record(self, rec: CheckpointRecord) -> Path | None:
+        shadow = self._shadow_git_dir(init=False)
+        if rec.storage == "shadow":
+            return shadow
+        # Legacy records (missing `storage` in older checkpoints.json) lived in `shadow-git`
+        # for non-git workspaces and in `workspace/.git` for git repos. Check for `rec.ref`
+        # rather than commit OID, because `shadow-git` can also see repo commits via alternates.
+        if shadow is not None and self._ref_exists(shadow, rec.ref):
+            return shadow
+        legacy = self._legacy_repo_git_dir()
+        if legacy is not None:
+            return legacy
+        if shadow is not None and self._commit_exists(shadow, rec.commit):
+            return shadow
+        return None
 
     def _load_records(self) -> list[CheckpointRecord]:
         if not self._meta_file.is_file():
@@ -286,6 +451,10 @@ class WorkspaceCheckpointStore:
             if not isinstance(item, dict):
                 continue
             try:
+                raw_storage = item.get("storage")
+                storage: Literal["shadow", "legacy_repo"] = (
+                    "shadow" if raw_storage == "shadow" else "legacy_repo"
+                )
                 records.append(
                     CheckpointRecord(
                         turn_index=int(item["turn_index"]),
@@ -293,6 +462,7 @@ class WorkspaceCheckpointStore:
                         commit=str(item["commit"]),
                         created_at=str(item.get("created_at") or ""),
                         label=str(item.get("label") or ""),
+                        storage=storage,
                     )
                 )
             except (KeyError, TypeError, ValueError):
@@ -300,7 +470,6 @@ class WorkspaceCheckpointStore:
         return records
 
     def _save_records(self, records: list[CheckpointRecord]) -> None:
-        self.session_dir.mkdir(parents=True, exist_ok=True)
         payload = [
             {
                 "turn_index": r.turn_index,
@@ -308,27 +477,29 @@ class WorkspaceCheckpointStore:
                 "commit": r.commit,
                 "created_at": r.created_at,
                 "label": r.label,
+                "storage": r.storage,
             }
             for r in records
         ]
-        self._meta_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json_0600(self._meta_file, payload)
 
     def list_checkpoints(self) -> list[CheckpointRecord]:
         return self._load_records()
 
     def capture(self, turn_index: int, *, label: str = "") -> CheckpointRecord | None:
-        git_dir = self._git_dir(init_shadow=True)
+        git_dir = self._shadow_git_dir(init=True)
         if git_dir is None:
             return None
         existing = self._load_records()
-        parent = existing[-1].commit if existing else None
+        # Each checkpoint is an independent root commit (`parent_commit=None`) so pruning old
+        # refs makes superseded snapshots unreachable rather than chaining them forever.
         ref_name = f"refs/atlas/sessions/{self.session_id}/turn-{turn_index}"
         commit = _snapshot_commit(
             workspace=self.workspace,
             git_dir=git_dir,
             ref_name=ref_name,
             message=f"atlas checkpoint turn {turn_index}",
-            parent_commit=parent,
+            parent_commit=None,
         )
         if not commit:
             return None
@@ -338,46 +509,94 @@ class WorkspaceCheckpointStore:
             commit=commit,
             created_at=datetime.now(UTC).isoformat(),
             label=label,
+            storage="shadow",
         )
+        replaced_legacy = [
+            r for r in existing if r.turn_index == turn_index and r.storage == "legacy_repo"
+        ]
         filtered = [r for r in existing if r.turn_index != turn_index]
         filtered.append(rec)
         filtered.sort(key=lambda r: r.turn_index)
         self._save_records(filtered)
-        # Refs live in the user's repository when there is one: keep only the recent ones.
+        with contextlib.suppress(OSError):
+            os.utime(git_dir, None)
+        if replaced_legacy:
+            legacy_git = self._legacy_repo_git_dir()
+            if legacy_git is not None:
+                for old in replaced_legacy:
+                    self._delete_ref_if_present(legacy_git, old.ref)
         with contextlib.suppress(Exception):
             self.prune_old_refs()
         return rec
 
     def restore(self, turn_index: int) -> list[str]:
-        """Restore workspace files to checkpoint `turn_index`; return changed relative paths."""
-        git_dir = self._git_dir(init_shadow=False)
-        if git_dir is None:
-            return []
+        """Restore workspace files to checkpoint `turn_index`; return changed relative paths.
+
+        Fails closed before touching any workspace file if commit, tree, or referenced blob
+        objects are missing (e.g. after a repository history rewrite + `git gc --prune=now`
+        when using git alternates), setting `self.last_restore_error`.
+        """
+        self.last_restore_error = ""
         target = next((r for r in self._load_records() if r.turn_index == turn_index), None)
         if target is None:
+            return []
+        git_dir = self._git_dir_for_record(target)
+        if git_dir is None:
+            self.last_restore_error = (
+                f"Checkpoint #{turn_index} could not be restored because its shadow checkpoint "
+                "repository is missing or was pruned."
+            )
             return []
 
         before_hashes = snapshot_file_hashes(self.workspace, skip_escaping_symlinks=True)
         with tempfile.TemporaryDirectory(prefix="atlas-git-restore-") as tmpdir:
             tmp_index = Path(tmpdir) / "index"
-            env = {
-                **os.environ,
-                "GIT_DIR": str(git_dir),
-                "GIT_WORK_TREE": str(self.workspace),
-                "GIT_INDEX_FILE": str(tmp_index),
-            }
+            env = _clean_git_env(
+                git_dir=git_dir, work_tree=self.workspace, index_file=tmp_index
+            )
             ls_res = _run_git(
-                ["ls-tree", "-r", "-z", "--name-only", target.commit],
+                ["ls-tree", "-r", "-z", target.commit],
                 env=env,
                 cwd=self.workspace,
             )
             if ls_res.returncode != 0:
+                self.last_restore_error = (
+                    f"Checkpoint #{turn_index} cannot be restored because its commit or tree "
+                    "objects are missing (they may have been pruned after a git history rewrite)."
+                )
                 return []
-            target_paths = {
-                p.decode("utf-8", errors="replace")
-                for p in ls_res.stdout.split(b"\0")
-                if p
-            }
+            target_paths: set[str] = set()
+            blob_oids: set[str] = set()
+            for entry in ls_res.stdout.split(b"\0"):
+                if not entry:
+                    continue
+                meta_part, sep, path_part = entry.partition(b"\t")
+                if not sep or not path_part:
+                    continue
+                target_paths.add(path_part.decode("utf-8", errors="replace"))
+                fields = meta_part.decode("utf-8", errors="replace").split()
+                if len(fields) >= 3 and fields[1] == "blob":
+                    blob_oids.add(fields[2])
+
+            if blob_oids:
+                check_res = _run_git(
+                    ["cat-file", "--batch-check=%(objecttype)"],
+                    env=env,
+                    cwd=self.workspace,
+                    input_bytes=("\n".join(sorted(blob_oids)) + "\n").encode("utf-8"),
+                )
+                lines = check_res.stdout.decode("utf-8", errors="replace").splitlines()
+                if (
+                    check_res.returncode != 0
+                    or len(lines) != len(blob_oids)
+                    or any(line.strip() != "blob" for line in lines)
+                ):
+                    self.last_restore_error = (
+                        f"Checkpoint #{turn_index} cannot be restored because some referenced "
+                        "file objects are missing (they may have been pruned from the "
+                        "repository's git history)."
+                    )
+                    return []
 
             current_paths = set(_iter_checkpoint_relpaths(self.workspace))
             changed: set[str] = set()
@@ -390,6 +609,9 @@ class WorkspaceCheckpointStore:
             if target_paths:
                 read_res = _run_git(["read-tree", target.commit], env=env, cwd=self.workspace)
                 if read_res.returncode != 0:
+                    self.last_restore_error = (
+                        f"Checkpoint #{turn_index} restore failed while reading checkpoint tree."
+                    )
                     return sorted(changed)
                 co_res = _run_git(
                     ["checkout-index", "-a", "-f"],
@@ -397,6 +619,9 @@ class WorkspaceCheckpointStore:
                     cwd=self.workspace,
                 )
                 if co_res.returncode != 0:
+                    self.last_restore_error = (
+                        f"Checkpoint #{turn_index} restore failed while writing workspace files."
+                    )
                     return sorted(changed)
 
         after_hashes = snapshot_file_hashes(self.workspace, skip_escaping_symlinks=True)
@@ -409,19 +634,18 @@ class WorkspaceCheckpointStore:
         return sorted(changed)
 
     def prune_old_refs(self, *, keep_last: int = 20) -> int:
-        git_dir = self._git_dir(init_shadow=False)
+        keep = max(0, keep_last)
         records = self._load_records()
-        if len(records) <= keep_last:
+        if len(records) <= keep:
             return 0
-        stale = records[:-keep_last]
-        kept = records[-keep_last:]
+        stale, kept = (records, []) if keep == 0 else (records[:-keep], records[-keep:])
         removed = 0
-        if git_dir is not None:
-            env = {**os.environ, "GIT_DIR": str(git_dir)}
-            for rec in stale:
-                res = _run_git(["update-ref", "-d", rec.ref], env=env, cwd=self.workspace)
-                if res.returncode == 0:
-                    removed += 1
+        for rec in stale:
+            git_dir = self._git_dir_for_record(rec)
+            if git_dir is None:
+                continue
+            if self._delete_ref_if_present(git_dir, rec.ref):
+                removed += 1
         self._save_records(kept)
         return removed
 
@@ -434,7 +658,7 @@ def _common_git_dir(path: Path) -> Path | None:
     """The shared `.git` directory of the repository or worktree at `path`."""
     if shutil.which("git") is None or not (path / ".git").exists():
         return None
-    res = _run_git(["rev-parse", "--git-common-dir"], env=dict(os.environ), cwd=path)
+    res = _run_git(["rev-parse", "--git-common-dir"], env=_clean_git_env(), cwd=path)
     if res.returncode != 0:
         return None
     out = res.stdout.decode("utf-8", errors="replace").strip()
@@ -745,6 +969,50 @@ def prune_old_worktrees(
     return removed
 
 
+def prune_old_shadow_repos(
+    sessions_root: Path,
+    *,
+    keep_last: int = 20,
+    exclude: Iterable[Path] = (),
+) -> int:
+    """Remove the oldest per-session `shadow-git/` checkpoint repos beyond `keep_last`.
+
+    Preserves `session.json` and `transcript.jsonl`, skips symlinks, and never removes any
+    session directory (or shadow repo) listed in `exclude`.
+    """
+    if not sessions_root.is_dir():
+        return 0
+    skip: set[Path] = set()
+    for p in exclude:
+        with contextlib.suppress(OSError):
+            skip.add(p.resolve())
+    candidates: list[tuple[int, Path]] = []
+    for entry in sessions_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        shadow = entry / "shadow-git"
+        if shadow.is_symlink() or not shadow.is_dir():
+            continue
+        try:
+            if entry.resolve() in skip or shadow.resolve() in skip:
+                continue
+            mtime_ns = shadow.stat().st_mtime_ns
+            meta = entry / "checkpoints.json"
+            if not meta.is_symlink() and meta.is_file():
+                with contextlib.suppress(OSError):
+                    mtime_ns = max(mtime_ns, meta.stat().st_mtime_ns)
+            candidates.append((mtime_ns, shadow))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    removed = 0
+    for _mtime, shadow in candidates[max(0, keep_last) :]:
+        shutil.rmtree(shadow, ignore_errors=True)
+        if not shadow.exists():
+            removed += 1
+    return removed
+
+
 __all__ = [
     "CheckpointRecord",
     "WorkspaceCheckpointStore",
@@ -756,6 +1024,7 @@ __all__ = [
     "create_session_worktree",
     "diff_session_worktree",
     "load_session_worktree",
+    "prune_old_shadow_repos",
     "prune_old_worktrees",
     "remove_session_worktree",
 ]

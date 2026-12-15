@@ -78,6 +78,7 @@ from atlas.workspace_checkpoints import (
     create_session_worktree,
     diff_session_worktree,
     load_session_worktree,
+    prune_old_shadow_repos,
     prune_old_worktrees,
     remove_session_worktree,
 )
@@ -404,6 +405,12 @@ class AtlasInteractiveSession:
                 self._real_workspace,
                 keep_last=15,
                 exclude=[self._worktree_dir] if self._worktree_dir is not None else [],
+            )
+        with contextlib.suppress(Exception):
+            prune_old_shadow_repos(
+                self.store.root,
+                keep_last=20,
+                exclude=[self.store.session_dir(self.meta.session_id)],
             )
 
     # -- Opt-in chat git worktree helpers ------------------------------------------------
@@ -946,6 +953,8 @@ class AtlasInteractiveSession:
 
     def _capture_checkpoint(self) -> None:
         """Snapshot the workspace before a turn so `/rewind <n> --files` can restore it."""
+        if not self.store.history_enabled:
+            return
         self.checkpoints.capture(self._checkpoint_index())
 
     def _cleanup_session_copies(self) -> None:

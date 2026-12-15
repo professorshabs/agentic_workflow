@@ -266,8 +266,9 @@ async def test_agy_read_only_supervisor_writes_deny_list_settings_and_exit3(tmp_
         cwd=tmp_path,
         allow_changes=False,
     )
-    assert captured_settings[-1] == _READ_ONLY_SETTINGS
     deny = captured_settings[-1]["permissions"]["deny"]
+    assert deny == _READ_ONLY_SETTINGS["permissions"]["deny"]
+    assert captured_settings[-1]["permissions"]["allow"] == [f"read_file({tmp_path.resolve()})"]
     assert "write_file(*)" in deny
     assert "command(*)" in deny
     assert "read_file(*)" not in deny

@@ -933,7 +933,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     *schema_args,
                 ]
 
-            run_cwd = cwd if cwd is not None else Path(tmpdir)
+            run_cwd = cwd.resolve() if cwd is not None else Path(tmpdir).resolve()
             rc, out, err = await self._exec(
                 _build_args(prompt_text, conversation_id),
                 env=env,

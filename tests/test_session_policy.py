@@ -342,12 +342,12 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert f"read_file({root / '.venv' / '.env'})" not in rules
 
     ro = agy_readonly_settings(workspace=tmp_path)
-    assert ro["toolPermission"] == "strict"
+    assert ro["toolPermission"] == "request-review"
     assert ro["disableSlashCommands"] is True
     assert ro["allowNonWorkspaceAccess"] is False
-    # Headless agy with toolPermission=strict auto-denies ReadFile unless read_file(*) is allowed;
-    # Deny > Allow ensures concrete sensitive read_file(<path>) entries still block secrets.
-    assert ro["permissions"]["allow"] == ["read_file(*)"]
+    # Exact workspace dir allow lets headless agy read normal workspace files while Deny > Allow
+    # ensures concrete sensitive read_file(<path>) entries still block secrets.
+    assert ro["permissions"]["allow"] == [f"read_file({root})"]
     deny = ro["permissions"]["deny"]
     for base_rule in (
         "command(*)",

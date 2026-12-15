@@ -838,11 +838,20 @@ def agy_sensitive_read_deny_rules(
 def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
     """Read-only `agy --settings` payload blocking writes, commands, URLs, MCP, and secrets.
 
-    Headless `agy` with `toolPermission: "strict"` auto-denies `ReadFile` unless `read_file(*)`
-    is explicitly allowed. Because `agy` evaluates `Deny > Ask > Allow`, concrete
+    Uses `toolPermission: "request-review"` (not `"strict"`, which auto-denies `ReadFile` in
+    headless `agy 1.5.15` even with an allow rule) plus an explicit `read_file(<workspace>)`
+    allow rule when `workspace` is set. Because `agy` evaluates `Deny > Ask > Allow`, concrete
     `read_file(<sensitive_path>)` entries in `deny` still block credential files while
     `allowNonWorkspaceAccess: False` keeps reads inside `cwd`.
     """
+    allow: list[str] = []
+    if workspace is not None:
+        try:
+            root = workspace.resolve()
+            if root.is_dir():
+                allow.append(f"read_file({root})")
+        except (OSError, RuntimeError):
+            pass
     deny = [
         "command(*)",
         "write_file(*)",
@@ -852,12 +861,15 @@ def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
         "mcp(*)",
         *agy_sensitive_read_deny_rules(workspace),
     ]
+    perms: dict[str, Any] = {"deny": deny}
+    if allow:
+        perms["allow"] = allow
     return {
         "agentMode": "",
-        "toolPermission": "strict",
+        "toolPermission": "request-review",
         "allowNonWorkspaceAccess": False,
         "disableSlashCommands": True,
-        "permissions": {"allow": ["read_file(*)"], "deny": deny},
+        "permissions": perms,
     }
 
 

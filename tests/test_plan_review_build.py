@@ -464,3 +464,21 @@ async def test_plan_md_goes_to_the_start_folder_in_a_worktree_session_too(monkey
 
     assert (ws / "PLAN.md").is_file()  # where Atlas was started
     assert (wt / "PLAN.md").read_text() == (ws / "PLAN.md").read_text()  # the builder's copy
+
+
+async def test_build_accepts_canonicalized_agy_base_model_pick(monkeypatch, tmp_path):
+    sess, console = _session(tmp_path)
+    sess.meta.effort = "high"
+    _chat_model(monkeypatch, [PLAN_V1])
+    harness_calls = _harness_driver(monkeypatch)
+    _review(monkeypatch, guidance=None)
+    _offline_models(monkeypatch)
+    _answers(monkeypatch, sess, ["b", "neon", "f"])
+
+    await sess.handle_slash("plan", ["login"], "login")
+
+    assert sess.meta.driver == "gemini-4-neon-high"
+    assert len(harness_calls) == 1
+    assert harness_calls[0]["provider"] == "agy"
+    assert harness_calls[0]["model"] == "gemini-4-neon-high"
+    assert "Build not started" not in console.export_text()

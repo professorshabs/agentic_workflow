@@ -110,15 +110,20 @@ def _match_picker_reply(
             for opt in options:
                 if opt.value == mapped:
                     return opt
-            return PickerOption(mapped, mapped)
+            return None
     if token.isdigit():
         idx = int(token) - 1
         if 0 <= idx < len(options):
             return options[idx]
     for opt in options:
-        if opt.value == token or opt.label == token or opt.value.lower() == low:
+        if (
+            opt.value == token
+            or opt.value.lower() == low
+            or opt.label == token
+            or opt.label.lower() == low
+        ):
             return opt
-    return PickerOption(token, token)
+    return None
 
 
 class ScriptedUI:
@@ -202,29 +207,31 @@ class ScriptedUI:
         initial_values: Sequence[str] = (),
     ) -> list[PickerOption] | None:
         del initial_values
+        if not options:
+            return None
         self.pick_titles.append(title)
         self.prompts.append(title)
+        raw_tokens: list[str] | None = None
         if self._multi_picks:
             wanted = self._multi_picks.pop(0)
             if wanted is None:
                 return None
-            chosen: list[PickerOption] = []
-            for item in wanted:
-                opt = _match_picker_reply(item, options)
-                if opt is not None:
-                    chosen.append(opt)
-            return chosen
-        if not self._interactive_picker and self._answers:
+            raw_tokens = list(wanted)
+        elif not self._interactive_picker and self._answers:
             raw = self._pop_answer("").strip()
             if not raw:
                 return None
-            chosen = []
-            for part in raw.replace(",", " ").split():
-                opt = _match_picker_reply(part, options)
-                if opt is not None:
-                    chosen.append(opt)
-            return chosen
-        return None
+            raw_tokens = raw.replace(",", " ").split()
+        if not raw_tokens:
+            return None
+        chosen: list[PickerOption] = []
+        seen_vals: set[str] = set()
+        for part in raw_tokens:
+            opt = _match_picker_reply(part, options)
+            if opt is not None and opt.value not in seen_vals:
+                seen_vals.add(opt.value)
+                chosen.append(opt)
+        return chosen or None
 
 
 __all__ = ["ScriptedUI", "SessionTerminalUI", "TerminalUI"]

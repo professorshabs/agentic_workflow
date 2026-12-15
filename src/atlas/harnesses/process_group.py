@@ -390,6 +390,7 @@ async def run_streaming_lines(
         registry_path=reg,
     )
     stdout_chunks: list[str] = []
+    stdout_raw_chunks: list[bytes] = []
     suppress_callbacks = False
     # (monotonic time, paused seconds) at the last output, for `idle_timeout_seconds`.
     activity = [time.monotonic(), paused_seconds() if paused_seconds is not None else 0.0]
@@ -398,8 +399,29 @@ async def run_streaming_lines(
         activity[0] = time.monotonic()
         activity[1] = paused_seconds() if paused_seconds is not None else 0.0
 
+    async def _write_stdin() -> None:
+        if input_text is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(input_text.encode("utf-8"))
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+
     async def _read_stdout() -> None:
         if proc.stdout is None:
+            return
+        if on_stdout_line is None:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                _mark_activity()
+                if not suppress_callbacks:
+                    stdout_raw_chunks.append(chunk)
             return
         while True:
             raw = await proc.stdout.readline()
@@ -410,8 +432,7 @@ async def run_streaming_lines(
                 continue
             line = raw.decode("utf-8", errors="replace")
             stdout_chunks.append(line)
-            if on_stdout_line is not None:
-                on_stdout_line(line.rstrip("\r\n"))
+            on_stdout_line(line.rstrip("\r\n"))
 
     async def _read_stderr() -> bytes:
         if proc.stderr is None:
@@ -427,21 +448,13 @@ async def run_streaming_lines(
         return b"".join(chunks)
 
     async def _collect() -> bytes:
-        _, stderr_b, _ = await asyncio.gather(_read_stdout(), _read_stderr(), proc.wait())
+        _, _, stderr_b, _ = await asyncio.gather(
+            _write_stdin(), _read_stdout(), _read_stderr(), proc.wait()
+        )
         return stderr_b
 
     task: asyncio.Task[bytes] | None = None
     try:
-        if input_text is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(input_text.encode("utf-8"))
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-
         task = asyncio.ensure_future(_collect())
         started = time.monotonic()
         if paused_seconds is None and idle_timeout_seconds is None:
@@ -488,11 +501,17 @@ async def run_streaming_lines(
     finally:
         pid = getattr(proc, "pid", None)
         if proc.returncode is not None and isinstance(pid, int):
-            await asyncio.to_thread(forget_pid, reg, pid)
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(forget_pid, reg, pid)
 
+    stdout_text = (
+        b"".join(stdout_raw_chunks).decode("utf-8", errors="replace")
+        if on_stdout_line is None
+        else "".join(stdout_chunks)
+    )
     return (
         proc.returncode or 0,
-        "".join(stdout_chunks),
+        stdout_text,
         stderr_b.decode("utf-8", errors="replace"),
     )
 

@@ -44,7 +44,7 @@ After merging `IsolatedWorkspace` deepening (`7d7e02f`–`93babb7`) and sensitiv
    - Delete `_communicate_with_pauses` and duplicated process-group boilerplate.
    - Have `ClaudeCodeAdapter._exec` and `AntigravityCLIAdapter._exec` always call `_run_cli` / `_run_agy` (forwarding `runner=self._runner` only when non-None so legacy test stubs without `runner` remain compatible).
 2. **`PlanWorkflow` narrowing & `switch_model()` (`tui/plan_workflow.py`, `tui/app.py`):**
-   - Extract `async def switch_model(self, choice: str, *, effort: str | None = None, announce: bool = True) -> bool` on `AtlasInteractiveSession`, used by both `/model` and `PlanWorkflow`.
+   - Extract `async def switch_model(self, choice: str, *, effort: str | None = None, restore_exact_effort: bool = False, announce: bool = True, validate: bool = True) -> bool` on `AtlasInteractiveSession`, used by both `/model` and `PlanWorkflow`.
    - Define `PlanHost(Protocol)` in `plan_workflow.py` covering the exact typed surface `PlanWorkflow` requires; remove all `handle_slash("model", ...)` calls from `PlanWorkflow`.
 3. **Provider capability helpers (`engine/policy.py`, `tui/models.py`, `tui/drivers.py`, `tui/supervisors.py`, `tui/app.py`):**
    - Add `SessionPolicy.turn_works_in_folder(provider, *, direct, has_approver=False)`.

@@ -320,3 +320,46 @@ async def test_run_cli_and_run_agy_share_cli_runner_path_and_agy_slot(
     assert (rc_c, out_c) == (0, "ok")
     assert (rc_a, out_a) == (0, "ok")
     assert seen_subprocess_runner == [["claude", "--version"], ["agy", "--version"]]
+
+
+async def test_run_streaming_lines_enforces_timeout_during_large_stdin_drain(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from atlas.harnesses.process_group import run_streaming_lines
+
+    # Child sleeps without reading stdin; >256 KB exceeds the macOS pipe buffer (~64 KB).
+    # Before the fix, `proc.stdin.drain()` ran before timeout enforcement and hung indefinitely.
+    large_input = "x" * (512 * 1024)
+    with pytest.raises(TimeoutError):
+        await run_streaming_lines(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            env={},
+            cwd=tmp_path,
+            timeout_seconds=0.4,
+            input_text=large_input,
+        )
+
+
+async def test_scripted_ui_rejects_unmatched_picker_options_and_deduplicates_multi_pick() -> None:
+    from atlas.tui.pickers import PickerOption
+    from atlas.tui.ui_port import ScriptedUI
+
+    opts = [
+        PickerOption("sonnet", "Claude Sonnet"),
+        PickerOption("opus", "Claude Opus"),
+    ]
+    ui = ScriptedUI(
+        picks=["nonexistent", "claude opus"],
+        multi_picks=[["sonnet", "missing", "sonnet"], ["unknown"]],
+        interactive=True,
+    )
+    assert await ui.pick_option("Model?", opts) is None
+    matched = await ui.pick_option("Model?", opts)
+    assert matched is not None and matched.value == "opus"
+
+    multi = await ui.pick_multiple_options("Models?", opts)
+    assert multi is not None and [o.value for o in multi] == ["sonnet"]
+    assert await ui.pick_multiple_options("Models?", opts) is None
+    assert await ui.pick_multiple_options("Models?", []) is None

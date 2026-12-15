@@ -138,8 +138,13 @@ async def _supports_safe_mode(
     supported = False
     try:
         # Probe in an empty folder so nothing in the caller's directory is touched.
-        with tempfile.TemporaryDirectory(prefix="atlas-claude-help-") as tmp:
-            probe_cwd = None if runner is not None else Path(tmp)
+        cm: contextlib.AbstractContextManager[str | None] = (
+            contextlib.nullcontext(None)
+            if runner is not None
+            else tempfile.TemporaryDirectory(prefix="atlas-claude-help-")
+        )
+        with cm as tmp:
+            probe_cwd = Path(tmp) if tmp is not None else None
             _rc, out, _err = await effective_runner.run_streaming(
                 [binary, "--help"], env=env, cwd=probe_cwd, timeout_seconds=15.0
             )

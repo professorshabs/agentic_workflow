@@ -476,7 +476,13 @@ class PlanWorkflow:
         if previous is None:
             return
         if self.s.meta.driver != previous or self.s.meta.effort != effort:
-            await self.s.switch_model(previous, effort=effort, restore_exact_effort=True)
+            await self.s.switch_model(
+                previous,
+                effort=effort,
+                restore_exact_effort=True,
+                announce=(self.s.meta.driver != previous),
+                validate=(self.s.meta.driver != previous),
+            )
 
     def _plan_lint_split(self, plan_path: Path) -> tuple[list[str], list[str]]:
         try:
@@ -992,7 +998,7 @@ class PlanWorkflow:
             return
         if model != self.s.meta.driver:
             switched = await self.s.switch_model(model)
-            if not switched or self.s.meta.driver != model:
+            if not switched:
                 self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
                 return
         if plan_path.name == PLAN_FILE and plan_path.parent == self.s.workspace:
@@ -1011,7 +1017,8 @@ class PlanWorkflow:
         approval = store.record_approval("plan.md", file=rel)
         where = "in a sandbox" if place == "sandbox" else f"in {self.s.workspace}"
         self.s.renderer.render_notice(
-            f"Plan approved (sha256 {approval['sha256'][:12]}); building with {model} {where}.",
+            f"Plan approved (sha256 {approval['sha256'][:12]}); building with "
+            f"{self.s.meta.driver} {where}.",
             style="green",
         )
         prompt = _IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"])

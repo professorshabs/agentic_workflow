@@ -164,7 +164,8 @@ async def test_a_refused_command_gets_one_nudge_to_carry_on(
     assert second[second.index("--conversation") + 1] == CONV
     nudge = second[second.index("-p") + 1]
     assert "brain context" in nudge and "carry on" in nudge.lower()
-    assert inv.total_tokens == 130  # both runs are counted
+    # agy --conversation reports cumulative totals on the continuation run (not 50 + 80).
+    assert inv.total_tokens == 80
     assert any("brain context" in s for s in skipped)
 
 

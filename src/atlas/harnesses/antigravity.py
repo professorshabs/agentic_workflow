@@ -170,6 +170,41 @@ def _parse_json_dict(stdout: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+_AGY_USAGE_KEYS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
+
+
+def _merge_agy_continuation_usage(
+    first_usage: dict[str, Any],
+    second_usage: dict[str, Any],
+    *,
+    same_conversation: bool,
+) -> dict[str, int]:
+    """Merge token counts across an `agy` denied-action continuation nudge.
+
+    Live `agy 1.5.15 --conversation <id>` returns cumulative conversation totals on the
+    continuation turn; taking `second_usage` directly avoids double-counting Turn 1 while
+    still summing non-cumulative per-turn envelopes (e.g. fresh conversations or unit mocks).
+    """
+    f = {k: int(first_usage.get(k) or 0) for k in _AGY_USAGE_KEYS}
+    s = {k: int(second_usage.get(k) or 0) for k in _AGY_USAGE_KEYS}
+    is_cumulative = (
+        same_conversation
+        and s["total_tokens"] > 0
+        and s["total_tokens"] >= f["total_tokens"]
+        and s["prompt_tokens"] >= f["prompt_tokens"]
+        and s["completion_tokens"] >= f["completion_tokens"]
+    )
+    if is_cumulative:
+        return s
+    return {k: f[k] + s[k] for k in _AGY_USAGE_KEYS}
+
+
 def _agy_usage(parsed: dict[str, Any]) -> dict[str, Any]:
     """Map the agy envelope's ``usage`` onto Atlas telemetry fields.
 
@@ -963,14 +998,10 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     if rc2 != 0:
                         raise _agy_failure(role=role, rc=rc2, stdout=out2, stderr=err2)
                     text2, meta2 = _parse_agy_output(out2, requested_model=model)
-                    for tok_key in (
-                        "prompt_tokens",
-                        "completion_tokens",
-                        "cached_tokens",
-                        "reasoning_tokens",
-                        "total_tokens",
-                    ):
-                        meta2[tok_key] = int(meta.get(tok_key) or 0) + int(meta2.get(tok_key) or 0)
+                    merged_toks = _merge_agy_continuation_usage(
+                        meta, meta2, same_conversation=True
+                    )
+                    meta2.update(merged_toks)
                     text, meta = text2, meta2
                     if not text.strip():
                         denied = _agy_envelope_denied_actions(out2, err2) or denied
@@ -1035,13 +1066,14 @@ class AntigravityCLIAdapter(HarnessAdapter):
             conversation_id=first.conversation_id or conversation_id,
             **kwargs,
         )
-        counted = {
-            key: int(getattr(inv, key) or 0) + int(first.usage.get(key) or 0)
-            for key in (
-                "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
-                "total_tokens",
-            )
-        }
+        inv_usage = {k: int(getattr(inv, k) or 0) for k in _AGY_USAGE_KEYS}
+        same_conv = bool(
+            (first.conversation_id or conversation_id)
+            and (conv is None or conv == (first.conversation_id or conversation_id))
+        )
+        counted = _merge_agy_continuation_usage(
+            first.usage, inv_usage, same_conversation=same_conv
+        )
         return text, conv, inv.model_copy(update=counted)
 
     async def _chat_turn_once(

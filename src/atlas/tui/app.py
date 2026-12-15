@@ -128,7 +128,12 @@ from .models import (
 from .pickers import PickerOption, select_multiple_options, select_option
 from .plan_sandbox import CheckOutcome, PlanSandbox, run_check
 from .renderer import TUIRenderer
-from .session import SessionMetadata, SessionStore, record_usage_on_session
+from .session import (
+    SessionMetadata,
+    SessionStore,
+    delta_harness_turn_usage,
+    record_usage_on_session,
+)
 from .slash import (
     canonical_command,
     classify_skill_intent,
@@ -1743,6 +1748,7 @@ class AtlasInteractiveSession:
             self.meta.title = user_text.strip().splitlines()[0][:80]
         if res.harness_session_id:
             self.meta.harness_sessions[res.driver] = res.harness_session_id
+        res = delta_harness_turn_usage(self.meta, res)
 
         main_call = {
             "role": "chat_driver",

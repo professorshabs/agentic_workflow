@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import shutil
@@ -10,7 +11,7 @@ import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
@@ -18,6 +19,9 @@ from atlas.engine.secrets import redact
 from atlas.engine.trajectory import TrajectoryLog
 from atlas.local_bootstrap import atlas_home
 from atlas.schemas import StrictModel
+
+if TYPE_CHECKING:
+    from .drivers import DriverTurnResult
 
 
 class SessionMetadata(StrictModel):
@@ -36,6 +40,9 @@ class SessionMetadata(StrictModel):
     supervisors: list[str] | None = None
     linked_runs: list[str] = Field(default_factory=list)
     harness_sessions: dict[str, str] = Field(default_factory=dict)
+    # Latest cumulative usage snapshot per `<harness>:<harness_session_id>` so resumed
+    # `claude -p --resume` and `agy -p --conversation` turns record per-turn deltas.
+    harness_usage_totals: dict[str, dict[str, Any]] = Field(default_factory=dict)
     active_skills: list[str] = Field(default_factory=list)
     # Session approvals for shell commands (docs/SESSION_COMMAND_APPROVALS.md).
     allowed_commands: list[str] = Field(default_factory=list)
@@ -371,3 +378,104 @@ def record_usage_on_session(
         meta.cost_usd = round((meta.cost_usd or 0.0) + float(cost_usd), 6)
     if api_cost_usd is not None:
         meta.api_cost_usd = round((meta.api_cost_usd or 0.0) + float(api_cost_usd), 6)
+
+
+_CUMULATIVE_HARNESSES = frozenset({"claude_code", "agy", "antigravity"})
+
+
+def delta_harness_turn_usage(meta: SessionMetadata, res: DriverTurnResult) -> DriverTurnResult:
+    """Convert cumulative resumed harness usage envelopes into per-turn deltas.
+
+    Both `claude -p --resume` (`modelUsage` / `total_cost_usd`) and `agy -p --conversation`
+    (`usage`) report cumulative running totals for the resumed conversation. Keying snapshots
+    by `<harness>:<harness_session_id>` on `SessionMetadata` lets resumed turns (including
+    after `atlas -c`) record exact per-turn deltas while leaving fresh sessions and
+    non-monotonic/constant per-turn fixtures intact.
+    """
+    if res.harness not in _CUMULATIVE_HARNESSES or not res.harness_session_id:
+        return res
+    cur_prompt = int(res.prompt_tokens or 0)
+    cur_comp = int(res.completion_tokens or 0)
+    cur_cached = int(res.cached_tokens or 0)
+    cur_reason = int(res.reasoning_tokens or 0)
+    cur_total = int(res.total_tokens or (cur_prompt + cur_comp))
+    if (
+        cur_prompt <= 0
+        and cur_comp <= 0
+        and cur_total <= 0
+        and res.cost_usd is None
+        and res.api_cost_usd is None
+    ):
+        return res
+
+    key = f"{res.harness}:{res.harness_session_id}"
+    current_snapshot: dict[str, Any] = {
+        "prompt_tokens": cur_prompt,
+        "completion_tokens": cur_comp,
+        "cached_tokens": cur_cached,
+        "reasoning_tokens": cur_reason,
+        "total_tokens": cur_total,
+        "cost_usd": res.cost_usd,
+        "api_cost_usd": res.api_cost_usd,
+    }
+    prev = meta.harness_usage_totals.get(key)
+    if prev is None:
+        meta.harness_usage_totals[key] = current_snapshot
+        return res
+
+    prev_prompt = int(prev.get("prompt_tokens") or 0)
+    prev_comp = int(prev.get("completion_tokens") or 0)
+    prev_cached = int(prev.get("cached_tokens") or 0)
+    prev_reason = int(prev.get("reasoning_tokens") or 0)
+    prev_total = int(prev.get("total_tokens") or (prev_prompt + prev_comp))
+    prev_cost = prev.get("cost_usd")
+    prev_api = prev.get("api_cost_usd")
+
+    cost_ok = prev_cost is None or res.cost_usd is None or (res.cost_usd + 1e-9 >= float(prev_cost))
+    api_ok = (
+        prev_api is None or res.api_cost_usd is None or (res.api_cost_usd + 1e-9 >= float(prev_api))
+    )
+    monotonic = (
+        cur_total >= prev_total
+        and cur_prompt >= prev_prompt
+        and cur_comp >= prev_comp
+        and cost_ok
+        and api_ok
+    )
+    strictly_increased = (
+        cur_total > prev_total or cur_prompt > prev_prompt or cur_comp > prev_comp
+    )
+    if not monotonic:
+        # Smaller per-turn envelope (e.g. older CLI or reset conversation): treat as per-turn.
+        meta.harness_usage_totals[key] = current_snapshot
+        return res
+    if not strictly_increased:
+        # Identical constant snapshot (e.g. static test fixture): avoid zeroing out tokens.
+        return res
+
+    delta_prompt = max(0, cur_prompt - prev_prompt)
+    delta_comp = max(0, cur_comp - prev_comp)
+    delta_cached = max(0, cur_cached - prev_cached)
+    delta_reason = max(0, cur_reason - prev_reason)
+    delta_total = max(0, cur_total - prev_total)
+    delta_cost = (
+        round(max(0.0, res.cost_usd - float(prev_cost)), 6)
+        if res.cost_usd is not None and prev_cost is not None
+        else res.cost_usd
+    )
+    delta_api = (
+        round(max(0.0, res.api_cost_usd - float(prev_api)), 6)
+        if res.api_cost_usd is not None and prev_api is not None
+        else res.api_cost_usd
+    )
+    meta.harness_usage_totals[key] = current_snapshot
+    return dataclasses.replace(
+        res,
+        prompt_tokens=delta_prompt,
+        completion_tokens=delta_comp,
+        cached_tokens=delta_cached,
+        reasoning_tokens=delta_reason,
+        total_tokens=delta_total,
+        cost_usd=delta_cost,
+        api_cost_usd=delta_api,
+    )

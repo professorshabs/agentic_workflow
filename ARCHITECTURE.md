@@ -129,7 +129,7 @@ Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgra
 ## 5. Routing, limits and telemetry
 
 - **`router.py`**: `ModelRouter`. It runs LiteLLM calls (the OpenRouter chat model, skill-generator roles) and harness backends for the `skill_*` roles (with `fallback: router`). It enforces concurrency, output and time limits, budgets (`max_cost_usd`) and key fallback, and logs every call.
-- **`telemetry.py`**: token and cost extraction with honest `cost_source` / `auth_mode`, the API-equivalent estimate (`api_equivalent_cost`, the config's `pricing` table), and the JSONL ledger. Chat sessions write one ledger line with `mode: chat` (turns, supervisors, consolidation, hand-offs, plan reviews and coverage checks).
+- **`telemetry.py`**: token and cost extraction with honest `cost_source` / `auth_mode`, the API-equivalent estimate (`api_equivalent_cost`, the config's `pricing` table), and the JSONL ledger. Chat sessions write one ledger line with `mode: chat` (turns, supervisors, consolidation, hand-offs, plan reviews and coverage checks); resumed `claude -p --resume` and `agy -p --conversation` turns store exact per-turn deltas via `SessionMetadata.harness_usage_totals` (`delta_harness_turn_usage` in `tui/session.py`, [design](docs/RESUMED_TOKEN_LEDGER_DESIGN.md)).
 
 ## 6. Skills, skill generator, knowledge
 

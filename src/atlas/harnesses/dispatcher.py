@@ -81,7 +81,8 @@ class HarnessDispatcher:
             json_schema=json_schema,
             timeout_seconds=timeout_seconds,
             cwd=cwd,
-            mode="plan" if read_only_tools else None,
+            mode=None,
+            allow_changes=False,
         )
 
     async def run_review_task(

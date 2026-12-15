@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from atlas.engine.policy import agy_readonly_settings
 from atlas.schemas import AuthMode, CostSource, WorkspaceBuildResult
 
 from .base import (
@@ -93,22 +94,7 @@ _NO_TOOLS_SETTINGS: dict[str, Any] = {
         ]
     },
 }
-_READ_ONLY_SETTINGS: dict[str, Any] = {
-    "agentMode": "",
-    "toolPermission": "strict",
-    "allowNonWorkspaceAccess": False,
-    "disableSlashCommands": True,
-    "permissions": {
-        "deny": [
-            "command(*)",
-            "write_file(*)",
-            "read_url(*)",
-            "execute_url(*)",
-            "download_url(*)",
-            "mcp(*)",
-        ]
-    },
-}
+_READ_ONLY_SETTINGS: dict[str, Any] = agy_readonly_settings()
 
 
 def _antigravity_env(auth: str | None = None) -> dict[str, str]:
@@ -875,7 +861,9 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 effective_settings = lockdown_path
             elif effective_settings is None and not allow_changes and cwd is not None:
                 ro_path = Path(tmpdir) / "read_only_settings.json"
-                ro_path.write_text(json.dumps(_READ_ONLY_SETTINGS), encoding="utf-8")
+                ro_path.write_text(
+                    json.dumps(agy_readonly_settings(workspace=cwd)), encoding="utf-8"
+                )
                 effective_settings = ro_path
             optional = (
                 await _agy_optional_args(
@@ -891,6 +879,9 @@ class AntigravityCLIAdapter(HarnessAdapter):
                     binary, env, effort=effort, add_dirs=add_dirs, settings_path=effective_settings
                 )
             )
+            # `--disable-slash-commands` disables `--mode plan` (and prints a warning to stderr);
+            # read-only enforcement uses `--settings` deny rules instead of `--mode plan`.
+            effective_mode = None if mode == "plan" else mode
             args = [
                 binary,
                 "-p",
@@ -898,7 +889,7 @@ class AntigravityCLIAdapter(HarnessAdapter):
                 "--model",
                 model,
                 *optional,
-                *(["--mode", mode] if mode is not None else []),
+                *(["--mode", effective_mode] if effective_mode is not None else []),
                 *(["--conversation", conversation_id] if conversation_id is not None else []),
                 "--sandbox",
                 "--disable-slash-commands",

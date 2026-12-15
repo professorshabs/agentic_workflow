@@ -304,3 +304,69 @@ def test_turn_works_in_folder_and_provider_capability_predicates() -> None:
     assert provider_needs_readonly_hash_guard("antigravity") is True
     assert provider_needs_readonly_hash_guard("claude_code") is False
     assert provider_needs_readonly_hash_guard("acp") is False
+
+
+def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> None:
+    from atlas.engine.policy import (
+        agy_permission_settings,
+        agy_readonly_settings,
+        agy_sensitive_read_deny_rules,
+    )
+
+    # Create sensitive files, sensitive dir (with nested file), safe example, and symlink to .env.
+    (tmp_path / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("LOCAL=1\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("API_KEY=\n", encoding="utf-8")
+    (tmp_path / "cert.pem").write_text("PEM\n", encoding="utf-8")
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "nested.txt").write_text("shh\n", encoding="utf-8")
+    (tmp_path / "link_to_env.txt").symlink_to(tmp_path / ".env")
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    # Heavy ignored dirs should be pruned cleanly.
+    venv_dir = tmp_path / ".venv"
+    venv_dir.mkdir()
+    (venv_dir / ".env").write_text("IGNORED=1\n", encoding="utf-8")
+
+    root = tmp_path.resolve()
+    rules = agy_sensitive_read_deny_rules(tmp_path)
+    assert f"read_file({root / '.env'})" in rules
+    assert f"read_file({root / '.env.local'})" in rules
+    assert f"read_file({root / 'cert.pem'})" in rules
+    assert f"read_file({root / 'secrets'})" in rules
+    assert f"read_file({root / 'link_to_env.txt'})" in rules
+    # Directory rule covers nested files recursively; safe files & .venv are not listed.
+    assert f"read_file({root / 'secrets' / 'nested.txt'})" not in rules
+    assert f"read_file({root / '.env.example'})" not in rules
+    assert f"read_file({root / 'app.py'})" not in rules
+    assert f"read_file({root / '.venv' / '.env'})" not in rules
+
+    ro = agy_readonly_settings(workspace=tmp_path)
+    assert ro["toolPermission"] == "strict"
+    assert ro["disableSlashCommands"] is True
+    assert ro["allowNonWorkspaceAccess"] is False
+    deny = ro["permissions"]["deny"]
+    for base_rule in (
+        "command(*)",
+        "write_file(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "mcp(*)",
+    ):
+        assert base_rule in deny
+    assert "read_file(*)" not in deny
+    assert f"read_file({root / '.env'})" in deny
+    assert f"read_file({root / 'secrets'})" in deny
+
+    # Read-only SessionPolicy.agy_settings() denies write_file(*) and disables command(*) auto-run.
+    ro_policy = SessionPolicy(permission_mode="read-only", auto_run_commands=True)
+    ro_chat = ro_policy.agy_settings()
+    assert "write_file(*)" in ro_chat["permissions"]["deny"]
+    assert "command(*)" not in ro_chat["permissions"]["allow"]
+
+    # Workspace-scoped agy_permission_settings appends exact sensitive read_file denies.
+    in_folder_settings = agy_permission_settings(
+        allowed_commands=(), auto_run_commands=False, allow_web=False, workspace=tmp_path
+    )
+    assert f"read_file({root / '.env'})" in in_folder_settings["permissions"]["deny"]

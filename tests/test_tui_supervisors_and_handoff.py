@@ -145,7 +145,8 @@ async def test_parallel_supervisors_consensus_skips_extra_arbiter_and_uses_plan_
     assert guidance is not None
     assert guidance.consolidator == "deterministic_consensus"
     assert len(agy.calls) == 1  # No extra arbiter round-trip on consensus
-    assert agy.calls[0]["mode"] == "plan"
+    assert agy.calls[0]["mode"] is None
+    assert agy.calls[0].get("allow_changes") is False
     assert claude.structured_calls[0]["tools"] == ["Read", "Grep", "Glob"]
     md = format_guidance_for_gemma(guidance, max_tokens=2000)
     assert "SUPERVISOR GUIDANCE" in md

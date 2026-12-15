@@ -688,19 +688,127 @@ AGY_READ_ONLY_COMMANDS: tuple[str, ...] = (
 HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
 
 
+_AGY_SENSITIVE_WALK_PRUNE: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".tox",
+        ".nox",
+    }
+)
+
+
+def agy_sensitive_read_deny_rules(
+    workspace: Path | None,
+    *,
+    max_rules: int = 200,
+) -> list[str]:
+    """Return concrete `read_file(<abs_path>)` deny rules for sensitive files/dirs in `workspace`.
+
+    Antigravity CLI `permissions.deny` rules match exact file/directory paths recursively rather
+    than shell filename globs (`**/.env`, `*.pem`). Skipping heavy ignored directories keeps this
+    scan fast while blocking actual credential files and symlinks pointing at them.
+    """
+    if workspace is None or max_rules <= 0:
+        return []
+    try:
+        root = workspace.resolve()
+        if not root.is_dir():
+            return []
+    except OSError:
+        return []
+
+    rules: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if d in _AGY_SENSITIVE_WALK_PRUNE:
+                continue
+            cand = current / d
+            rel = cand.relative_to(root).as_posix()
+            if is_sensitive_relative_path(rel):
+                rules.append(f"read_file({cand})")
+                if len(rules) >= max_rules:
+                    return rules
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for f in filenames:
+            cand = current / f
+            rel = cand.relative_to(root).as_posix()
+            deny_it = is_sensitive_relative_path(rel)
+            if not deny_it and cand.is_symlink():
+                try:
+                    resolved = cand.resolve()
+                    try:
+                        target_rel = resolved.relative_to(root).as_posix()
+                        deny_it = is_sensitive_relative_path(target_rel)
+                    except ValueError:
+                        deny_it = is_protected_system_path(resolved)
+                except OSError:
+                    deny_it = False
+            if deny_it:
+                rules.append(f"read_file({cand})")
+                if len(rules) >= max_rules:
+                    return rules
+    return rules
+
+
+def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
+    """Read-only `agy --settings` payload blocking writes, commands, URLs, MCP, and secrets."""
+    deny = [
+        "command(*)",
+        "write_file(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "mcp(*)",
+        *agy_sensitive_read_deny_rules(workspace),
+    ]
+    return {
+        "agentMode": "",
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": False,
+        "disableSlashCommands": True,
+        "permissions": {"deny": deny},
+    }
+
+
 def agy_permission_settings(
     *,
     allowed_commands: Iterable[str],
     auto_run_commands: bool,
     allow_web: bool,
     always_allowed: Iterable[str] = (),
+    read_only: bool = False,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`)."""
     deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
-    if auto_run_commands:
+    if read_only:
+        deny.append("write_file(*)")
+    if workspace is not None:
+        deny.extend(agy_sensitive_read_deny_rules(workspace))
+    if auto_run_commands and not read_only:
         allow = ["command(*)"]
     else:
-        keys = dict.fromkeys([*AGY_READ_ONLY_COMMANDS, *always_allowed, *allowed_commands])
+        keys = dict.fromkeys(
+            AGY_READ_ONLY_COMMANDS
+            if read_only
+            else [*AGY_READ_ONLY_COMMANDS, *always_allowed, *allowed_commands]
+        )
         allow = [f"command({key})" for key in keys]
     if allow_web:
         allow.append("read_url(*)")
@@ -890,13 +998,15 @@ class SessionPolicy:
             return in_folder
         return False
 
-    def agy_settings(self) -> dict[str, Any]:
+    def agy_settings(self, *, in_folder: bool = False) -> dict[str, Any]:
         """Project session command/web approvals onto an `agy --settings` payload."""
         return agy_permission_settings(
             allowed_commands=self.allowed_commands,
             auto_run_commands=self.auto_run_commands,
             allow_web=self.allow_web,
             always_allowed=self.always_allowed_agy_commands,
+            read_only=(self.permission_mode == "read-only"),
+            workspace=self.workspace_root if in_folder else None,
         )
 
 
@@ -1190,6 +1300,8 @@ __all__ = [
     "SecurityRisk",
     "SessionPolicy",
     "agy_permission_settings",
+    "agy_readonly_settings",
+    "agy_sensitive_read_deny_rules",
     "is_protected_system_path",
     "is_sensitive_relative_path",
     "make_harness_approver",

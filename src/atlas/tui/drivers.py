@@ -46,6 +46,7 @@ from atlas.engine.policy import (
     CLAUDE_SENSITIVE_READ_RULES,
     NeverConfirm,
     SessionPolicy,
+    agy_sensitive_read_deny_rules,
 )
 from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
 from atlas.engine.tools import check_local_tool_budget
@@ -1189,10 +1190,28 @@ class HarnessChatDriver:
                     )
                     with contextlib.ExitStack() as agy_stack:
                         settings_kw: dict[str, Any] = {}
-                        if agy_settings:
+                        effective_agy_settings: dict[str, Any] | None = (
+                            dict(agy_settings) if agy_settings else None
+                        )
+                        if in_folder:
+                            extra_denies: list[str] = []
+                            for folder in (resolved_ws, *added):
+                                extra_denies.extend(agy_sensitive_read_deny_rules(folder))
+                            if extra_denies:
+                                base_cfg = effective_agy_settings or {}
+                                perms = dict(base_cfg.get("permissions") or {})
+                                deny = list(perms.get("deny") or [])
+                                seen_deny = set(deny)
+                                for rule in extra_denies:
+                                    if rule not in seen_deny:
+                                        seen_deny.add(rule)
+                                        deny.append(rule)
+                                perms["deny"] = deny
+                                effective_agy_settings = {**base_cfg, "permissions": perms}
+                        if effective_agy_settings:
                             settings_path = agy_stack.enter_context(
                                 write_temp_json_settings(
-                                    agy_settings,
+                                    effective_agy_settings,
                                     directory=resolved_session_ws.parent,
                                     prefix=f"{resolved_session_ws.name}-agy-",
                                 )

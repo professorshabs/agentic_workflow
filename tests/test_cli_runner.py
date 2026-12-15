@@ -224,14 +224,14 @@ async def test_mock_cli_runner_covers_non_streaming_claude_and_agy_methods(
     assert agy_reply == "agy ok" and conv == "c1"
 
 
-async def test_harness_dispatcher_rejects_unknown_provider_and_honors_read_only_mode(
+async def test_harness_dispatcher_rejects_unknown_provider_and_enforces_agy_read_only(
     tmp_path: Path,
 ) -> None:
-    seen_modes: list[str | None] = []
+    seen_calls: list[tuple[str | None, bool | None]] = []
 
     class FakeAgy:
         async def run_structured(self, **kw: Any) -> HarnessInvocationResult:
-            seen_modes.append(kw.get("mode"))
+            seen_calls.append((kw.get("mode"), kw.get("allow_changes")))
             return HarnessInvocationResult(text="ok", used_model="m", harness="agy")
 
     dispatcher = HarnessDispatcher(agy=FakeAgy())  # type: ignore[arg-type]
@@ -242,7 +242,9 @@ async def test_harness_dispatcher_rejects_unknown_provider_and_honors_read_only_
         "agy", "gemini-4-neon-medium", role="chat_supervisor", system="s", user="u",
         read_only_tools=True, cwd=tmp_path,
     )
-    assert seen_modes == [None, "plan"]
+    # Never passes --mode plan (which clashes with --disable-slash-commands); relies on
+    # allow_changes=False -> --settings read-only deny rules.
+    assert seen_calls == [(None, False), (None, False)]
 
     with pytest.raises(ValueError, match="Unsupported harness provider"):
         await dispatcher.run_structured(

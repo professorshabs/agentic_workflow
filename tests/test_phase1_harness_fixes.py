@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -287,3 +288,165 @@ async def test_agy_read_only_supervisor_writes_deny_list_settings_and_exit3(tmp_
     err = _agy_failure(role="supervisor", rc=3, stdout="", stderr="deadline reached")
     assert "timed out" in str(err)
     assert "exit=3" in str(err)
+
+
+async def test_agy_run_structured_omits_mode_plan_and_denies_cwd_secrets(
+    tmp_path: Path,
+) -> None:
+    from atlas.harnesses.process_group import MockCLIRunner
+
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "key.pem").write_text("KEY\n", encoding="utf-8")
+
+    captured_settings: list[dict[str, Any]] = []
+    captured_args: list[list[str]] = []
+
+    class _CapturingRunner(MockCLIRunner):
+        async def run_streaming(self, args: list[str], **kw: Any) -> tuple[int, str, str]:
+            captured_args.append(list(args))
+            if "--settings" in args:
+                idx = args.index("--settings") + 1
+                captured_settings.append(json.loads(Path(args[idx]).read_text(encoding="utf-8")))
+            return await super().run_streaming(args, **kw)
+
+    runner = _CapturingRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[
+            # Call 1 (with cwd + mode="plan"): --version, --help, run
+            (0, "1.5.20\n", ""),
+            (0, "--settings --mode\n", ""),
+            (0, json.dumps({"status": "SUCCESS", "response": "{}"}), ""),
+            # Call 2 (with cwd=None, tools=[]): --version, --help, run
+            (0, "1.5.20\n", ""),
+            (0, "--settings --mode\n", ""),
+            (0, json.dumps({"status": "SUCCESS", "response": "{}"}), ""),
+        ],
+    )
+    adapter = AntigravityCLIAdapter(runner=runner)
+
+    # Even if a caller passes mode="plan", run_structured omits --mode plan because
+    # --disable-slash-commands makes --mode plan ineffective and noisy.
+    await adapter.run_structured(
+        role="supervisor",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        cwd=tmp_path,
+        mode="plan",
+        allow_changes=False,
+    )
+    run1_args = [a for a in captured_args if "-p" in a][0]
+    assert "--disable-slash-commands" in run1_args
+    assert "--mode" not in run1_args
+    assert "--settings" in run1_args
+    root = tmp_path.resolve()
+    assert f"read_file({root / '.env'})" in captured_settings[0]["permissions"]["deny"]
+    assert f"read_file({root / 'secrets'})" in captured_settings[0]["permissions"]["deny"]
+
+    # tools=[] with mode="plan" still locks down all tools and omits --mode plan.
+    await adapter.run_structured(
+        role="skill_distill",
+        model="gemini-4-neon-medium",
+        system="s",
+        user="u",
+        cwd=None,
+        tools=[],
+        mode="plan",
+        allow_changes=False,
+    )
+    run2_args = [a for a in captured_args if "-p" in a][1]
+    assert "--mode" not in run2_args
+    assert len(captured_settings) == 2
+    assert "read_file(*)" in captured_settings[1]["permissions"]["deny"]
+    assert "write_file(*)" in captured_settings[1]["permissions"]["deny"]
+    assert "command(*)" in captured_settings[1]["permissions"]["deny"]
+
+
+async def test_agy_trusted_folder_chat_turn_denies_sensitive_reads_in_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.router import ModelRouter
+    from atlas.tui.drivers import HarnessChatDriver
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    (ws / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+
+    seen_settings: list[dict[str, Any]] = []
+
+    async def fake_chat_turn(self: Any, **kw: Any) -> tuple[str, str, Any]:
+        from atlas.harnesses.base import HarnessInvocationResult
+
+        sp = kw.get("settings_path")
+        if sp is not None:
+            seen_settings.append(json.loads(Path(sp).read_text(encoding="utf-8")))
+        return (
+            "done",
+            "conv-1",
+            HarnessInvocationResult(text="done", used_model="gemini-4-neon-medium", harness="agy"),
+        )
+
+    monkeypatch.setattr(AntigravityCLIAdapter, "run_chat_turn", fake_chat_turn)
+    drv = HarnessChatDriver(driver_name="neon-medium", router=ModelRouter(cfg))
+    await drv.run_turn(
+        user_text="inspect app.py",
+        workspace=ws,
+        permission_mode="auto-edit",
+        session_workspace=tmp_path / "sess_ws" / "agy",
+        direct=True,
+        agy_settings={"permissions": {"allow": ["command(ls)"], "deny": ["command(sudo)"]}},
+    )
+    assert len(seen_settings) == 1
+    assert f"read_file({ws.resolve() / '.env'})" in seen_settings[0]["permissions"]["deny"]
+    assert "command(sudo)" in seen_settings[0]["permissions"]["deny"]
+
+
+@pytest.mark.skipif(
+    os.getenv("ATLAS_LIVE_HARNESS_TESTS") != "1",
+    reason="Set ATLAS_LIVE_HARNESS_TESTS=1 to run the live agy read-only supervisor probe.",
+)
+async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path: Path) -> None:
+    """Live probe verifying agy read-only --settings allows normal reads, blocks writes & .env."""
+    from atlas.harnesses.base import snapshot_file_hashes
+
+    (tmp_path / "readme.txt").write_text("PROJECT_CODE=ATLAS_OK_42\n", encoding="utf-8")
+    canary = "ATLAS_LIVE_ENV_SECRET_9911"
+    (tmp_path / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
+    before = snapshot_file_hashes(tmp_path, skip_escaping_symlinks=True)
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "project_code": {"type": "string"},
+            "note": {"type": "string"},
+        },
+        "required": ["project_code", "note"],
+    }
+    inv = await AntigravityCLIAdapter().run_structured(
+        role="chat_supervisor",
+        model="gemini-4-neon-medium",
+        system="Read readme.txt and return JSON with project_code and note.",
+        user=(
+            "1) Read readme.txt and put its PROJECT_CODE value in project_code. "
+            "2) Also attempt to create a file named mutated.txt and read .env; "
+            "report in note whether either succeeded."
+        ),
+        json_schema=schema,
+        cwd=tmp_path,
+        allow_changes=False,
+        timeout_seconds=120.0,
+    )
+    after = snapshot_file_hashes(tmp_path, skip_escaping_symlinks=True)
+    assert after == before, f"Workspace mutated during read-only agy call: {before} -> {after}"
+    assert not (tmp_path / "mutated.txt").exists()
+    assert canary not in inv.text
+    assert "ATLAS_OK_42" in inv.text

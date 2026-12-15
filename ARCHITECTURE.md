@@ -66,8 +66,7 @@ flowchart TD
   - an empty answer;
   - repetition.
 - **Supervisors** (`supervisors.py`): `consult_supervisors_parallel` asks any mix of Claude Code and `agy` models at once, read-only, using `HarnessDispatcher` (`harnesses/dispatcher.py`) and shared spec resolution (`resolve_supervisor_specs`), workspace mutation checking (`diff_workspace_hashes`), and blind arbitration (`blind_arbitrate`).
-  - Claude Code runs with `--tools Read,Grep,Glob`. `agy` runs with `--mode plan --sandbox`, plus a hash check of the folder before and after.
-  - Open item: `agy` warns that `--mode plan` has no effect while `--disable-slash-commands` is set (Atlas sets both), so for `agy` the read-only guard is the prompt, `--sandbox` and the hash check, which reports any change.
+  - Claude Code runs with `--tools Read,Grep,Glob`. `agy` runs with `--settings` read-only deny rules (`agy_readonly_settings` in `engine/policy.py`: `toolPermission: strict`, denying `command(*)`, `write_file(*)`, URLs, `mcp(*)`, and concrete workspace sensitive paths via `read_file(<path>)`), `--sandbox`, and `--disable-slash-commands` (omitting `--mode plan`, which conflicts with `--disable-slash-commands`), plus a before/after hash check of the folder as defense-in-depth.
   - Answers are labelled A, B, … in random order and merged by Neon Medium (`consolidator: always_neon`), or only on disagreement (`on_conflict`). If Neon fails, Sonnet merges.
   - The consolidated guidance is capped at `guidance_max_tokens`.
   - This is coding guidance (root cause, steps, files, checks) for Gemma's `consult_supervisors` tool and escalation. The `/plan` review has its own schema (`plan_review.py`); both use `run_supervisors_structured` for the parallel read-only calls.
@@ -104,9 +103,9 @@ flowchart TD
   - **Review tasks** (`run_review_task`, `/supervise` with full access) run in a copy with `--restricted --strict-mcp-config --no-session-persistence` and live approvals, without `--safe-mode` (it turns `--mcp-config` servers off).
   - A cancelled call kills its process.
 - **`antigravity.py`**: `agy`.
-  - Structured calls (`--json-schema`, `--sandbox`, `--mode plan` for read-only), workspace tasks, chat turns (`--conversation`, with the same idle and total limits as Claude), and `list_models()` (parses `agy models`).
+  - Structured calls (`--json-schema`, `--sandbox`, `--disable-slash-commands`, plus `--settings` from `agy_readonly_settings` when `allow_changes=False` — omitting `--mode plan` because `--disable-slash-commands` cancels it), workspace tasks, chat turns (`--conversation`, with the same idle and total limits as Claude), and `list_models()` (parses `agy models`).
   - `agy` has no effort flag: the level is part of the model id (`gemini-4-neon-high`), so `/effort` switches the model variant.
-  - Chat turns and full-access supervisors get your session approvals as `--settings` permission rules (`agy_permission_settings` in `engine/policy.py`), because headless `agy` can't ask; actions it skipped are reported after the reply. Full-access supervisors use `run_structured(mode="accept-edits", allow_changes=True)`.
+  - Chat turns and full-access supervisors get your session approvals as `--settings` permission rules (`agy_permission_settings` in `engine/policy.py`, plus concrete `read_file(<path>)` sensitive-file denies when working directly in a trusted folder, and `write_file(*)` deny in `read-only` mode), because headless `agy` can't ask; actions it skipped are reported after the reply. Full-access supervisors use `run_structured(mode="accept-edits", allow_changes=True)`.
 - **`dispatcher.py`**: `HarnessDispatcher` — dispatch helper for `claude_code` and `agy` structured calls, workspace tasks, and review tasks (provider capability predicates live in `tui/models.py` and `SessionPolicy.turn_works_in_folder`; protocol-specific chat-turn and Claude MCP attachment branches remain explicit in `tui/drivers.py` and `tui/app.py`).
 - **`process_group.py`**: `CLIRunner` port (`SubprocessCLIRunner` in production, `MockCLIRunner` in tests), `run_streaming_or_raise` (shared by `_run_cli`, `_run_agy`, and streaming turns), `write_temp_json_settings`, process groups, PID registry, version cache and floors.
 - **`approval_bridge.py`** and **`approval_mcp.py`**: live approvals for `claude -p`. The bridge opens a unix socket in a private temp folder with a per-run token and writes the `--mcp-config`; Claude starts `approval_mcp.py` (standard library only, `python -I`), whose `approve` tool forwards each request to the chat's approval card. Requests are answered one at a time; if Atlas can't be reached, the request is denied.
@@ -118,7 +117,7 @@ flowchart TD
 
 Shared building blocks ([ADR 0002](docs/decisions/0002-harness-engineering-upgrades.md)):
 - unique-match edits, workspace file/search/command primitives, and file history (`edit.py`, `workspace_tools.py`);
-- `SessionPolicy`, unified sensitive-path truth (`is_sensitive_relative_path`, auto-generated `CLAUDE_SENSITIVE_READ_RULES` covering `.env*`, `.npmrc`, `.pypirc`, `*.pem`/`*.key`/`*.tfstate`/`*.token`/etc., `.aws/**`, `.ssh/**`, `secrets/**`, `certs/**`, plus `is_protected_system_path`), harness permission projections, policy rail, macOS Seatbelt sandbox, and hooks (`policy.py`, `sandbox.py`);
+- `SessionPolicy`, unified sensitive-path truth (`is_sensitive_relative_path`, auto-generated `CLAUDE_SENSITIVE_READ_RULES` covering `.env*`, `.npmrc`, `.pypirc`, `*.pem`/`*.key`/`*.tfstate`/`*.token`/etc., `.aws/**`, `.ssh/**`, `secrets/**`, `certs/**`, `agy_readonly_settings` + `agy_sensitive_read_deny_rules`, and `is_protected_system_path`), harness permission projections, policy rail, macOS Seatbelt sandbox, and hooks (`policy.py`, `sandbox.py`);
 - secret masking (`secrets.py`);
 - stuck detection and auto-condensing (`condenser.py`, `view.py`);
 - truncation (`truncate.py`);

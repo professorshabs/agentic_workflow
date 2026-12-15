@@ -832,3 +832,71 @@ def test_agy_sensitive_scanner_priority_tiers_cycle_closure_dag_and_casefolding(
     assert f"read_file({root_case / 'node_modules'})" in case_rules
     assert f"read_file({root_case / 'sub' / 'NODE_MODULES'})" in case_rules
     assert f"read_file({root_case / 'BUILD'})" in case_rules
+
+
+def test_agy_sensitive_scanner_overflow_collapses_common_parent_never_drops_secrets(
+    tmp_path: Path,
+) -> None:
+    """Security regression: >200 priority-0 secrets must collapse to common parents, never drop."""
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    def _rule_paths(rules: list[str]) -> list[Path]:
+        return [Path(r[len("read_file(") : -1]) for r in rules if r.startswith("read_file(")]
+
+    def _covered(target: Path, rules: list[str]) -> bool:
+        return any(target == p or target.is_relative_to(p) for p in _rule_paths(rules))
+
+    # Case 1: 210 packages under org/team/fixtures/ (1 .pem each) + services/api/config/.env
+    # + two sibling keys in services/api/. Collapses the tightest common parent
+    # (org/team/fixtures) into 1 rule so services/ stays readable and every secret is blocked.
+    ws_nested = tmp_path / "ws_nested"
+    for i in range(210):
+        pkg = ws_nested / "org" / "team" / "fixtures" / f"pkg_{i:03d}"
+        pkg.mkdir(parents=True)
+        (pkg / "cert.pem").write_text("KEY\n", encoding="utf-8")
+    (ws_nested / "org" / "team" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    svc = ws_nested / "services" / "api" / "config"
+    svc.mkdir(parents=True)
+    (svc / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws_nested / "services" / "api" / "a.key").write_text("K1\n", encoding="utf-8")
+    (ws_nested / "services" / "api" / "b.key").write_text("K2\n", encoding="utf-8")
+    (ws_nested / "services" / "api" / "main.py").write_text("ok = True\n", encoding="utf-8")
+
+    root_n = ws_nested.resolve()
+    warnings_n: list[str] = []
+    rules_n = agy_sensitive_read_deny_rules(
+        ws_nested, max_rules=200, on_warning=warnings_n.append
+    )
+    assert len(rules_n) <= 200
+    assert f"read_file({root_n / 'org' / 'team' / 'fixtures'})" in rules_n
+    assert f"read_file({root_n / 'services' / 'api' / 'config' / '.env'})" in rules_n
+    assert f"read_file({root_n / 'services' / 'api' / 'a.key'})" in rules_n
+    assert f"read_file({root_n / 'services' / 'api' / 'b.key'})" in rules_n
+    # Tightest ancestor collapsed: org/team/app.py and services/api/main.py stay readable.
+    assert not _covered(root_n / "org" / "team" / "app.py", rules_n)
+    assert not _covered(root_n / "services" / "api" / "main.py", rules_n)
+    assert _covered(root_n / "org" / "team" / "fixtures" / "pkg_209" / "cert.pem", rules_n)
+    assert warnings_n and "collapsed" in warnings_n[0].lower()
+
+    # Case 2: 210 disjoint top-level packages directly under root (1 .pem each) +
+    # services/api/config/.env. No non-root ancestor covers >= 2, so the nearest common parent
+    # is `root` itself -> fail-closed `read_file(<root>)`, leaving zero secrets readable.
+    ws_flat = tmp_path / "ws_flat"
+    for i in range(210):
+        pkg = ws_flat / f"pkg_{i:03d}"
+        pkg.mkdir(parents=True)
+        (pkg / "cert.pem").write_text("KEY\n", encoding="utf-8")
+    svc_flat = ws_flat / "services" / "api" / "config"
+    svc_flat.mkdir(parents=True)
+    (svc_flat / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    root_f = ws_flat.resolve()
+    warnings_f: list[str] = []
+    rules_f = agy_sensitive_read_deny_rules(
+        ws_flat, max_rules=200, on_warning=warnings_f.append
+    )
+    assert len(rules_f) <= 200
+    assert rules_f == [f"read_file({root_f})"]
+    assert _covered(root_f / "services" / "api" / "config" / ".env", rules_f)
+    assert _covered(root_f / "pkg_209" / "cert.pem", rules_f)
+    assert warnings_f and "max_rules=200" in warnings_f[0]

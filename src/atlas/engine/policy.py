@@ -831,6 +831,58 @@ def _symlink_target_status(
     return None, None
 
 
+def _collapse_high_priority_overflow(
+    collected: dict[Path, tuple[int, int]],
+    *,
+    root: Path,
+    max_rules: int,
+) -> list[Path]:
+    """Fold excess priority-0 paths into nearest common parent folders until `<= max_rules`.
+
+    Never drops a priority-0 secret: repeatedly collapses the non-root ancestor covering the
+    most priority-0 paths (breaking ties by deepest ancestor, then path order). If more than
+    `max_rules` disjoint top-level priority-0 paths still remain, collapses fail-closed to
+    `root` so zero secrets are left readable.
+    """
+    high = {p: seq for p, (prio, seq) in collected.items() if prio == 0}
+    if len(high) <= max_rules:
+        return []
+
+    collapsed_parents: list[Path] = []
+    while len(high) > max_rules:
+        counts: dict[Path, list[Path]] = {}
+        for path in high:
+            cur = path.parent
+            while cur != root and cur.is_relative_to(root):
+                counts.setdefault(cur, []).append(path)
+                cur = cur.parent
+        candidates = [(anc, members) for anc, members in counts.items() if len(members) >= 2]
+        if not candidates:
+            collected.clear()
+            collected[root] = (0, 0)
+            collapsed_parents.append(root)
+            return collapsed_parents
+
+        best_anc, members = min(
+            candidates,
+            key=lambda item: (
+                -len(item[1]),
+                -len(item[0].relative_to(root).parts),
+                item[0].as_posix(),
+            ),
+        )
+        min_seq = min(high[m] for m in members)
+        for m in members:
+            high.pop(m, None)
+        for existing in list(collected):
+            if existing == best_anc or existing.is_relative_to(best_anc):
+                del collected[existing]
+        high[best_anc] = min_seq
+        collected[best_anc] = (0, min_seq)
+        collapsed_parents.append(best_anc)
+    return collapsed_parents
+
+
 def agy_sensitive_read_deny_rules(
     workspace: Path | None,
     *,
@@ -1027,20 +1079,7 @@ def agy_sensitive_read_deny_rules(
             _record(fpath, priority=prio)
         queue.extend(dirs_to_visit)
 
-    ordered = sorted(collected.items(), key=lambda item: (item[1][0], item[1][1]))
-    truncated_rules = max(0, len(ordered) - max_rules)
-    if truncated_rules > 0:
-        dropped = ordered[max_rules:]
-        dropped_rels = [path.relative_to(root).as_posix() for path, _ in dropped]
-        sample = ", ".join(dropped_rels[:5])
-        extra = f" (+{len(dropped_rels) - 5} more)" if len(dropped_rels) > 5 else ""
-        has_high_prio = any(prio == 0 for _, (prio, _) in dropped)
-        tier_label = "high-priority" if has_high_prio else "lower-priority"
-        msg = (
-            f"agy sensitive-path scan in {root} hit max_rules={max_rules} "
-            f"({truncated_rules} {tier_label} path(s) left without individual deny rules: "
-            f"{sample}{extra})"
-        )
+    def _emit_warning(msg: str) -> None:
         if on_warning is not None:
             try:
                 on_warning(msg)
@@ -1048,6 +1087,40 @@ def agy_sensitive_read_deny_rules(
                 logger.warning("%s", msg)
         else:
             logger.warning("%s", msg)
+
+    collapsed_parents = _collapse_high_priority_overflow(
+        collected, root=root, max_rules=max_rules
+    )
+    if collapsed_parents:
+        rel_parents = [
+            "." if p == root else p.relative_to(root).as_posix()
+            for p in collapsed_parents
+        ]
+        sample = ", ".join(rel_parents[:5])
+        extra = f" (+{len(rel_parents) - 5} more)" if len(rel_parents) > 5 else ""
+        if root in collapsed_parents:
+            _emit_warning(
+                f"agy sensitive-path scan in {root} exceeded max_rules={max_rules} across "
+                f"disjoint top-level secrets; failed closed by denying workspace root ({sample})"
+            )
+        else:
+            _emit_warning(
+                f"agy sensitive-path scan in {root} exceeded max_rules={max_rules}; collapsed "
+                f"overflowing secrets to common parent folder(s): {sample}{extra}"
+            )
+
+    ordered = sorted(collected.items(), key=lambda item: (item[1][0], item[1][1]))
+    truncated_rules = max(0, len(ordered) - max_rules)
+    if truncated_rules > 0:
+        dropped = ordered[max_rules:]
+        dropped_rels = [path.relative_to(root).as_posix() for path, _ in dropped]
+        sample = ", ".join(dropped_rels[:5])
+        extra = f" (+{len(dropped_rels) - 5} more)" if len(dropped_rels) > 5 else ""
+        _emit_warning(
+            f"agy sensitive-path scan in {root} hit max_rules={max_rules} "
+            f"({truncated_rules} lower-priority path(s) left without individual deny rules: "
+            f"{sample}{extra})"
+        )
     return [f"read_file({path})" for path, _ in ordered[:max_rules]]
 
 

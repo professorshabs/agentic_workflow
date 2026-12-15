@@ -879,6 +879,17 @@ class SessionPolicy:
         mode = "plan" if self.permission_mode == "read-only" else "accept-edits"
         return in_folder, mode
 
+    def turn_works_in_folder(
+        self, provider: str, *, direct: bool, has_approver: bool = False
+    ) -> bool:
+        """Whether a chat turn on `provider` edits the user's folder directly."""
+        if provider == "claude_code":
+            return self.claude_turn_policy(direct=direct, has_approver=has_approver).in_folder
+        if provider in ("agy", "antigravity"):
+            in_folder, _ = self.agy_turn_policy(direct=direct)
+            return in_folder
+        return False
+
     def agy_settings(self) -> dict[str, Any]:
         """Project session command/web approvals onto an `agy --settings` payload."""
         return agy_permission_settings(

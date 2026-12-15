@@ -312,19 +312,17 @@ async def test_trust_command_switches_harness_turns_to_the_folder(tmp_path, monk
 
 
 async def test_first_harness_turn_in_a_terminal_asks_once(tmp_path, monkeypatch):
+    from atlas.tui.ui_port import ScriptedUI
+
     sess = _session(tmp_path, monkeypatch)
     sess._interactive = True
     seen = _capture_harness(monkeypatch)
-    asked: list[str] = []
-
-    async def no(message: str) -> bool:
-        asked.append(message)
-        return False
-
-    monkeypatch.setattr(sess, "_confirm_yes_no", no)
+    ui = ScriptedUI(confirms=[False], interactive=True)
+    sess.ui = ui
     await sess.handle_chat_turn("build it")
     await sess.handle_chat_turn("build more")
-    assert len(asked) == 1 and str(sess._real_workspace) in asked[0]
+    assert len(ui.confirm_questions) == 1
+    assert str(sess._real_workspace) in ui.confirm_questions[0]
     assert [s["direct"] for s in seen] == [False, False]
 
 

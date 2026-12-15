@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from atlas.artifacts import ArtifactStore, workspace_artifacts_dir
 from atlas.engine.edit import atomic_write_text
@@ -60,7 +60,69 @@ from .plan_review import (
 from .supervisors import format_supervisors_label, short_error
 
 if TYPE_CHECKING:
-    from .app import AtlasInteractiveSession
+    from atlas.knowledge import KnowledgeConfig
+    from atlas.router import ModelRouter
+
+    from .plan_sandbox import CheckOutcome, PlanSandbox
+    from .renderer import TUIRenderer
+    from .session import SessionMetadata
+    from .ui_helpers import _WorkingStatus
+    from .ui_port import TerminalUI
+
+
+class PlanHost(Protocol):
+    """Narrow session contract required by `PlanWorkflow` (no slash-command re-entry)."""
+
+    workspace: Path
+    meta: SessionMetadata
+    router: ModelRouter
+    renderer: TUIRenderer
+    ui: TerminalUI
+    history: list[dict[str, Any]]
+    last_prompt: str
+    pending_knowledge_context: list[str]
+    empty_folder_offered: bool
+    knowledge_cfg: KnowledgeConfig
+
+    @property
+    def real_workspace(self) -> Path: ...
+
+    @property
+    def worktree_dir(self) -> Path | None: ...
+
+    @property
+    def sandbox(self) -> PlanSandbox | None: ...
+
+    @property
+    def working_indicator(self) -> _WorkingStatus: ...
+
+    def active_supervisors(self) -> list[str]: ...
+
+    async def harness_model_options(self) -> list[PickerOption]: ...
+
+    def record_calls(self, calls: list[dict[str, Any]]) -> None: ...
+
+    async def handle_chat_turn(
+        self, user_text: str, *, knowledge_query: str | None = None
+    ) -> None: ...
+
+    async def switch_model(
+        self,
+        choice: str,
+        *,
+        effort: str | None = None,
+        restore_exact_effort: bool = False,
+        announce: bool = True,
+        validate: bool = True,
+    ) -> bool: ...
+
+    def enter_plan_sandbox(self, check: str | None) -> PlanSandbox: ...
+
+    async def run_sandbox_check(
+        self, command: str | None, folder: Path, *, place: str
+    ) -> CheckOutcome: ...
+
+    async def apply_plan_sandbox(self, *, checked: bool) -> bool: ...
 
 PLAN_FILE = "PLAN.md"
 MAX_PLAN_REVISIONS = 3
@@ -271,7 +333,7 @@ class PlanWorkflow:
 
     def __init__(
         self,
-        session: AtlasInteractiveSession,
+        session: PlanHost,
         *,
         claude_adapter: ClaudeCodeAdapter | None = None,
         agy_adapter: AntigravityCLIAdapter | None = None,
@@ -368,8 +430,8 @@ class PlanWorkflow:
         current, current_effort = self.s.meta.driver, self.s.meta.effort
         if not wanted or wanted == current:
             return
-        await self.s.handle_slash("model", [wanted], wanted)
-        if self.s.meta.driver == current:
+        switched = await self.s.switch_model(wanted)
+        if not switched or self.s.meta.driver == current:
             self.s.renderer.render_notice(
                 f"Couldn't switch to {wanted} (chat.plan_model); planning with "
                 f"{bar_model_label(current)}.",
@@ -389,8 +451,8 @@ class PlanWorkflow:
         current, current_effort = self.s.meta.driver, self.s.meta.effort
         if not wanted or wanted == current:
             return
-        await self.s.handle_slash("model", [wanted], wanted)
-        if self.s.meta.driver == current:
+        switched = await self.s.switch_model(wanted)
+        if not switched or self.s.meta.driver == current:
             self.s.renderer.render_notice(
                 f"Couldn't escalate to {wanted} (chat.plan_escalate_model); continuing with "
                 f"{bar_model_label(current)}.",
@@ -413,11 +475,8 @@ class PlanWorkflow:
         self.state.previous_effort = None
         if previous is None:
             return
-        if self.s.meta.driver != previous:
-            await self.s.handle_slash("model", [previous], previous)
-        if self.s.meta.driver == previous and self.s.meta.effort != effort:
-            self.s.meta.effort = effort
-            self.s.store.save_metadata(self.s.meta)
+        if self.s.meta.driver != previous or self.s.meta.effort != effort:
+            await self.s.switch_model(previous, effort=effort, restore_exact_effort=True)
 
     def _plan_lint_split(self, plan_path: Path) -> tuple[list[str], list[str]]:
         try:
@@ -932,8 +991,8 @@ class PlanWorkflow:
             self.s.renderer.render_notice(f"No model picked; plan kept in {rel}.")
             return
         if model != self.s.meta.driver:
-            await self.s.handle_slash("model", [model], model)
-            if self.s.meta.driver != model:
+            switched = await self.s.switch_model(model)
+            if not switched or self.s.meta.driver != model:
                 self.s.renderer.render_notice(f"Build not started; plan kept in {rel}.")
                 return
         if plan_path.name == PLAN_FILE and plan_path.parent == self.s.workspace:
@@ -1051,6 +1110,7 @@ __all__ = [
     "MAX_PLAN_REVISIONS",
     "MIN_LEXICAL_SKILL_SCORE",
     "PLAN_FILE",
+    "PlanHost",
     "PlanRunState",
     "PlanWorkflow",
     "count_plan_steps",

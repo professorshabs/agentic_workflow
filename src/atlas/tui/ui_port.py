@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .pickers import PickerOption
 
@@ -33,6 +33,14 @@ class TerminalUI(Protocol):
         initial_value: str | None = None,
         shortcuts: dict[str, str] | None = None,
     ) -> PickerOption | None: ...
+
+    async def pick_multiple_options(
+        self,
+        title: str,
+        options: Sequence[PickerOption],
+        *,
+        initial_values: Sequence[str] = (),
+    ) -> list[PickerOption] | None: ...
 
 
 class SessionTerminalUI:
@@ -73,6 +81,45 @@ class SessionTerminalUI:
             shortcuts=shortcuts,
         )
 
+    async def pick_multiple_options(
+        self,
+        title: str,
+        options: Sequence[PickerOption],
+        *,
+        initial_values: Sequence[str] = (),
+    ) -> list[PickerOption] | None:
+        return await self._session._pick_multiple_options(
+            title,
+            list(options),
+            initial_values=initial_values,
+        )
+
+
+def _match_picker_reply(
+    raw: str,
+    options: Sequence[PickerOption],
+    shortcuts: dict[str, str] | None = None,
+) -> PickerOption | None:
+    token = raw.strip()
+    if not token:
+        return None
+    low = token.lower()
+    if shortcuts:
+        mapped = shortcuts.get(low)
+        if mapped is not None:
+            for opt in options:
+                if opt.value == mapped:
+                    return opt
+            return PickerOption(mapped, mapped)
+    if token.isdigit():
+        idx = int(token) - 1
+        if 0 <= idx < len(options):
+            return options[idx]
+    for opt in options:
+        if opt.value == token or opt.label == token or opt.value.lower() == low:
+            return opt
+    return PickerOption(token, token)
+
 
 class ScriptedUI:
     """Deterministic in-memory `TerminalUI` adapter for offline tests (zero monkeypatching)."""
@@ -81,32 +128,49 @@ class ScriptedUI:
         self,
         *,
         picks: Sequence[str | None] = (),
+        multi_picks: Sequence[Sequence[str] | None] = (),
         confirms: Sequence[bool] = (),
-        answers: Sequence[str] = (),
+        answers: Sequence[str | Callable[[], Any]] = (),
         interactive: bool = True,
+        interactive_picker: bool | None = None,
     ) -> None:
         self._picks: list[str | None] = list(picks)
+        self._multi_picks: list[Sequence[str] | None] = list(multi_picks)
         self._confirms: list[bool] = list(confirms)
-        self._answers: list[str] = list(answers)
+        self._answers: list[str | Callable[[], Any]] = list(answers)
         self._interactive = interactive
+        self._interactive_picker = (
+            interactive if interactive_picker is None else interactive_picker
+        )
         self.pick_titles: list[str] = []
         self.confirm_questions: list[str] = []
         self.ask_prompts: list[str] = []
+        self.prompts: list[str] = []
 
     @property
     def interactive(self) -> bool:
         return self._interactive
 
     def use_interactive_picker(self) -> bool:
-        return self._interactive
+        return self._interactive_picker
+
+    def _pop_answer(self, default: str = "") -> str:
+        if not self._answers:
+            return default
+        reply = self._answers.pop(0)
+        if callable(reply):
+            reply = reply()
+        return str(reply)
 
     async def confirm_yes_no(self, question: str) -> bool:
         self.confirm_questions.append(question)
+        self.prompts.append(question)
         return self._confirms.pop(0) if self._confirms else False
 
     async def ask(self, prompt: str, *, default: str = "") -> str:
         self.ask_prompts.append(prompt)
-        return self._answers.pop(0) if self._answers else default
+        self.prompts.append(prompt)
+        return self._pop_answer(default)
 
     async def pick_option(
         self,
@@ -118,17 +182,49 @@ class ScriptedUI:
         initial_value: str | None = None,
         shortcuts: dict[str, str] | None = None,
     ) -> PickerOption | None:
-        del allow_filter, allow_hotkeys, initial_value, shortcuts
+        del allow_filter, allow_hotkeys, initial_value
         self.pick_titles.append(title)
-        if not self._picks:
-            return None
-        wanted = self._picks.pop(0)
-        if wanted is None:
-            return None
-        for opt in options:
-            if opt.value == wanted or opt.label == wanted:
-                return opt
-        return PickerOption(wanted, wanted)
+        self.prompts.append(title)
+        if self._picks:
+            wanted = self._picks.pop(0)
+            if wanted is None:
+                return None
+            return _match_picker_reply(wanted, options, shortcuts)
+        if not self._interactive_picker and self._answers:
+            return _match_picker_reply(self._pop_answer(""), options, shortcuts)
+        return None
+
+    async def pick_multiple_options(
+        self,
+        title: str,
+        options: Sequence[PickerOption],
+        *,
+        initial_values: Sequence[str] = (),
+    ) -> list[PickerOption] | None:
+        del initial_values
+        self.pick_titles.append(title)
+        self.prompts.append(title)
+        if self._multi_picks:
+            wanted = self._multi_picks.pop(0)
+            if wanted is None:
+                return None
+            chosen: list[PickerOption] = []
+            for item in wanted:
+                opt = _match_picker_reply(item, options)
+                if opt is not None:
+                    chosen.append(opt)
+            return chosen
+        if not self._interactive_picker and self._answers:
+            raw = self._pop_answer("").strip()
+            if not raw:
+                return None
+            chosen = []
+            for part in raw.replace(",", " ").split():
+                opt = _match_picker_reply(part, options)
+                if opt is not None:
+                    chosen.append(opt)
+            return chosen
+        return None
 
 
 __all__ = ["ScriptedUI", "SessionTerminalUI", "TerminalUI"]

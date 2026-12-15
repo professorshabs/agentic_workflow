@@ -1076,3 +1076,148 @@ async def test_review_status_when_a_gate_revision_is_not_a_plan(monkeypatch, tmp
     plan_md = (sess.workspace / "PLAN.md").read_text("utf-8")
     assert "1. Add login form" in plan_md  # the previous plan is kept
     assert "the last revision failed" in plan_md and "[high] Lockout" in plan_md
+
+
+async def test_plan_workflow_uses_switch_model_instead_of_handle_slash(monkeypatch, tmp_path):
+    sess, _ = _session(tmp_path, CFG + "  plan_model: sonnet\n")
+    _chat_model(monkeypatch, [])
+    turns: list[str] = []
+
+    async def fake_harness_turn(self: Any, **kwargs: Any) -> DriverTurnResult:
+        turns.append(self.driver_name)
+        return DriverTurnResult(
+            text=PLAN_V2, driver=self.driver_name, model=self.model, harness=self.provider
+        )
+
+    monkeypatch.setattr(drivers_module.HarnessChatDriver, "run_turn", fake_harness_turn)
+    _offline_models(monkeypatch)
+    _stub_review(monkeypatch, None)
+    _answers(monkeypatch, sess, ["c"])
+
+    async def forbid_model_slash(name: str, args: list[str], raw_arg: str) -> str:
+        raise AssertionError(f"PlanWorkflow must not call handle_slash({name!r}, {args!r})")
+
+    monkeypatch.setattr(sess, "handle_slash", forbid_model_slash)
+    await sess.ergonomics.handle("plan", ["login"], "login")
+
+    assert turns == ["sonnet"]
+    assert sess.meta.driver == "openrouter/test-model"
+
+
+async def test_plan_workflow_exports_plan_host_protocol_and_runs_against_minimal_stub(
+    monkeypatch, tmp_path
+):
+    from atlas.knowledge import KnowledgeConfig
+    from atlas.tui.plan_workflow import PlanHost, PlanWorkflow
+    from atlas.tui.ui_port import ScriptedUI
+
+    assert PlanHost is not None
+    _stub_review(monkeypatch, None)
+
+    class _FakeMeta:
+        driver = "openrouter/test"
+        effort: str | None = "high"
+        permissions = "ask"
+        extra_dirs: list[str] = []
+        active_skills: list[str] = []
+
+    class _FakeRouter:
+        def chat_config(self) -> dict[str, Any]:
+            return {"plan_review": False, "plan_verify": False, "plan_model": "sonnet"}
+
+        def pricing(self) -> dict[str, Any]:
+            return {}
+
+        def skills_config(self) -> dict[str, Any]:
+            return {}
+
+    class _FakeRenderer:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        def render_error(self, msg: str) -> None:
+            self.messages.append(f"ERR:{msg}")
+
+        def render_notice(self, msg: str, **_kw: Any) -> None:
+            self.messages.append(msg)
+
+        def render_markdown(self, text: str) -> None:
+            self.messages.append(text)
+
+    class _FakeWorking:
+        def start(self, _label: str) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _MinimalHost:
+        def __init__(self, ws: Path) -> None:
+            self.workspace = ws
+            self.real_workspace = ws
+            self.worktree_dir: Path | None = None
+            self.meta = _FakeMeta()
+            self.router = _FakeRouter()
+            self.renderer = _FakeRenderer()
+            self.ui = ScriptedUI(picks=["cancel"])
+            self.sandbox = None
+            self.history: list[dict[str, Any]] = []
+            self.last_prompt = ""
+            self.pending_knowledge_context: list[str] = []
+            self.empty_folder_offered = False
+            self.knowledge_cfg = KnowledgeConfig()
+            self.working_indicator = _FakeWorking()
+            self.switches: list[tuple[str, str | None, bool]] = []
+
+        def active_supervisors(self) -> list[str]:
+            return []
+
+        async def harness_model_options(self) -> list[Any]:
+            return []
+
+        def record_calls(self, _calls: list[dict[str, Any]]) -> None:
+            pass
+
+        async def handle_chat_turn(
+            self, user_text: str, *, knowledge_query: str | None = None
+        ) -> None:
+            del user_text, knowledge_query
+            self.history.append({"role": "assistant", "content": PLAN_V2})
+
+        async def switch_model(
+            self,
+            choice: str,
+            *,
+            effort: str | None = None,
+            restore_exact_effort: bool = False,
+            announce: bool = True,
+            validate: bool = True,
+        ) -> bool:
+            del announce, validate
+            self.switches.append((choice, effort, restore_exact_effort))
+            self.meta.driver = choice
+            if restore_exact_effort or effort is not None:
+                self.meta.effort = effort
+            return True
+
+        def enter_plan_sandbox(self, check: str | None) -> Any:
+            raise AssertionError("not called")
+
+        async def run_sandbox_check(
+            self, command: str | None, folder: Path, *, place: str
+        ) -> Any:
+            raise AssertionError("not called")
+
+        async def apply_plan_sandbox(self, *, checked: bool) -> bool:
+            raise AssertionError("not called")
+
+    host = _MinimalHost(tmp_path)
+    wf = PlanWorkflow(host)  # type: ignore[arg-type]
+    await wf.run(["login"], "login")
+
+    assert (tmp_path / "PLAN.md").is_file()
+    assert host.switches == [
+        ("sonnet", None, False),
+        ("openrouter/test", "high", True),
+    ]
+    assert (host.meta.driver, host.meta.effort) == ("openrouter/test", "high")

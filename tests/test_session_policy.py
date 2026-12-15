@@ -276,3 +276,31 @@ def test_apply_policy_choice_persists_auto_edit_even_inside_plan_sandbox(tmp_pat
         assert sess.meta.permissions == "auto-edit"
     finally:
         sess.leave_plan_sandbox(discard=True)
+
+
+def test_turn_works_in_folder_and_provider_capability_predicates() -> None:
+    from atlas.tui.models import provider_needs_readonly_hash_guard, provider_uses_effort_flag
+
+    ask = SessionPolicy(permission_mode="ask")
+    auto = SessionPolicy(permission_mode="auto-edit")
+    ro = SessionPolicy(permission_mode="read-only")
+
+    assert ask.turn_works_in_folder("claude_code", direct=True, has_approver=True) is True
+    assert ask.turn_works_in_folder("claude_code", direct=True, has_approver=False) is False
+    assert auto.turn_works_in_folder("claude_code", direct=True, has_approver=False) is True
+    assert ro.turn_works_in_folder("claude_code", direct=True, has_approver=False) is True
+    assert auto.turn_works_in_folder("claude_code", direct=False, has_approver=True) is False
+
+    assert auto.turn_works_in_folder("agy", direct=True, has_approver=True) is True
+    assert ask.turn_works_in_folder("agy", direct=True, has_approver=True) is False
+    assert ro.turn_works_in_folder("agy", direct=True, has_approver=True) is False
+    assert auto.turn_works_in_folder("acp", direct=True, has_approver=True) is False
+
+    assert provider_uses_effort_flag("claude_code") is True
+    assert provider_uses_effort_flag("agy") is False
+    assert provider_uses_effort_flag("acp") is False
+
+    assert provider_needs_readonly_hash_guard("agy") is True
+    assert provider_needs_readonly_hash_guard("antigravity") is True
+    assert provider_needs_readonly_hash_guard("claude_code") is False
+    assert provider_needs_readonly_hash_guard("acp") is False

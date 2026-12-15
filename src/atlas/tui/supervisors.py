@@ -34,7 +34,11 @@ from atlas.llm_utils import extract_json_object
 from atlas.schemas import StrictModel
 
 from .handoff import copy_folders
-from .models import format_supervisor_display, resolve_harness_model
+from .models import (
+    format_supervisor_display,
+    provider_needs_readonly_hash_guard,
+    resolve_harness_model,
+)
 
 _WORD_RE = re.compile(r"[a-z0-9_]{4,}")
 # CLI warnings that `agy` puts before the real error, e.g. "warning: --mode plan has no
@@ -351,7 +355,7 @@ async def run_supervisors_structured(
 
     dispatcher = HarnessDispatcher(claude=claude_adapter, agy=agy_adapter)
 
-    has_agy = any(harness == "agy" for harness, _, _ in selected)
+    has_agy = any(provider_needs_readonly_hash_guard(harness) for harness, _, _ in selected)
     before_hashes = (
         snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
     )
@@ -417,7 +421,7 @@ async def run_supervisors_structured(
                 attempted.add(fb_name.lower())
                 fb_before = (
                     snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-                    if fb_harness == "agy"
+                    if provider_needs_readonly_hash_guard(fb_harness)
                     else {}
                 )
                 try:
@@ -437,7 +441,7 @@ async def run_supervisors_structured(
                     )
                     continue
                 finally:
-                    if fb_harness == "agy":
+                    if provider_needs_readonly_hash_guard(fb_harness):
                         agy_used_in_fb.append(fb_name)
                         fb_after = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
                         for changed in diff_workspace_hashes(fb_before, fb_after):
@@ -450,9 +454,10 @@ async def run_supervisors_structured(
             selected = [*selected, *[("agy", n, n) for n in agy_used_in_fb]]
 
     if run.mutated:
+        guarded = [n for h, _, n in selected if provider_needs_readonly_hash_guard(h)]
         run.notices.append(
             "Warning: workspace changed during the read-only "
-            f"{format_supervisors_label([n for h, _, n in selected if h == 'agy'])} call: "
+            f"{format_supervisors_label(guarded)} call: "
             f"{', '.join(run.mutated)}"
         )
     return run
@@ -857,7 +862,9 @@ async def review_answer_parallel(
     full = access == "full"
     edits: dict[str, SupervisorEdit] = {}
 
-    has_agy = not full and any(harness == "agy" for harness, _, _ in selected)
+    has_agy = not full and any(
+        provider_needs_readonly_hash_guard(harness) for harness, _, _ in selected
+    )
     before_hashes = (
         snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True) if has_agy else {}
     )

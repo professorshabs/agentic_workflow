@@ -22,7 +22,7 @@ atlas validate-config --config config/harness.yaml
 atlas validate-config --config config/models.yaml
 ```
 
-All of them should pass. The tests never call `claude`, `agy`, LM Studio or OpenRouter: chat models, supervisors and the model list are stand-ins.
+All of them should pass. The tests never call `claude`, `agy`, LM Studio or OpenRouter: chat models, supervisors and the model list are stand-ins. For new offline tests, prefer the built-in injection ports over monkeypatching private methods: `ScriptedUI` (`atlas.tui.ui_port`) for interactive prompts/pickers, `MockCLIRunner` (`atlas.harnesses.process_group`) for CLI adapter calls, `PlanHost` (`atlas.tui.plan_workflow`) for `/plan` unit tests, and `TestLLM` (`atlas.engine.testing`) for loop tests.
 
 Optional, still no tokens:
 

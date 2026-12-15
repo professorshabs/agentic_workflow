@@ -248,3 +248,75 @@ async def test_harness_dispatcher_rejects_unknown_provider_and_honors_read_only_
         await dispatcher.run_structured(
             "unknown_provider", "m", role="chat_side", system="s", user="u"
         )
+
+
+async def test_run_streaming_or_raise_supports_seconds_timeout_unit(tmp_path: Path) -> None:
+    timeout_runner = MockCLIRunner(responses=[TimeoutError("slow")])
+    with pytest.raises(HarnessError, match=r"timed out after 45s\."):
+        await run_streaming_or_raise(
+            ["claude", "-p"],
+            env={},
+            cwd=tmp_path,
+            timeout_seconds=45.0,
+            cli_name="Claude Code CLI",
+            runner=timeout_runner,
+            timeout_unit="s",
+        )
+
+
+async def test_run_cli_and_run_agy_share_cli_runner_path_and_agy_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    from atlas.harnesses import antigravity as agy_mod
+    from atlas.harnesses import claude_code as claude_mod
+
+    # 1. _run_cli routes through an injected CLIRunner and formats non-chat timeouts in seconds.
+    c_runner = MockCLIRunner(responses=[TimeoutError("slow")])
+    with pytest.raises(HarnessError, match=r"Claude Code CLI timed out after 30s\."):
+        await claude_mod._run_cli(
+            ["claude", "-p"], env={}, timeout_seconds=30.0, cwd=tmp_path, runner=c_runner
+        )
+    assert len(c_runner.calls) == 1
+
+    # 2. AntigravityCLIAdapter(runner=...) routes through _run_agy and acquires the slot.
+    slot_entered = 0
+
+    @contextlib.asynccontextmanager
+    async def fake_slot() -> AsyncIterator[None]:
+        nonlocal slot_entered
+        slot_entered += 1
+        yield
+
+    monkeypatch.setattr(agy_mod, "agy_concurrency_slot", fake_slot)
+    agy_json = json.dumps({"response": "ok", "conversation_id": "c1"})
+    a_runner = MockCLIRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[(0, "1.9.0\n", ""), (0, agy_json, "")],
+    )
+    agy = AntigravityCLIAdapter(runner=a_runner)
+    res = await agy.run_structured(
+        role="judge", model="gemini-4-neon-medium", system="s", user="u"
+    )
+    assert res.text == "ok"
+    assert slot_entered == 2  # --version probe + run_structured both went through _run_agy
+
+    # 3. Default production path (runner=None) uses SubprocessCLIRunner instead of duplicate code.
+    from atlas.harnesses import process_group as pg
+
+    seen_subprocess_runner: list[list[str]] = []
+
+    async def fake_run_streaming(
+        self: pg.SubprocessCLIRunner, args: list[str], **_kw: Any
+    ) -> tuple[int, str, str]:
+        seen_subprocess_runner.append(list(args))
+        return 0, "ok", ""
+
+    monkeypatch.setattr(pg.SubprocessCLIRunner, "run_streaming", fake_run_streaming)
+    rc_c, out_c, _ = await claude_mod._run_cli(["claude", "--version"], env={}, timeout_seconds=5.0)
+    rc_a, out_a, _ = await agy_mod._run_agy(["agy", "--version"], env={}, timeout_seconds=5.0)
+    assert (rc_c, out_c) == (0, "ok")
+    assert (rc_a, out_a) == (0, "ok")
+    assert seen_subprocess_runner == [["claude", "--version"], ["agy", "--version"]]

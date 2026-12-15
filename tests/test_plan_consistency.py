@@ -313,14 +313,13 @@ async def test_gate_escalates_to_plan_escalate_model_on_stall_and_restores(
     _answers(monkeypatch, sess, ["cancel"])
 
     switched_to: list[str] = []
+    real_switch = sess.switch_model
 
-    async def fake_handle_slash(name: str, args: list[str], raw: str) -> str:
-        if name == "model" and args:
-            switched_to.append(args[0])
-            sess.meta.driver = args[0]
-        return "continue"
+    async def spy_switch_model(choice: str, **kwargs):
+        switched_to.append(choice)
+        return await real_switch(choice, **kwargs)
 
-    monkeypatch.setattr(sess, "handle_slash", fake_handle_slash)
+    monkeypatch.setattr(sess, "switch_model", spy_switch_model)
 
     review = PlanReviewResult(
         verdict="needs_revision",

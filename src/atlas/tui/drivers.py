@@ -1004,11 +1004,9 @@ class HarnessChatDriver:
         claude_policy = turn_policy.claude_turn_policy(
             direct=direct, has_approver=approver_factory is not None
         )
-        agy_in_folder, agy_mode = turn_policy.agy_turn_policy(direct=direct)
-        in_folder = (
-            claude_policy.in_folder
-            if self.provider == "claude_code"
-            else (agy_in_folder if self.provider == "agy" else False)
+        _agy_in_folder, agy_mode = turn_policy.agy_turn_policy(direct=direct)
+        in_folder = turn_policy.turn_works_in_folder(
+            self.provider, direct=direct, has_approver=approver_factory is not None
         )
         # Where the harness runs: the folder itself (trusted) or this turn's copy.
         work_ws = resolved_ws if in_folder else resolved_session_ws

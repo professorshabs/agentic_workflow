@@ -98,20 +98,16 @@ async def test_mcp_consult_supervisors_gates_filters_caps_and_records_cost(tmp_p
 
     monkeypatch.setattr(app_module, "review_answer_parallel", fake_review)
 
-    # Declining confirmation skips execution
-    async def decline(_msg: str) -> bool:
-        return False
+    from atlas.tui.ui_port import ScriptedUI
 
-    monkeypatch.setattr(sess, "_confirm_yes_no", decline)
+    # Declining confirmation skips execution
+    sess.ui = ScriptedUI(confirms=[False])
     declined = await sess._consult_supervisors_for_mcp("Use Kafka?", "design")
     assert "declined" in declined.lower()
     assert reviewed_calls == []
 
     # Approving executes ONLY Claude supervisors, disallows agy merge fallback, records usage
-    async def approve(_msg: str) -> bool:
-        return True
-
-    monkeypatch.setattr(sess, "_confirm_yes_no", approve)
+    sess.ui = ScriptedUI(confirms=[True, True])
     res1 = await sess._consult_supervisors_for_mcp("Use Kafka?", "design")
     assert "transactional outbox" in res1
     assert len(reviewed_calls) == 1

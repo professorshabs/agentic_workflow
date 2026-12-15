@@ -132,10 +132,9 @@ async def test_session_worktree_slash_commands_and_toolbar_badge(tmp_path):
     assert await sess.handle_slash("worktree", ["apply"], "apply") == "continue"
     assert (repo / "extra.py").read_text(encoding="utf-8") == "X = 42\n"
 
-    async def approve(_msg: str) -> bool:
-        return True
+    from atlas.tui.ui_port import ScriptedUI
 
-    sess._confirm_yes_no = approve  # type: ignore[method-assign]
+    sess.ui = ScriptedUI(confirms=[True])
     assert await sess.handle_slash("worktree", ["off"], "off") == "continue"
     assert sess._worktree_dir is None
     assert sess.workspace == repo.resolve()

@@ -499,16 +499,13 @@ async def test_tui_generate_skill_slash_and_nl_preview_and_confirm(
     assert pipeline_calls == []
 
     # NL trigger asks to confirm and cancels cleanly when declined.
-    confirm_prompts: list[str] = []
+    from atlas.tui.ui_port import ScriptedUI
 
-    async def decline_confirm(message: str) -> bool:
-        confirm_prompts.append(message)
-        return False
-
-    monkeypatch.setattr(sess, "_confirm_yes_no", decline_confirm)
+    ui = ScriptedUI(confirms=[False])
+    sess.ui = ui
     await sess.handle_chat_turn(f"generate skill {docs_dir}")
-    assert len(confirm_prompts) == 1
-    assert "cache-guide" in confirm_prompts[0]
+    assert len(ui.confirm_questions) == 1
+    assert "cache-guide" in ui.confirm_questions[0]
     assert "Cancelled." in console.export_text()
     assert pipeline_calls == []
 

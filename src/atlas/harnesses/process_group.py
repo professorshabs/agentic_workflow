@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 try:
     import fcntl as _fcntl
@@ -554,6 +554,9 @@ class CLIRunner(Protocol):
 class SubprocessCLIRunner:
     """Production `CLIRunner` adapter backed by `shutil.which` and `run_streaming_lines`."""
 
+    def __init__(self, *, stream_fn: Callable[..., Any] | None = None) -> None:
+        self._stream_fn = stream_fn
+
     def which(self, binary: str) -> str | None:
         return shutil.which(binary)
 
@@ -574,7 +577,8 @@ class SubprocessCLIRunner:
             if idle_timeout_seconds is not None
             else {}
         )
-        return await run_streaming_lines(
+        fn = self._stream_fn or run_streaming_lines
+        return await fn(
             args,
             env=env,
             cwd=cwd,
@@ -649,6 +653,7 @@ async def run_streaming_or_raise(
     runner: CLIRunner | None = None,
     total_timeout_seconds: float | None = None,
     stream_fn: Callable[..., Any] | None = None,
+    timeout_unit: Literal["s", "min"] = "min",
 ) -> tuple[int, str, str]:
     """Run a streaming CLI command and translate idle/total timeouts and OSErrors consistently."""
     from .base import HarnessError, HarnessUnavailableError
@@ -656,34 +661,20 @@ async def run_streaming_or_raise(
     effective_total = (
         timeout_seconds if total_timeout_seconds is None else total_timeout_seconds
     )
-    idle_kw: dict[str, Any] = (
-        {"idle_timeout_seconds": idle_timeout_seconds}
-        if idle_timeout_seconds is not None
-        else {}
+    effective_runner: CLIRunner = (
+        runner if runner is not None else SubprocessCLIRunner(stream_fn=stream_fn)
     )
     # TimeoutError is an OSError: catch timeouts before start failures.
     try:
-        if runner is not None:
-            return await runner.run_streaming(
-                args,
-                env=env,
-                cwd=cwd,
-                timeout_seconds=effective_total,
-                idle_timeout_seconds=idle_timeout_seconds,
-                input_text=input_text,
-                paused_seconds=paused_seconds,
-                on_stdout_line=on_stdout_line,
-            )
-        fn = stream_fn or run_streaming_lines
-        return await fn(
+        return await effective_runner.run_streaming(
             args,
             env=env,
             cwd=cwd,
             timeout_seconds=effective_total,
+            idle_timeout_seconds=idle_timeout_seconds,
             input_text=input_text,
             paused_seconds=paused_seconds,
             on_stdout_line=on_stdout_line,
-            **idle_kw,
         )
     except IdleTimeoutError:
         raise HarnessError(
@@ -691,6 +682,10 @@ async def run_streaming_or_raise(
             "so Atlas stopped it (chat.turn_idle_minutes)."
         ) from None
     except TimeoutError:
+        if timeout_unit == "s":
+            raise HarnessError(
+                f"{cli_name} timed out after {timeout_seconds:.0f}s."
+            ) from None
         raise HarnessError(
             f"{cli_name} timed out after {timeout_seconds / 60:.0f} min "
             "(chat.turn_timeout_minutes)."

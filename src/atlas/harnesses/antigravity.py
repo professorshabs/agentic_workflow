@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -33,13 +32,9 @@ from .base import (
 from .process_group import (
     CLIRunner,
     cached_binary_version,
-    default_pid_registry_path,
-    forget_pid,
     resolve_cli_binary,
     run_streaming_lines,
     run_streaming_or_raise,
-    spawn_in_group,
-    stop_group,
 )
 from .quota_guard import DEFAULT_QUOTA_GUARD, agy_concurrency_slot
 
@@ -143,59 +138,23 @@ async def _run_agy(
     env: dict[str, str],
     timeout_seconds: float,
     cwd: Path | None = None,
+    runner: CLIRunner | None = None,
 ) -> tuple[int, str, str]:
-    registry = default_pid_registry_path()
     is_probe = any(flag in args for flag in ("--version", "--help", "models"))
     if not is_probe:
         cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("agy")
         if cooldown_reason:
             raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
-    try:
-        async with agy_concurrency_slot():
-            proc = await spawn_in_group(
-                *args,
-                cwd=cwd,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                registry_path=registry,
-            )
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout_seconds
-                )
-            except TimeoutError:
-                await stop_group(
-                    proc,
-                    interrupt_grace=1.0,
-                    term_grace=1.0,
-                    prefer_sigint=True,
-                    registry_path=registry,
-                )
-                raise HarnessError(
-                    f"Antigravity CLI timed out after {timeout_seconds:.0f}s."
-                ) from None
-            except asyncio.CancelledError:
-                await stop_group(
-                    proc,
-                    interrupt_grace=5.0,
-                    term_grace=1.0,
-                    prefer_sigint=True,
-                    registry_path=registry,
-                )
-                raise
-            finally:
-                pid = getattr(proc, "pid", None)
-                if proc.returncode is not None and isinstance(pid, int):
-                    forget_pid(registry, pid)
-    except OSError as exc:
-        raise HarnessUnavailableError(f"Could not start Antigravity CLI: {exc}") from exc
-    return (
-        proc.returncode or 0,
-        stdout_b.decode("utf-8", errors="replace"),
-        stderr_b.decode("utf-8", errors="replace"),
-    )
+    async with agy_concurrency_slot():
+        return await run_streaming_or_raise(
+            args,
+            env=env,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            cli_name="Antigravity CLI",
+            runner=runner,
+            timeout_unit="s",
+        )
 
 
 def _as_count(value: Any) -> int:
@@ -482,13 +441,8 @@ async def _agy_help_flags(
             return cached
     try:
         if runner is not None:
-            _rc, out, err = await run_streaming_or_raise(
-                [binary, "--help"],
-                env=env,
-                cwd=None,
-                timeout_seconds=10.0,
-                cli_name="Antigravity CLI",
-                runner=runner,
+            _rc, out, err = await _run_agy(
+                [binary, "--help"], env=env, timeout_seconds=10.0, runner=runner
             )
         else:
             _rc, out, err = await _run_agy([binary, "--help"], env=env, timeout_seconds=10.0)
@@ -769,23 +723,12 @@ class AntigravityCLIAdapter(HarnessAdapter):
         timeout_seconds: float,
         cwd: Path | None = None,
     ) -> tuple[int, str, str]:
-        if self._runner is not None:
-            is_probe = any(flag in args for flag in ("--version", "--help", "models"))
-            if not is_probe:
-                cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("agy")
-                if cooldown_reason:
-                    raise HarnessError(f"Antigravity CLI is in quota cooldown: {cooldown_reason}")
-            return await run_streaming_or_raise(
-                args,
-                env=env,
-                cwd=cwd,
-                timeout_seconds=timeout_seconds,
-                cli_name="Antigravity CLI",
-                runner=self._runner,
-            )
+        kw: dict[str, Any] = {}
         if cwd is not None:
-            return await _run_agy(args, env=env, timeout_seconds=timeout_seconds, cwd=cwd)
-        return await _run_agy(args, env=env, timeout_seconds=timeout_seconds)
+            kw["cwd"] = cwd
+        if self._runner is not None:
+            kw["runner"] = self._runner
+        return await _run_agy(args, env=env, timeout_seconds=timeout_seconds, **kw)
 
     async def _version(self, binary: str) -> str | None:
         async def _probe() -> str | None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import logging
@@ -33,14 +32,11 @@ from .base import (
 )
 from .process_group import (
     CLIRunner,
+    SubprocessCLIRunner,
     cached_binary_version,
-    default_pid_registry_path,
-    forget_pid,
     resolve_cli_binary,
     run_streaming_lines,
     run_streaming_or_raise,
-    spawn_in_group,
-    stop_group,
 )
 from .quota_guard import DEFAULT_QUOTA_GUARD
 
@@ -136,39 +132,26 @@ async def _supports_safe_mode(
     binary: str, env: dict[str, str], *, runner: CLIRunner | None = None
 ) -> bool:
     """Return whether `binary --help` lists `--safe-mode` (cached per binary path)."""
-    if runner is not None:
-        try:
-            _rc, out, _err = await runner.run_streaming(
-                [binary, "--help"], env=env, cwd=None, timeout_seconds=15.0
-            )
-            return SAFE_MODE_FLAG in out
-        except Exception:
-            return False
-    if binary in _SAFE_MODE_SUPPORT:
+    if runner is None and binary in _SAFE_MODE_SUPPORT:
         return _SAFE_MODE_SUPPORT[binary]
+    effective_runner: CLIRunner = runner if runner is not None else SubprocessCLIRunner()
     supported = False
     try:
         # Probe in an empty folder so nothing in the caller's directory is touched.
         with tempfile.TemporaryDirectory(prefix="atlas-claude-help-") as tmp:
-            proc = await asyncio.create_subprocess_exec(
-                binary,
-                "--help",
-                cwd=tmp,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            probe_cwd = None if runner is not None else Path(tmp)
+            _rc, out, _err = await effective_runner.run_streaming(
+                [binary, "--help"], env=env, cwd=probe_cwd, timeout_seconds=15.0
             )
-            try:
-                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-                out_b = b""
-            supported = SAFE_MODE_FLAG in out_b.decode("utf-8", errors="replace")
-    except OSError:
+            supported = SAFE_MODE_FLAG in out
+    except (OSError, TimeoutError):
         supported = False
+    except Exception:
+        if runner is not None:
+            return False
+        raise
+    if runner is not None:
+        return supported
     if not supported:
         logger.warning(
             "Claude Code at %s has no %s: role calls may read CLAUDE.md files above the "
@@ -192,34 +175,6 @@ async def role_isolation_args(
     return [SAFE_MODE_FLAG] if supported else []
 
 
-async def _communicate_with_pauses(
-    proc: asyncio.subprocess.Process,
-    stdin_bytes: bytes | None,
-    *,
-    timeout_seconds: float,
-    paused_seconds: Callable[[], float],
-) -> tuple[bytes, bytes]:
-    """`proc.communicate()` with a time limit that doesn't count `paused_seconds()`.
-
-    Time spent waiting for the user to approve a command must not use up Claude's time.
-    """
-    task = asyncio.ensure_future(proc.communicate(stdin_bytes))
-    started = time.monotonic()
-    try:
-        while True:
-            remaining = timeout_seconds + paused_seconds() - (time.monotonic() - started)
-            if remaining <= 0:
-                raise TimeoutError
-            done, _ = await asyncio.wait({task}, timeout=min(remaining, 5.0))
-            if done:
-                return task.result()
-    except BaseException:
-        task.cancel()
-        with contextlib.suppress(BaseException):
-            await task
-        raise
-
-
 async def _run_cli(
     args: list[str],
     *,
@@ -228,57 +183,23 @@ async def _run_cli(
     cwd: Path | None = None,
     input_text: str | None = None,
     paused_seconds: Callable[[], float] | None = None,
+    runner: CLIRunner | None = None,
 ) -> tuple[int, str, str]:
-    registry = default_pid_registry_path()
     is_probe = any(flag in args for flag in ("--version", "--help", "auth"))
     if not is_probe:
         cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
         if cooldown_reason:
             raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
-    try:
-        proc = await spawn_in_group(
-            *args,
-            cwd=cwd,
-            env=env,
-            stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            registry_path=registry,
-        )
-    except OSError as exc:
-        # Missing/non-executable binary, or E2BIG when an argument is too long.
-        raise HarnessUnavailableError(f"Could not start Claude Code CLI: {exc}") from exc
-    stdin_bytes = input_text.encode("utf-8") if input_text is not None else None
-    try:
-        if paused_seconds is None:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(stdin_bytes), timeout=timeout_seconds
-            )
-        else:
-            stdout_b, stderr_b = await _communicate_with_pauses(
-                proc, stdin_bytes, timeout_seconds=timeout_seconds, paused_seconds=paused_seconds
-            )
-    except TimeoutError:
-        await stop_group(
-            proc, interrupt_grace=1.0, term_grace=1.0, prefer_sigint=True, registry_path=registry
-        )
-        raise HarnessError(
-            f"Claude Code CLI timed out after {timeout_seconds:.0f}s."
-        ) from None
-    except asyncio.CancelledError:
-        # A cancelled run (Esc / Ctrl+C in chat) must not leave `claude` or MCP children running.
-        await stop_group(
-            proc, interrupt_grace=5.0, term_grace=1.0, prefer_sigint=True, registry_path=registry
-        )
-        raise
-    finally:
-        pid = getattr(proc, "pid", None)
-        if proc.returncode is not None and isinstance(pid, int):
-            forget_pid(registry, pid)
-    return (
-        proc.returncode or 0,
-        stdout_b.decode("utf-8", errors="replace"),
-        stderr_b.decode("utf-8", errors="replace"),
+    return await run_streaming_or_raise(
+        args,
+        env=env,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        input_text=input_text,
+        paused_seconds=paused_seconds,
+        cli_name="Claude Code CLI",
+        runner=runner,
+        timeout_unit="s",
     )
 
 
@@ -572,22 +493,6 @@ class ClaudeCodeAdapter(HarnessAdapter):
         input_text: str | None = None,
         paused_seconds: Callable[[], float] | None = None,
     ) -> tuple[int, str, str]:
-        if self._runner is not None:
-            is_probe = any(flag in args for flag in ("--version", "--help", "auth"))
-            if not is_probe:
-                cooldown_reason = DEFAULT_QUOTA_GUARD.is_in_cooldown("claude")
-                if cooldown_reason:
-                    raise HarnessError(f"Claude Code is in quota cooldown: {cooldown_reason}")
-            return await run_streaming_or_raise(
-                args,
-                env=env,
-                cwd=cwd,
-                timeout_seconds=timeout_seconds,
-                input_text=input_text,
-                paused_seconds=paused_seconds,
-                cli_name="Claude Code CLI",
-                runner=self._runner,
-            )
         kw: dict[str, Any] = {}
         if cwd is not None:
             kw["cwd"] = cwd
@@ -595,6 +500,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
             kw["input_text"] = input_text
         if paused_seconds is not None:
             kw["paused_seconds"] = paused_seconds
+        if self._runner is not None:
+            kw["runner"] = self._runner
         return await _run_cli(args, env=env, timeout_seconds=timeout_seconds, **kw)
 
     async def _version(self, binary: str, env: dict[str, str] | None = None) -> str | None:

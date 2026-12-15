@@ -121,6 +121,7 @@ from .models import (
     format_model_display,
     format_supervisor_display,
     is_harness_model,
+    provider_uses_effort_flag,
     resolve_harness_model,
     unknown_model_message,
 )
@@ -455,6 +456,66 @@ class AtlasInteractiveSession:
 
     async def harness_model_options(self) -> list[PickerOption]:
         return await self._harness_model_options()
+
+    async def switch_model(
+        self,
+        choice: str,
+        *,
+        effort: str | None = None,
+        restore_exact_effort: bool = False,
+        announce: bool = True,
+        validate: bool = True,
+    ) -> bool:
+        """Switch the active chat driver (validating and bootstrapping Gemma when needed)."""
+        prev_effort = self.chat_effort() or self.meta.effort
+        target = choice.strip()
+        if target.lower() == "gemma":
+            target = "gemma"
+        if validate:
+            problem = await _model_name_problem(target)
+            if problem is not None:
+                self.renderer.render_error(problem)
+                return False
+        if target == "gemma" and (
+            self.bootstrap_result is None or not self.bootstrap_result.ready
+        ):
+            self.bootstrap_result = await ensure_local_brain(
+                self.router.backend_for("builder"),
+                self.router.chat_config().get("local_bootstrap"),
+                on_status=self.renderer.render_bootstrap_line,
+                confirm_unload_fn=self.ui.confirm_yes_no,
+            )
+            if not self.bootstrap_result.ready:
+                self.renderer.render_error(self.bootstrap_result.reason)
+                return False
+        self.meta.driver = target
+        if restore_exact_effort:
+            self.meta.effort = effort
+            self.store.save_metadata(self.meta)
+        else:
+            wanted_effort = effort
+            explicit = explicit_agy_level(target)
+            if wanted_effort is None and explicit is not None:
+                wanted_effort = explicit  # an agy model named with its level ("carbon-high")
+            elif wanted_effort is None and agy_level(target) is not None:
+                # Effort-free base name (e.g. "neon"): keep the session's effort or nearest.
+                offered = effort_levels_for(target)
+                if offered:
+                    wanted_effort = nearest_effort(
+                        prev_effort or self._default_effort(), offered
+                    )
+            if wanted_effort is not None:
+                self.set_effort(wanted_effort, announce=False)
+            else:
+                self.store.save_metadata(self.meta)
+        if announce:
+            level = self.chat_effort()
+            effort_txt = f" ({level} effort)" if level else ""
+            self.renderer.render_notice(
+                f"Switched chat driver to '{bar_model_label(self.meta.driver)}'{effort_txt}.",
+                style="green",
+            )
+        return True
 
     def make_toolkit(self, *args: Any, **kwargs: Any) -> WorkspaceToolkit:
         return self._make_toolkit(*args, **kwargs)
@@ -1269,7 +1330,7 @@ class AtlasInteractiveSession:
             if (spec := resolve_harness_model(o.value)) is not None
             and spec[1].lower() in current_resolved
         ]
-        picked = await self._pick_multiple_options(
+        picked = await self.ui.pick_multiple_options(
             "Select Supervisor Models (Claude Code & AGY)",
             opts,
             initial_values=initial_values,
@@ -2268,48 +2329,11 @@ class AtlasInteractiveSession:
                     if effort_levels_for(choice)
                     else None
                 )
+                await self.switch_model(choice, effort=wanted_effort, validate=False)
             else:
                 choice = args[0].strip()
                 wanted_effort = args[1].strip().lower() if len(args) > 1 else None
-                if choice.lower() == "gemma":
-                    choice = "gemma"
-                problem = await _model_name_problem(choice)
-                if problem is not None:
-                    self.renderer.render_error(problem)
-                    return "continue"
-            if choice == "gemma" and (
-                self.bootstrap_result is None or not self.bootstrap_result.ready
-            ):
-                self.bootstrap_result = await ensure_local_brain(
-                    self.router.backend_for("builder"),
-                    self.router.chat_config().get("local_bootstrap"),
-                    on_status=self.renderer.render_bootstrap_line,
-                    confirm_unload_fn=self.ui.confirm_yes_no,
-                )
-                if not self.bootstrap_result.ready:
-                    self.renderer.render_error(self.bootstrap_result.reason)
-                    return "continue"
-            self.meta.driver = choice
-            explicit = explicit_agy_level(choice)
-            if wanted_effort is None and explicit is not None:
-                wanted_effort = explicit  # an agy model named with its level ("carbon-high")
-            elif wanted_effort is None and agy_level(choice) is not None:
-                # Effort-free base name (e.g. "neon"): keep the session's effort or nearest.
-                offered = effort_levels_for(choice)
-                if offered:
-                    wanted_effort = nearest_effort(
-                        prev_effort or self._default_effort(), offered
-                    )
-            if wanted_effort is not None:
-                self.set_effort(wanted_effort, announce=False)
-            else:
-                self.store.save_metadata(self.meta)
-            level = self.chat_effort()
-            effort_txt = f" ({level} effort)" if level else ""
-            self.renderer.render_notice(
-                f"Switched chat driver to '{bar_model_label(self.meta.driver)}'{effort_txt}.",
-                style="green",
-            )
+                await self.switch_model(choice, effort=wanted_effort, validate=True)
             return "continue"
         if name == "effort":
             if not args:
@@ -3024,7 +3048,7 @@ class AtlasInteractiveSession:
                 if mcp_srv is not None:
                     harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
             harness_extra_kw["direct"] = await self._harness_works_in_folder()
-            if hdrv.provider == "claude_code" and (level := self.chat_effort()):
+            if provider_uses_effort_flag(hdrv.provider) and (level := self.chat_effort()):
                 harness_extra_kw["effort"] = level
             self._working.start(f"Running {drv}...")
             safe_drv = drv.replace("/", "_").replace(":", "_")

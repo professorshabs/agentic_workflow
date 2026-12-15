@@ -73,21 +73,17 @@ def _script_model(monkeypatch: pytest.MonkeyPatch, turn: TurnFn) -> list[dict[st
 
 def _answers(monkeypatch: pytest.MonkeyPatch, sess: AtlasInteractiveSession,
              replies: list[str], confirms: list[bool] | None = None) -> list[str]:
-    asked: list[str] = []
-    pending = list(replies)
-    confirm_queue = list(confirms or [])
+    del monkeypatch
+    from atlas.tui.ui_port import ScriptedUI
 
-    async def fake_ask(message: str, *, default: str = "") -> str:
-        asked.append(message)
-        return pending.pop(0) if pending else default
-
-    async def fake_confirm(message: str) -> bool:
-        asked.append(message)
-        return confirm_queue.pop(0) if confirm_queue else False
-
-    monkeypatch.setattr(sess, "_ask", fake_ask)
-    monkeypatch.setattr(sess, "_confirm_yes_no", fake_confirm)
-    return asked
+    ui = ScriptedUI(
+        answers=replies,
+        confirms=confirms or (),
+        interactive=sess._interactive,
+        interactive_picker=False,
+    )
+    sess.ui = ui
+    return ui.prompts
 
 
 async def _echo(text: str, _toolkit: Any) -> str:

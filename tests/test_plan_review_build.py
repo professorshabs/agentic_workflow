@@ -96,27 +96,18 @@ def _answers(
     replies: list[Any],
     confirms: list[bool] | None = None,
 ) -> list[str]:
-    """Answers to `_ask` in order; a callable reply runs first (to simulate an edit)."""
-    asked: list[str] = []
-    pending = list(replies)
-    confirm_queue = list(confirms or [])
+    """Script answers on `sess.ui` in order; a callable reply runs first (to simulate an edit)."""
+    del monkeypatch
+    from atlas.tui.ui_port import ScriptedUI
 
-    async def fake_ask(message: str, *, default: str = "") -> str:
-        asked.append(message)
-        if not pending:
-            return default
-        reply = pending.pop(0)
-        if callable(reply):
-            reply = reply()
-        return str(reply)
-
-    async def fake_confirm(message: str) -> bool:
-        asked.append(message)
-        return confirm_queue.pop(0) if confirm_queue else False
-
-    monkeypatch.setattr(sess, "_ask", fake_ask)
-    monkeypatch.setattr(sess, "_confirm_yes_no", fake_confirm)
-    return asked
+    ui = ScriptedUI(
+        answers=replies,
+        confirms=confirms or (),
+        interactive=sess._interactive,
+        interactive_picker=False,
+    )
+    sess.ui = ui
+    return ui.prompts
 
 
 def _offline_models(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -325,22 +325,16 @@ async def test_edit_card_is_unchanged(monkeypatch, tmp_path) -> None:
     assert not any("command" in label.lower() for label in labels)
 
 
-async def test_text_prompt_accepts_session_and_all(monkeypatch, tmp_path) -> None:
+async def test_text_prompt_accepts_session_and_all(tmp_path) -> None:
+    from atlas.tui.ui_port import ScriptedUI
+
     sess, _ = _session(tmp_path)
-    monkeypatch.setattr(sess, "_use_interactive_picker", lambda: False)
-    prompts: list[str] = []
-    answers = iter(["s", "a"])
-
-    async def fake_ask(prompt: str, default: str = "") -> str:
-        del default
-        prompts.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr(sess, "_ask", fake_ask)
+    ui = ScriptedUI(answers=["s", "a"], interactive=False)
+    sess.ui = ui
 
     assert await sess._approval_cb("run_command", "Run", "$ ls src") == "session"
     assert await sess._approval_cb("run_command", "Run", "$ make test") == "all"
-    assert "ls" in prompts[0] and "[s]" in prompts[0] and "[a]" in prompts[0]
+    assert "ls" in ui.ask_prompts[0] and "[s]" in ui.ask_prompts[0] and "[a]" in ui.ask_prompts[0]
     assert sess.meta.allowed_commands == ["ls"]
     assert sess.meta.auto_run_commands is True
 

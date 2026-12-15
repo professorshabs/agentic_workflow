@@ -218,18 +218,14 @@ async def test_web_card_offers_session_access_and_saves_it(monkeypatch, tmp_path
     assert sess._make_toolkit().allow_web is True
 
 
-async def test_web_text_prompt(monkeypatch, tmp_path) -> None:
+async def test_web_text_prompt(tmp_path) -> None:
+    from atlas.tui.ui_port import ScriptedUI
+
     sess, _ = _session(tmp_path)
-    monkeypatch.setattr(sess, "_use_interactive_picker", lambda: False)
-    prompts: list[str] = []
-
-    async def fake_ask(prompt: str, default: str = "") -> str:
-        prompts.append(prompt)
-        return "w"
-
-    monkeypatch.setattr(sess, "_ask", fake_ask)
+    ui = ScriptedUI(answers=["w"], interactive=False)
+    sess.ui = ui
     assert await sess._approval_cb("web_fetch", "Read", "https://a.example") == "web"
-    assert "[w]eb" in prompts[0] and sess.meta.allow_web is True
+    assert "[w]eb" in ui.ask_prompts[0] and sess.meta.allow_web is True
 
 
 async def test_permissions_allow_ahead_of_time_and_clear(tmp_path) -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -101,39 +100,25 @@ def test_parse_agy_models_output_handles_ansi_spinners_and_dedup():
     ]
 
 
-async def test_antigravity_list_models_success_failure_and_missing_binary(monkeypatch):
-    class _FakeProc:
-        def __init__(self, rc: int, out: bytes) -> None:
-            self.returncode = rc
-            self._out = out
+async def test_antigravity_list_models_success_failure_and_missing_binary():
+    from atlas.harnesses.process_group import MockCLIRunner
 
-        async def communicate(self):
-            return self._out, b""
-
-        def kill(self) -> None:
-            return None
-
-        async def wait(self) -> int:
-            return self.returncode
-
-    monkeypatch.setattr(AntigravityCLIAdapter, "_find_binary", lambda _self: "/usr/bin/agy")
-
-    async def fake_exec_ok(*_args, **_kwargs):
-        return _FakeProc(0, b"gemini-4-carbon-high  Gemini 4 Carbon (High)\n")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_ok)
-    assert await AntigravityCLIAdapter().list_models() == [
+    ok_runner = MockCLIRunner(
+        binaries={"agy": "/usr/bin/agy"},
+        responses=[(0, "gemini-4-carbon-high  Gemini 4 Carbon (High)\n", "")],
+    )
+    assert await AntigravityCLIAdapter(runner=ok_runner).list_models() == [
         ("gemini-4-carbon-high", "Gemini 4 Carbon (High)")
     ]
 
-    async def fake_exec_fail(*_args, **_kwargs):
-        return _FakeProc(1, b"error")
+    fail_runner = MockCLIRunner(
+        binaries={"agy": "/usr/bin/agy"},
+        responses=[(1, "error", "")],
+    )
+    assert await AntigravityCLIAdapter(runner=fail_runner).list_models() == []
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_fail)
-    assert await AntigravityCLIAdapter().list_models() == []
-
-    monkeypatch.setattr(AntigravityCLIAdapter, "_find_binary", lambda _self: None)
-    assert await AntigravityCLIAdapter().list_models() == []
+    missing_runner = MockCLIRunner(binaries={})
+    assert await AntigravityCLIAdapter(runner=missing_runner).list_models() == []
 
 
 # ---------------------------------------------------------------------------
@@ -401,11 +386,12 @@ async def test_tui_supervisors_supervise_model_and_handoff_all_models(monkeypatc
     async def fake_discover(**_kwargs):
         return list(CLAUDE_CODE_MODELS) + list(AGY_FALLBACK_MODELS)
 
+    from atlas.tui.ui_port import ScriptedUI
+
     monkeypatch.setattr("atlas.tui.app.discover_available_harness_models", fake_discover)
-    monkeypatch.setattr(
-        sess,
-        "_ask",
-        lambda _p: asyncio.sleep(0, result="fable, gemini-4-neon-xhigh"),  # type: ignore[arg-type]
+    sess.ui = ScriptedUI(
+        answers=["fable, gemini-4-neon-xhigh", "fable, gemini-4-neon-xhigh"],
+        interactive=False,
     )
     await sess.handle_slash("supervisors", [], "")
     assert sess.meta.supervisors == ["fable", "gemini-4-neon-xhigh"]

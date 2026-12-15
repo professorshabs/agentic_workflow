@@ -285,6 +285,16 @@ def resolve_harness_model(
 OPENROUTER_PREFIX = "openrouter/"
 
 
+def provider_uses_effort_flag(provider: str) -> bool:
+    """Whether `provider` accepts a CLI `--effort` flag (agy encodes effort in the model id)."""
+    return provider == "claude_code"
+
+
+def provider_needs_readonly_hash_guard(provider: str) -> bool:
+    """Whether read-only calls on `provider` require before/after workspace hash checks."""
+    return provider in ("agy", "antigravity")
+
+
 def known_model_names(extra_agy_models: Sequence[str] = ()) -> list[str]:
     """Every chat model name Atlas knows without asking `agy`: Gemma, the Claude Code and agy
     aliases, the built-in agy ids, and whatever `agy models` listed so far."""

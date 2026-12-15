@@ -404,6 +404,13 @@ Measured directly on 2026-12-07 (before → after Phase 1):
 >    7 provider switches, and the agy settings file is written in 2 places.
 > 7. **Typed chat settings** (Speculative). About 50 raw `chat_config().get()` reads restate
 >    the YAML defaults (`[sonnet, neon-medium]` 4 times in `app.py`).
+>
+> **Completed from the 2026-12-14 second pass (2026-12-14 / 2026-12-15):**
+> - **#1 Working-copy module (`Done`):** `src/atlas/isolated_workspace.py` ([design](ISOLATED_WORKSPACE_DESIGN.md)) unifies all four copy/diff/apply flows on one 3-way conflict rule with fail-closed TOCTOU checks inside `apply()`, cross-folder pre-validation, `.github/` preserved, and no `.venv`/`node_modules` symlinks.
+> - **#4 `/plan` flow behind a narrow interface (`Done`):** `src/atlas/tui/plan_workflow.py` (`PlanWorkflow`, `PlanRunState`, `PlanHost` protocol) + `AtlasInteractiveSession.switch_model()`, `src/atlas/tui/plan_check_lint.py`, and `TerminalUI` / `ScriptedUI` (`src/atlas/tui/ui_port.py`) with zero private `sess._*` leaks, zero `handle_slash("model")` re-entry, and zero legacy `_ask`/`_confirm_yes_no` test patches.
+> - **#6 Harness role calls & CLI runner (`Done`):** `HarnessDispatcher` (`harnesses/dispatcher.py`) handles structured/review/workspace dispatch, `CLIRunner` (`SubprocessCLIRunner` / `MockCLIRunner` in `process_group.py`) is the single execution path for `_run_cli`, `_run_agy`, and streaming turns, and provider capability predicates live in `engine/policy.py` and `tui/models.py`.
+> - **Sensitive-path policy & dead code (`Done`):** `engine/policy.py` owns unified sensitive-path rules (`CLAUDE_SENSITIVE_READ_RULES` auto-generated, `PolicyRailSecurityAnalyzer`, `is_protected_system_path`); dead `HarnessChatDriver.MODEL_MAP`, `_ergonomics_hook`, and unreachable `copy`/`export` entries deleted.
+> - **Still open:** #2 (chat-turn driver seam), #3 (session workspace/checkpoint consolidation & B8 `PresetPolicy` decision), #5 (model identity struct), #7 (typed chat settings).
 
 Largest files in `src/atlas/` today: `tui/app.py` (3,414 L; `AtlasInteractiveSession` = 2,757 L, 68 methods), `harnesses/antigravity.py` (1,512 L), `harnesses/acp.py` (1,383 L), `tui/ergonomics.py` (1,282 L), `tui/drivers.py` (1,198 L), `tui/tools.py` (1,140 L), `harnesses/local_openai.py` (1,078 L), `knowledge.py` (1,034 L), `router.py` (1,020 L), `tui/supervisors.py` (1,016 L), `local_bootstrap.py` (949 L), `harnesses/claude_code.py` (920 L).
 

@@ -110,8 +110,8 @@ atlas                         # new chat in this folder (same as `atlas chat`)
 atlas --model opus            # start with a Claude Code model; or neon-high, gemini-4-carbon-high, gemma, ...
 atlas -c                      # continue the latest session for this folder
 atlas --resume                # pick a saved session (or --resume <uuid>)
-atlas -p "explain src/app.py" # one prompt, no TUI
-atlas --worktree              # work in a separate git worktree; /worktree apply copies the changes back
+atlas -p "explain src/app.py" # one prompt, no TUI (`-c -p` / `--resume <id> -p` also reattach any preserved worktree)
+atlas --worktree              # work in a separate git worktree; /worktree apply copies the changes back (preserved on exit and reattached by `atlas -c` / `--resume`)
 ```
 
 ### In an existing codebase
@@ -178,7 +178,7 @@ A plan build runs **in a sandbox** by default: after `b  Build it` and the model
 | `/diff`, `/rewind`, `/undo`, `/fork`, `/compact`, `/clear`, `/resume`, `/history off` | Changes, conversation and session control. `/undo` is `/rewind 1`; rewinding keeps files unless you add `--files` (`/rewind 2 --files`), which restores the folder as it was before those turns. |
 | `/trust [status\|on\|off]` | Whether Claude Code and `agy` work in this folder itself (trusted) or in a copy per turn; `on` trusts it and its subfolders. |
 | `/sandbox [status\|diff\|apply\|discard]` | A `/plan` build waiting in its sandbox: show it, apply it to your folder (after its check), or drop it. |
-| `/worktree [status\|on\|diff\|apply\|off]` | Work in a git worktree of this repository (with your uncommitted and untracked files), then copy the changes back with `apply`. Your staging area is left alone. |
+| `/worktree [status\|on\|diff\|apply\|off]` | Work in a git worktree of this repository (with your uncommitted and untracked files), then copy the changes back with `apply`. Your staging area is left alone; unapplied worktrees are preserved on exit and reattached by `atlas -c` / `--resume` (including `-p` headless runs). |
 | `/tokens`, `/usage`, `/context` | Session usage and cost estimate; the same plus Claude and `agy` quota windows as bars; what fills the context window. |
 | `/qdrant`, `/brain` | Search the local Qdrant collections or the Obsidian brain. |
 | `/generate-skill <source>` | Turn a PDF or docs folder into an Agent Skill. |

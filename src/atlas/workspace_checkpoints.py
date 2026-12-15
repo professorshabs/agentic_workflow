@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from atlas.harnesses.base import (
     _WORKSPACE_IGNORED_DIRS,
@@ -459,6 +459,82 @@ def _rev_parse(path: Path, rev: str) -> str | None:
     return res.stdout.decode("utf-8", errors="replace").strip() or None
 
 
+@dataclass(frozen=True)
+class WorktreeLoadResult:
+    """Outcome of probing an existing session worktree on disk for resume reattachment."""
+
+    status: Literal["missing", "attached", "wrong_repo", "broken"]
+    worktree_dir: Path | None = None
+    base_commit: str | None = None
+    owner_repo: Path | None = None
+    used_head_fallback: bool = False
+    reason: str = ""
+
+
+def load_session_worktree(
+    workspace: Path,
+    worktree_dir: Path,
+    *,
+    session_id: str,
+    expected_base_commit: str | None = None,
+) -> WorktreeLoadResult:
+    """Validate an existing session git worktree and resolve its base snapshot commit.
+
+    Never mutates or deletes `worktree_dir`. Distinguishes `missing`, `attached`, `wrong_repo`
+    (worktree belongs to another git checkout), and `broken` (unreadable / non-worktree / git
+    unavailable).
+    """
+    if not worktree_dir.exists() and not worktree_dir.is_symlink():
+        return WorktreeLoadResult(status="missing")
+    if worktree_dir.is_symlink() or not worktree_dir.is_dir():
+        return WorktreeLoadResult(
+            status="broken",
+            reason="expected a worktree directory, not a symlink or regular file",
+        )
+    if shutil.which("git") is None:
+        return WorktreeLoadResult(status="broken", reason="git is not available on PATH")
+    if not (worktree_dir / ".git").is_file():
+        return WorktreeLoadResult(
+            status="broken",
+            reason="directory is not a linked git worktree (missing .git file)",
+        )
+    owner = _worktree_owner_repo(worktree_dir)
+    if owner is None:
+        return WorktreeLoadResult(
+            status="broken",
+            reason="could not determine owning git repository",
+        )
+    owner_resolved = owner.resolve()
+    ws_resolved = workspace.resolve()
+    if owner_resolved != ws_resolved:
+        return WorktreeLoadResult(
+            status="wrong_repo",
+            owner_repo=owner_resolved,
+            reason=f"worktree belongs to {owner_resolved}, not {ws_resolved}",
+        )
+    head = _rev_parse(worktree_dir, "HEAD")
+    if not head:
+        return WorktreeLoadResult(
+            status="broken",
+            owner_repo=owner_resolved,
+            reason="could not resolve HEAD in preserved worktree",
+        )
+    used_head_fallback = False
+    base_commit = _rev_parse(worktree_dir, _session_base_ref(session_id))
+    if not base_commit and expected_base_commit:
+        base_commit = _rev_parse(worktree_dir, f"{expected_base_commit}^{{commit}}")
+    if not base_commit:
+        base_commit = head
+        used_head_fallback = True
+    return WorktreeLoadResult(
+        status="attached",
+        worktree_dir=worktree_dir.resolve(),
+        base_commit=base_commit,
+        owner_repo=owner_resolved,
+        used_head_fallback=used_head_fallback,
+    )
+
+
 def create_session_worktree(
     workspace: Path,
     worktree_dir: Path,
@@ -673,11 +749,13 @@ __all__ = [
     "CheckpointRecord",
     "WorkspaceCheckpointStore",
     "WorkspaceHashManifest",
+    "WorktreeLoadResult",
     "advance_session_worktree_base",
     "apply_session_worktree",
     "clone_file_fast",
     "create_session_worktree",
     "diff_session_worktree",
+    "load_session_worktree",
     "prune_old_worktrees",
     "remove_session_worktree",
 ]

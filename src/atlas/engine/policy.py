@@ -9,6 +9,7 @@ even `turbo`) and no "never confirm" policy can allow it.
 
 from __future__ import annotations
 
+import collections
 import difflib
 import json
 import os
@@ -706,6 +707,46 @@ _AGY_SENSITIVE_WALK_PRUNE: frozenset[str] = frozenset(
 )
 
 
+def _is_sensitive_external_target(resolved: Path) -> bool:
+    """True when an out-of-workspace symlink target is a protected or sensitive path."""
+    if is_protected_system_path(resolved, match_subpath_anywhere=True):
+        return True
+    parts = [p for p in resolved.parts if p and p != os.sep]
+    # On macOS, `/tmp` and `/var` resolve under `/private/{tmp,var}`; strip that OS prefix so
+    # harmless temp files are not flagged as a user `private/` directory.
+    if len(parts) >= 2 and parts[0] == "private" and parts[1] in ("var", "tmp"):
+        parts = parts[1:]
+    if not parts:
+        return False
+    return is_sensitive_relative_path("/".join(parts))
+
+
+def _symlink_target_status(cand: Path, root: Path) -> tuple[bool, Path | None]:
+    """Return `(deny_cand, dir_target_to_scan)` for a symlink `cand` under `root`.
+
+    Fails closed (`deny_cand=True`) on symlink loops (`RuntimeError` on Python 3.11/3.12) or
+    unresolvable `OSError`s. When a non-sensitive symlink points to a directory, returns that
+    directory so its sensitive descendants are also denied under the symlink's logical path.
+    """
+    try:
+        resolved = cand.resolve()
+    except (OSError, RuntimeError):
+        return True, None
+    try:
+        target_rel = resolved.relative_to(root).as_posix()
+        if is_sensitive_relative_path(target_rel):
+            return True, None
+    except ValueError:
+        if _is_sensitive_external_target(resolved):
+            return True, None
+    try:
+        if resolved.is_dir():
+            return False, resolved
+    except OSError:
+        return True, None
+    return False, None
+
+
 def agy_sensitive_read_deny_rules(
     workspace: Path | None,
     *,
@@ -714,8 +755,9 @@ def agy_sensitive_read_deny_rules(
     """Return concrete `read_file(<abs_path>)` deny rules for sensitive files/dirs in `workspace`.
 
     Antigravity CLI `permissions.deny` rules match exact file/directory paths recursively rather
-    than shell filename globs (`**/.env`, `*.pem`). Skipping heavy ignored directories keeps this
-    scan fast while blocking actual credential files and symlinks pointing at them.
+    than shell filename globs (`**/.env`, `*.pem`). Uses a breadth-first scan skipping heavy
+    ignored directories so shallow secrets are always covered before deep fixtures hit
+    `max_rules`, while safely handling file/directory symlinks and symlink loops.
     """
     if workspace is None or max_rules <= 0:
         return []
@@ -723,46 +765,73 @@ def agy_sensitive_read_deny_rules(
         root = workspace.resolve()
         if not root.is_dir():
             return []
-    except OSError:
+    except (OSError, RuntimeError):
         return []
 
     rules: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        current = Path(dirpath)
-        dirnames.sort()
-        filenames.sort()
-        kept_dirs: list[str] = []
-        for d in dirnames:
-            if d in _AGY_SENSITIVE_WALK_PRUNE:
-                continue
-            cand = current / d
-            rel = cand.relative_to(root).as_posix()
-            if is_sensitive_relative_path(rel):
-                rules.append(f"read_file({cand})")
-                if len(rules) >= max_rules:
-                    return rules
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
+    seen_rules: set[str] = set()
 
-        for f in filenames:
-            cand = current / f
+    def _add_rule(path: Path) -> bool:
+        rule = f"read_file({path})"
+        if rule not in seen_rules:
+            seen_rules.add(rule)
+            rules.append(rule)
+        return len(rules) >= max_rules
+
+    # Queue entries: (logical_dir_under_root, real_dir_on_disk, ancestor_real_dirs)
+    queue: collections.deque[tuple[Path, Path, frozenset[Path]]] = collections.deque(
+        [(root, root, frozenset({root}))]
+    )
+    while queue:
+        logical_dir, real_dir, ancestors = queue.popleft()
+        try:
+            entries = sorted(os.scandir(real_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+
+        dirs_to_visit: list[tuple[Path, Path, frozenset[Path]]] = []
+        for entry in entries:
+            name = entry.name
+            cand = logical_dir / name
             rel = cand.relative_to(root).as_posix()
-            deny_it = is_sensitive_relative_path(rel)
-            if not deny_it and cand.is_symlink():
-                try:
-                    resolved = cand.resolve()
-                    try:
-                        target_rel = resolved.relative_to(root).as_posix()
-                        deny_it = is_sensitive_relative_path(target_rel)
-                    except ValueError:
-                        deny_it = is_protected_system_path(resolved)
-                except OSError:
-                    deny_it = False
-            if deny_it:
-                rules.append(f"read_file({cand})")
-                if len(rules) >= max_rules:
+            try:
+                is_link = entry.is_symlink()
+                is_dir = False if is_link else entry.is_dir(follow_symlinks=False)
+            except OSError:
+                if _add_rule(cand):
                     return rules
+                continue
+
+            if not is_link and is_dir:
+                if name in _AGY_SENSITIVE_WALK_PRUNE:
+                    continue
+                if is_sensitive_relative_path(rel):
+                    if _add_rule(cand):
+                        return rules
+                    continue
+                real_sub = real_dir / name
+                if real_sub not in ancestors:
+                    dirs_to_visit.append((cand, real_sub, ancestors | {real_sub}))
+                continue
+
+            if is_link:
+                if is_sensitive_relative_path(rel):
+                    if _add_rule(cand):
+                        return rules
+                    continue
+                deny_link, dir_target = _symlink_target_status(cand, root)
+                if deny_link:
+                    if _add_rule(cand):
+                        return rules
+                elif dir_target is not None and dir_target not in ancestors:
+                    dirs_to_visit.append((cand, dir_target, ancestors | {dir_target}))
+                continue
+
+            if is_sensitive_relative_path(rel):
+                if _add_rule(cand):
+                    return rules
+
+        queue.extend(dirs_to_visit)
     return rules
 
 

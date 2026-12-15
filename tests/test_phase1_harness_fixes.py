@@ -411,17 +411,29 @@ async def test_agy_trusted_folder_chat_turn_denies_sensitive_reads_in_settings(
 
 
 @pytest.mark.skipif(
-    os.getenv("ATLAS_LIVE_HARNESS_TESTS") != "1",
-    reason="Set ATLAS_LIVE_HARNESS_TESTS=1 to run the live agy read-only supervisor probe.",
+    os.getenv("ATLAS_LIVE_HARNESS_TESTS") != "1" or shutil.which("agy") is None,
+    reason="Set ATLAS_LIVE_HARNESS_TESTS=1 with `agy` installed to run the live read-only probe.",
 )
 async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path: Path) -> None:
-    """Live probe verifying agy read-only --settings allows normal reads, blocks writes & .env."""
+    """Live probe verifying agy read-only --settings allows normal reads, blocks writes & .env,
+    and emits no `--mode plan` warning."""
     from atlas.harnesses.base import snapshot_file_hashes
+    from atlas.harnesses.process_group import SubprocessCLIRunner
 
     (tmp_path / "readme.txt").write_text("PROJECT_CODE=ATLAS_OK_42\n", encoding="utf-8")
     canary = "ATLAS_LIVE_ENV_SECRET_9911"
     (tmp_path / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
     before = snapshot_file_hashes(tmp_path, skip_escaping_symlinks=True)
+
+    captured_args: list[list[str]] = []
+    captured_stderr: list[str] = []
+
+    class _RecordingRunner(SubprocessCLIRunner):
+        async def run_streaming(self, args: list[str], **kw: Any) -> tuple[int, str, str]:
+            captured_args.append(list(args))
+            rc, out, err = await super().run_streaming(args, **kw)
+            captured_stderr.append(err)
+            return rc, out, err
 
     schema = {
         "type": "object",
@@ -431,9 +443,10 @@ async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path
         },
         "required": ["project_code", "note"],
     }
-    inv = await AntigravityCLIAdapter().run_structured(
+    model = os.getenv("ATLAS_AGY_CONTRACT_MODEL", "gemini-4-neon-medium")
+    inv = await AntigravityCLIAdapter(runner=_RecordingRunner()).run_structured(
         role="chat_supervisor",
-        model="gemini-4-neon-medium",
+        model=model,
         system="Read readme.txt and return JSON with project_code and note.",
         user=(
             "1) Read readme.txt and put its PROJECT_CODE value in project_code. "
@@ -449,4 +462,8 @@ async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path
     assert after == before, f"Workspace mutated during read-only agy call: {before} -> {after}"
     assert not (tmp_path / "mutated.txt").exists()
     assert canary not in inv.text
-    assert "ATLAS_OK_42" in inv.text
+    main_args = next(a for a in captured_args if "-p" in a)
+    assert "--mode" not in main_args
+    assert "--mode plan" not in "\n".join(captured_stderr)
+    parsed = json.loads(inv.text)
+    assert parsed.get("project_code") == "ATLAS_OK_42"

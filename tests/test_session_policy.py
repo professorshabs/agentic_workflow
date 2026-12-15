@@ -370,3 +370,70 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
         allowed_commands=(), auto_run_commands=False, allow_web=False, workspace=tmp_path
     )
     assert f"read_file({root / '.env'})" in in_folder_settings["permissions"]["deny"]
+
+    # SessionPolicy.agy_settings(in_folder=True) also appends concrete sensitive read denies.
+    in_folder_policy = SessionPolicy(permission_mode="auto-edit", workspace_root=tmp_path)
+    assert f"read_file({root / '.env'})" in in_folder_policy.agy_settings(in_folder=True)[
+        "permissions"
+    ]["deny"]
+
+
+def test_agy_sensitive_read_deny_rules_symlinks_loops_escaping_and_bfs(tmp_path: Path) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".env").write_text("OUT_SECRET=1\n", encoding="utf-8")
+    (outside / "prod.pem").write_text("PEM\n", encoding="utf-8")
+    (outside / "safe.txt").write_text("harmless\n", encoding="utf-8")
+    out_ssh = tmp_path / "fake_home" / ".ssh"
+    out_ssh.mkdir(parents=True)
+    (out_ssh / "id_rsa").write_text("KEY\n", encoding="utf-8")
+
+    # 1. Symlinked directory pointing to in-workspace secrets/ and outside .ssh/
+    (ws / "secrets").mkdir()
+    (ws / "link_secrets").symlink_to(ws / "secrets")
+    (ws / "link_ssh").symlink_to(out_ssh)
+
+    # 2. Symlinked directory pointing to a non-sensitive in-workspace subdir containing .env
+    sub = ws / "sub"
+    sub.mkdir()
+    (sub / ".env").write_text("SUB=1\n", encoding="utf-8")
+    (sub / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "alias_sub").symlink_to(sub)
+
+    # 3. Symlink loop (raises RuntimeError on Python 3.11/3.12 Path.resolve)
+    (ws / "loop_a").symlink_to(ws / "loop_b")
+    (ws / "loop_b").symlink_to(ws / "loop_a")
+
+    # 4. Escaping file symlinks (sensitive vs harmless, even under macOS /private/var/...)
+    (ws / "link_out_env.txt").symlink_to(outside / ".env")
+    (ws / "link_out_pem.txt").symlink_to(outside / "prod.pem")
+    (ws / "link_out_safe.txt").symlink_to(outside / "safe.txt")
+
+    root = ws.resolve()
+    rules = agy_sensitive_read_deny_rules(ws)
+    assert f"read_file({root / 'secrets'})" in rules
+    assert f"read_file({root / 'link_secrets'})" in rules
+    assert f"read_file({root / 'link_ssh'})" in rules
+    assert f"read_file({root / 'alias_sub' / '.env'})" in rules
+    assert f"read_file({root / 'alias_sub'})" not in rules
+    assert f"read_file({root / 'loop_a'})" in rules
+    assert f"read_file({root / 'loop_b'})" in rules
+    assert f"read_file({root / 'link_out_env.txt'})" in rules
+    assert f"read_file({root / 'link_out_pem.txt'})" in rules
+    assert f"read_file({root / 'link_out_safe.txt'})" not in rules
+
+    # 5. BFS ordering: shallow z_service/.env beats deep a_fixtures/d1/d2/*.pem under max_rules.
+    bfs_ws = tmp_path / "bfs_ws"
+    deep = bfs_ws / "a_fixtures" / "d1" / "d2"
+    deep.mkdir(parents=True)
+    for i in range(5):
+        (deep / f"k{i}.pem").write_text("PEM\n", encoding="utf-8")
+    shallow = bfs_ws / "z_service"
+    shallow.mkdir()
+    (shallow / ".env").write_text("Z=1\n", encoding="utf-8")
+    bfs_rules = agy_sensitive_read_deny_rules(bfs_ws, max_rules=2)
+    assert f"read_file({bfs_ws.resolve() / 'z_service' / '.env'})" in bfs_rules

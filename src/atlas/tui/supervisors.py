@@ -342,9 +342,9 @@ async def run_supervisors_structured(
 ) -> StructuredRun[ModelT]:
     """Ask `supervisors` in parallel, read-only, for JSON matching `output_model`.
 
-    Claude Code gets Read/Grep/Glob in `workspace`; agy runs in plan mode there, and any file
-    it changes is reported. A reply that is not valid `output_model` JSON counts as a failure
-    (its reason goes in `notices`)."""
+    Claude Code gets Read/Grep/Glob in `workspace`; agy runs with `--settings` read-only deny
+    rules (`agy_readonly_settings`) plus `--sandbox`, and any file it changes is reported. A reply
+    that is not valid `output_model` JSON counts as a failure (its reason goes in `notices`)."""
     resolved_ws = workspace.resolve()
     schema = output_model.model_json_schema()
     run: StructuredRun[ModelT] = StructuredRun()

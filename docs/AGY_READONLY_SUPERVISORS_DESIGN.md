@@ -1,7 +1,7 @@
 # True Read-Only `agy` Supervisors — Design Note
 
 **Status:** Approved (2026-12-15)
-**Branch:** `fix/agy-readonly-supervisors`
+**Branches:** `fix/agy-readonly-supervisors` (initial), `fix/agy-readonly-scanner-hardening` (scanner hardening)
 **Roadmap item:** `ROADMAP.md` line 35 (`docs/HARNESS_FULL_POWER_PLAN.md` §6.3)
 
 ---
@@ -24,14 +24,20 @@ Three concrete gaps existed:
 ## 2. Decisions
 
 1. **Single-source `agy` settings in `src/atlas/engine/policy.py`:**
-   - Add `agy_sensitive_read_deny_rules(workspace: Path | None, *, max_rules: int = 200) -> list[str]` using pruned `os.walk` + `is_sensitive_relative_path` (plus symlink target check) to emit exact `read_file(<abs_path>)` deny rules.
-   - Add `agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]` (`toolPermission: request-review`, `allowNonWorkspaceAccess: False`, `disableSlashCommands: True`, `permissions.allow: ["read_file(<workspace>)"]` so headless `agy` reads normal workspace files without `strict` auto-denying `ReadFile`, and `permissions.deny` covering `command(*)`, `write_file(*)`, URLs, `mcp(*)`, and concrete workspace sensitive paths — which win via `Deny > Ask > Allow`).
-   - Add one-shot read-only continuation recovery in `AntigravityCLIAdapter.run_structured` when headless `agy -p` returns `response: ""` alongside `denied_actions` and a `conversation_id`, summing token usage across both turns and surfacing denied actions in any remaining empty-output error.
-   - Extend `agy_permission_settings(..., read_only: bool = False, workspace: Path | None = None)` and `SessionPolicy.agy_settings()` to deny `write_file(*)` (and disable `command(*)` auto-run) in `read-only` mode, and append concrete sensitive-path denies when `workspace` is provided.
+   - Add `agy_sensitive_read_deny_rules(workspace: Path | None, *, max_rules: int = 200) -> list[str]` using a streaming breadth-first scan + `is_sensitive_relative_path`:
+     - Emits exact `read_file(<abs_path>)` deny rules for sensitive files and directories.
+     - Case-insensitively denies vendor/internal directories (`.git`, `.venv`, `venv`, `node_modules`, `.tox`, `.nox` at priority 1) and bytecode/linter caches (`__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache` at priority 2) — including symlinks named after them — with one directory rule each in O(1) without walking them.
+     - Scans `build/` and `dist/` (case-insensitively) via streaming `os.scandir` under a per-subtree cap (250 entries) so small build outputs stay readable while `build/.env` / `dist/secrets.json` are denied, collapsing oversized build trees fail-closed to one directory deny rule without consuming the global walk budget.
+     - Uses `Path.resolve(strict=True)` so symlink loops (`OSError(ELOOP)`) and broken symlinks fail closed across Python 3.11–3.14+; blocks escaping directory symlinks (e.g. `link -> /`, `link -> /usr`), symmetric ancestor/cycle-closing directories, excess in-workspace symlink DAG expansions, and symlinks into pruned vendor/cache directories with a single `read_file(<path>)` rule instead of traversing them; checks escaping file symlinks against protected system paths and sensitive patterns.
+     - Collapses dense sensitive-file subdirectories (e.g. 200+ `.pem` fixtures) into one directory rule (preserving priority 2 for cert-only leaf dirs and priority 0 when subdirectories or high-value secrets are present), prioritizes high-value secrets (`.env*`, credentials, keys, `.tfstate`, `.token`) ahead of vendor dirs, caches, and bulk cert extensions, fails closed on oversized non-root directories (>4,000 entries), and logs a `WARNING` whenever `max_rules` or the walk entry budget truncates output.
+   - Add `agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]` (`toolPermission: request-review`, because `strict` auto-denies `ReadFile` in headless `agy 1.5.15`; `allowNonWorkspaceAccess: False`; `disableSlashCommands: True`; `permissions.allow: ["read_file(<resolved_workspace>)"]`; and `permissions.deny` covering `command(*)`, `write_file(*)`, URLs, `mcp(*)`, and concrete workspace sensitive paths — which win via `Deny > Ask > Allow`).
+   - Resolve `run_cwd` in `AntigravityCLIAdapter.run_structured` so the working directory `agy` sees matches the resolved paths in `permissions.allow` / `permissions.deny`.
+   - Add one-shot read-only continuation recovery in `AntigravityCLIAdapter.run_structured` when headless `agy -p` returns `response: ""` alongside `denied_actions` and a `conversation_id`, issuing one follow-up call on the same conversation (which uses an extra turn and tokens, merged without double-counting cumulative usage) and surfacing denied actions in any remaining empty-output error.
+   - Extend `agy_permission_settings(..., read_only: bool = False, workspace: Path | None = None)` and `SessionPolicy.agy_settings()` so `read-only` mode denies `write_file(*)`, disables `command(*)` auto-run, and drops session-approved commands (leaving only `AGY_READ_ONLY_COMMANDS`), while appending concrete sensitive-path denies whenever `workspace` is provided.
 2. **Drop `--mode plan` whenever `--disable-slash-commands` is active:**
    - `HarnessDispatcher.run_structured` passes `mode=None` (with `allow_changes=False`) to `agy`.
    - `AntigravityCLIAdapter.run_structured` omits `--mode plan` (always using `--disable-slash-commands`) and applies `agy_readonly_settings(workspace=cwd)` whenever `cwd is not None and not allow_changes` (while `tools == []` keeps `_NO_TOOLS_SETTINGS`, and bare `cwd=None` calls preserve the zero-`--help`-probe default argv contract tested in `tests/test_antigravity_cli_upgrades.py`).
-   - `HarnessChatDriver` adds concrete sensitive-read deny rules to `agy --settings` whenever `agy` runs directly in a trusted folder (`in_folder=True`), and keeps `--mode plan` for read-only chat turns (where `--disable-slash-commands` is not set) alongside `write_file(*)` deny rules.
+   - `HarnessChatDriver` adds concrete sensitive-read deny rules to `agy --settings` whenever `agy` runs directly in a trusted folder (`in_folder=True`, covering both the workspace and `/add-dir` folders), and keeps `--mode plan` for read-only chat turns (where `--disable-slash-commands` is not set) alongside `write_file(*)` deny rules.
 3. **Defense-in-depth & live probe:**
    - Keep `provider_needs_readonly_hash_guard` before/after workspace SHA-256 checks in `supervisors.py`.
    - Add an opt-in live `agy` contract test (`ATLAS_LIVE_HARNESS_TESTS=1`) verifying zero `--mode plan` warning, normal file read works, file write is blocked, and `.env` read is blocked.

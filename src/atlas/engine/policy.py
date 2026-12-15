@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import difflib
 import json
+import logging
 import os
 import re
 import shlex
@@ -27,6 +28,8 @@ from atlas.engine.base import EngineModel
 
 if TYPE_CHECKING:
     from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalHandler, ApprovalRequest
+
+logger = logging.getLogger(__name__)
 
 
 class SecurityRisk(StrEnum):
@@ -689,22 +692,87 @@ AGY_READ_ONLY_COMMANDS: tuple[str, ...] = (
 HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
 
 
-_AGY_SENSITIVE_WALK_PRUNE: frozenset[str] = frozenset(
+# Vendor/internal directories that never need `read_file` access and can be huge or contain
+# credentials (`.git/config`, `.venv/.env`, `node_modules/.../.env`): denied as one directory
+# rule in O(1) without walking. Split into vendor dirs (priority 1) and bytecode/linter caches
+# (priority 2) so hundreds of `__pycache__` dirs can never evict `.env` / credential rules.
+_AGY_VENDOR_DENY_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         ".venv",
         "venv",
         "node_modules",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
         ".tox",
         ".nox",
     }
 )
+_AGY_CACHE_DENY_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+_AGY_DENY_PRUNED_DIRS: frozenset[str] = _AGY_VENDOR_DENY_DIRS | _AGY_CACHE_DENY_DIRS
+# Build output directories are scanned with a per-subtree entry cap so small build outputs stay
+# readable while `build/.env` / `dist/secrets.json` are denied, and oversized build trees fail
+# closed with a single directory deny rule instead of stalling the scan.
+_AGY_BOUNDED_SCAN_DIRS: frozenset[str] = frozenset({"build", "dist"})
+_AGY_BUILD_DIR_MAX_ENTRIES = 250
+_AGY_SINGLE_DIR_MAX_ENTRIES = 4_000
+_AGY_DIR_COLLAPSE_THRESHOLD = 10
+_AGY_MAX_WALK_ENTRIES = 20_000
+_AGY_MAX_SYMLINK_EXPANSIONS_PER_DIR = 2
+_AGY_MAX_TOTAL_SYMLINK_DIR_EXPANSIONS = 32
+_AGY_LOWER_PRIORITY_SUFFIXES: tuple[str, ...] = (
+    ".cer",
+    ".crt",
+    ".der",
+    ".jks",
+    ".keystore",
+    ".p12",
+    ".pfx",
+    ".pem",
+)
+
+
+def _sensitive_rule_priority(path: Path) -> int:
+    """Lower number = higher priority when trimming to `max_rules`.
+
+    Tier 0: high-value secrets (`.env*`, credentials, keys, `.tfstate`, `.token`), sensitive
+    dirs, fail-closed symlinks/dirs. Tier 1: credential-bearing vendor dirs (`.git`, `.venv`,
+    `node_modules`). Tier 2: bulk cert extensions (`*.pem`, `*.crt`, ...) and cache dirs.
+    """
+    return 2 if path.name.lower().endswith(_AGY_LOWER_PRIORITY_SUFFIXES) else 0
+
+
+def _pruned_dir_priority(name_cf: str) -> int | None:
+    """Return deny priority for a casefolded pruned dir name, or `None` if not pruned."""
+    if name_cf in _AGY_VENDOR_DENY_DIRS:
+        return 1
+    if name_cf in _AGY_CACHE_DENY_DIRS:
+        return 2
+    return None
+
+
+def _read_dir_entries(
+    real_dir: Path, *, max_entries: int
+) -> tuple[list[os.DirEntry[str]], bool]:
+    """Stream up to `max_entries` entries from `real_dir` via a closed `os.scandir` context.
+
+    Returns `(sorted_entries, exceeded)` without materializing huge directories in memory.
+    """
+    entries: list[os.DirEntry[str]] = []
+    exceeded = False
+    with os.scandir(real_dir) as it:
+        for entry in it:
+            if len(entries) >= max_entries:
+                exceeded = True
+                break
+            entries.append(entry)
+    entries.sort(key=lambda e: e.name)
+    return entries, exceeded
 
 
 def _is_sensitive_external_target(resolved: Path) -> bool:
@@ -724,26 +792,44 @@ def _is_sensitive_external_target(resolved: Path) -> bool:
 def _symlink_target_status(cand: Path, root: Path) -> tuple[bool, Path | None]:
     """Return `(deny_cand, dir_target_to_scan)` for a symlink `cand` under `root`.
 
-    Fails closed (`deny_cand=True`) on symlink loops (`RuntimeError` on Python 3.11/3.12) or
-    unresolvable `OSError`s. When a non-sensitive symlink points to a directory, returns that
-    directory so its sensitive descendants are also denied under the symlink's logical path.
+    Uses `resolve(strict=True)` so symlink loops (`OSError(ELOOP)`) and broken symlinks fail
+    closed across Python 3.11–3.14+. Any symlink pointing to a directory outside `root` (e.g.
+    `link -> /` or `link -> /usr`) or into a pruned vendor/internal directory is denied directly
+    with a single rule instead of being traversed.
     """
     try:
-        resolved = cand.resolve()
+        resolved = cand.resolve(strict=True)
     except (OSError, RuntimeError):
         return True, None
+    rel_path: Path | None = None
+    target_rel = ""
+    in_workspace = False
     try:
-        target_rel = resolved.relative_to(root).as_posix()
-        if is_sensitive_relative_path(target_rel):
-            return True, None
+        resolved_rel = resolved.relative_to(root)
+        rel_path = resolved_rel
+        target_rel = resolved_rel.as_posix()
+        in_workspace = True
     except ValueError:
-        if _is_sensitive_external_target(resolved):
-            return True, None
+        pass
+
     try:
-        if resolved.is_dir():
-            return False, resolved
+        target_is_dir = resolved.is_dir()
     except OSError:
         return True, None
+
+    if not in_workspace:
+        if target_is_dir or _is_sensitive_external_target(resolved):
+            return True, None
+        return False, None
+
+    if target_rel and is_sensitive_relative_path(target_rel):
+        return True, None
+    if rel_path is not None and any(
+        part.casefold() in _AGY_DENY_PRUNED_DIRS for part in rel_path.parts
+    ):
+        return True, None
+    if target_is_dir:
+        return False, resolved
     return False, None
 
 
@@ -755,84 +841,201 @@ def agy_sensitive_read_deny_rules(
     """Return concrete `read_file(<abs_path>)` deny rules for sensitive files/dirs in `workspace`.
 
     Antigravity CLI `permissions.deny` rules match exact file/directory paths recursively rather
-    than shell filename globs (`**/.env`, `*.pem`). Uses a breadth-first scan skipping heavy
-    ignored directories so shallow secrets are always covered before deep fixtures hit
-    `max_rules`, while safely handling file/directory symlinks and symlink loops.
+    than shell filename globs (`**/.env`, `*.pem`). Uses a breadth-first scan that:
+    - Denies vendor/internal directories (`.git`, `.venv`, `node_modules`, caches) with one rule
+      each in O(1) without walking them (case-insensitively, including symlinks named after
+      them), at lower priority than direct secrets so caches never evict `.env` rules;
+    - Scans `build/` and `dist/` with a streaming per-subtree entry cap, collapsing oversized
+      trees fail-closed to one directory deny rule without exhausting the global walk budget;
+    - Blocks escaping directory symlinks, ancestor/cycle-closing dirs, excess symlink DAG
+      expansions, symlink loops (Python 3.11–3.14+ via `resolve(strict=True)`), and broken
+      symlinks with one rule each without walking outside `workspace`;
+    - Collapses dense sensitive-file subdirectories (e.g., 200+ `.pem` fixtures) into one
+      directory rule, prioritizes high-value secrets (`.env*`, credentials, keys) ahead of vendor
+      dirs, caches, and bulk cert extensions, and logs a warning whenever limits truncate output.
     """
     if workspace is None or max_rules <= 0:
         return []
     try:
-        root = workspace.resolve()
+        root = workspace.resolve(strict=True)
         if not root.is_dir():
             return []
     except (OSError, RuntimeError):
         return []
 
-    rules: list[str] = []
-    seen_rules: set[str] = set()
+    collapse_threshold = min(_AGY_DIR_COLLAPSE_THRESHOLD, max(2, max_rules // 4))
+    collected: dict[Path, tuple[int, int]] = {}  # path -> (priority, seq)
+    seq = 0
 
-    def _add_rule(path: Path) -> bool:
-        rule = f"read_file({path})"
-        if rule not in seen_rules:
-            seen_rules.add(rule)
-            rules.append(rule)
-        return len(rules) >= max_rules
+    def _record(path: Path, *, priority: int = 0) -> None:
+        nonlocal seq
+        existing = collected.get(path)
+        if existing is None:
+            collected[path] = (priority, seq)
+            seq += 1
+        elif priority < existing[0]:
+            collected[path] = (priority, existing[1])
 
-    # Queue entries: (logical_dir_under_root, real_dir_on_disk, ancestor_real_dirs)
-    queue: collections.deque[tuple[Path, Path, frozenset[Path]]] = collections.deque(
-        [(root, root, frozenset({root}))]
+    def _collapse_subtree(dir_path: Path, *, priority: int = 0) -> None:
+        for existing in list(collected):
+            if existing != dir_path and existing.is_relative_to(dir_path):
+                del collected[existing]
+        _record(dir_path, priority=priority)
+
+    bounded_counts: dict[Path, int] = {}
+    collapsed_bounded: set[Path] = set()
+    symlink_dir_expansions: dict[Path, int] = {}
+    total_symlink_dir_expansions = 0
+    walked_entries = 0
+    walk_truncated = False
+
+    # Queue entries: (logical_dir_under_root, real_dir_on_disk, ancestor_real_dirs, bounded_root)
+    queue: collections.deque[tuple[Path, Path, frozenset[Path], Path | None]] = collections.deque(
+        [(root, root, frozenset({root}), None)]
     )
     while queue:
-        logical_dir, real_dir, ancestors = queue.popleft()
-        try:
-            entries = sorted(os.scandir(real_dir), key=lambda e: e.name)
-        except OSError:
+        logical_dir, real_dir, ancestors, bounded_root = queue.popleft()
+        if bounded_root is not None and bounded_root in collapsed_bounded:
             continue
 
-        dirs_to_visit: list[tuple[Path, Path, frozenset[Path]]] = []
+        remaining_walk = max(0, _AGY_MAX_WALK_ENTRIES - walked_entries)
+        if bounded_root is not None:
+            read_cap = max(0, _AGY_BUILD_DIR_MAX_ENTRIES - bounded_counts.get(bounded_root, 0))
+        elif logical_dir != root:
+            read_cap = min(remaining_walk, _AGY_SINGLE_DIR_MAX_ENTRIES)
+        else:
+            read_cap = remaining_walk
+
+        try:
+            entries, exceeded = _read_dir_entries(real_dir, max_entries=read_cap)
+        except OSError:
+            if logical_dir != root:
+                _record(logical_dir, priority=0)
+            continue
+
+        if bounded_root is not None:
+            if exceeded:
+                collapsed_bounded.add(bounded_root)
+                _collapse_subtree(bounded_root, priority=0)
+                continue
+            bounded_counts[bounded_root] = bounded_counts.get(bounded_root, 0) + len(entries)
+            walked_entries += len(entries)
+        elif exceeded:
+            walk_truncated = True
+            if logical_dir != root:
+                _collapse_subtree(logical_dir, priority=0)
+                if remaining_walk <= _AGY_SINGLE_DIR_MAX_ENTRIES:
+                    break
+                continue
+            walked_entries += len(entries)
+        else:
+            walked_entries += len(entries)
+
+        dir_denies: list[tuple[int, Path]] = []
+        direct_sensitive: list[tuple[int, Path]] = []
+        dirs_to_visit: list[tuple[Path, Path, frozenset[Path], Path | None]] = []
+
         for entry in entries:
             name = entry.name
+            name_cf = name.casefold()
             cand = logical_dir / name
             rel = cand.relative_to(root).as_posix()
             try:
                 is_link = entry.is_symlink()
                 is_dir = False if is_link else entry.is_dir(follow_symlinks=False)
             except OSError:
-                if _add_rule(cand):
-                    return rules
+                direct_sensitive.append((0, cand))
                 continue
 
             if not is_link and is_dir:
-                if name in _AGY_SENSITIVE_WALK_PRUNE:
+                pruned_prio = _pruned_dir_priority(name_cf)
+                if pruned_prio is not None:
+                    dir_denies.append((pruned_prio, cand))
                     continue
                 if is_sensitive_relative_path(rel):
-                    if _add_rule(cand):
-                        return rules
+                    dir_denies.append((0, cand))
                     continue
                 real_sub = real_dir / name
-                if real_sub not in ancestors:
-                    dirs_to_visit.append((cand, real_sub, ancestors | {real_sub}))
+                if real_sub in ancestors:
+                    # Symmetric cycle-closure fail-closed (e.g. symlink into child with `up -> ..`).
+                    dir_denies.append((0, cand))
+                    continue
+                child_bounded = (
+                    bounded_root
+                    if bounded_root is not None
+                    else (cand if name_cf in _AGY_BOUNDED_SCAN_DIRS else None)
+                )
+                dirs_to_visit.append((cand, real_sub, ancestors | {real_sub}, child_bounded))
                 continue
 
             if is_link:
+                pruned_prio = _pruned_dir_priority(name_cf)
+                if pruned_prio is not None:
+                    dir_denies.append((pruned_prio, cand))
+                    continue
                 if is_sensitive_relative_path(rel):
-                    if _add_rule(cand):
-                        return rules
+                    direct_sensitive.append((_sensitive_rule_priority(cand), cand))
                     continue
                 deny_link, dir_target = _symlink_target_status(cand, root)
-                if deny_link:
-                    if _add_rule(cand):
-                        return rules
-                elif dir_target is not None and dir_target not in ancestors:
-                    dirs_to_visit.append((cand, dir_target, ancestors | {dir_target}))
+                if deny_link or (dir_target is not None and dir_target in ancestors):
+                    direct_sensitive.append((0, cand))
+                elif dir_target is not None:
+                    seen_expansions = symlink_dir_expansions.get(dir_target, 0)
+                    if (
+                        seen_expansions >= _AGY_MAX_SYMLINK_EXPANSIONS_PER_DIR
+                        or total_symlink_dir_expansions >= _AGY_MAX_TOTAL_SYMLINK_DIR_EXPANSIONS
+                    ):
+                        direct_sensitive.append((0, cand))
+                    else:
+                        symlink_dir_expansions[dir_target] = seen_expansions + 1
+                        total_symlink_dir_expansions += 1
+                        child_bounded = bounded_root
+                        if child_bounded is None and (
+                            name_cf in _AGY_BOUNDED_SCAN_DIRS
+                            or any(
+                                part.casefold() in _AGY_BOUNDED_SCAN_DIRS
+                                for part in dir_target.relative_to(root).parts
+                            )
+                        ):
+                            child_bounded = cand
+                        dirs_to_visit.append(
+                            (cand, dir_target, ancestors | {dir_target}, child_bounded)
+                        )
                 continue
 
             if is_sensitive_relative_path(rel):
-                if _add_rule(cand):
-                    return rules
+                direct_sensitive.append((_sensitive_rule_priority(cand), cand))
 
-        queue.extend(dirs_to_visit)
-    return rules
+        if logical_dir != root and len(direct_sensitive) > collapse_threshold:
+            collapse_prio = (
+                0
+                if dirs_to_visit
+                else min(
+                    [p for p, _ in direct_sensitive] + [p for p, _ in dir_denies]
+                )
+            )
+            _collapse_subtree(logical_dir, priority=collapse_prio)
+            continue
+
+        for prio, dpath in dir_denies:
+            _record(dpath, priority=prio)
+        for prio, fpath in direct_sensitive:
+            _record(fpath, priority=prio)
+        if not (logical_dir == root and exceeded):
+            queue.extend(dirs_to_visit)
+
+    ordered = sorted(collected.items(), key=lambda item: (item[1][0], item[1][1]))
+    truncated_rules = max(0, len(ordered) - max_rules)
+    if truncated_rules > 0 or walk_truncated:
+        logger.warning(
+            "agy sensitive-path scan in %s hit limits (max_rules=%d, truncated_rules=%d, "
+            "walk_truncated=%s); some lower-priority paths may not have individual deny rules",
+            root,
+            max_rules,
+            truncated_rules,
+            walk_truncated,
+        )
+    return [f"read_file({path})" for path, _ in ordered[:max_rules]]
 
 
 def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:

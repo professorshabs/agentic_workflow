@@ -335,10 +335,12 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert f"read_file({root / 'cert.pem'})" in rules
     assert f"read_file({root / 'secrets'})" in rules
     assert f"read_file({root / 'link_to_env.txt'})" in rules
-    # Directory rule covers nested files recursively; safe files & .venv are not listed.
+    # Directory rule covers nested files recursively; safe files stay readable and .venv is
+    # denied as one directory rule (never walked into).
     assert f"read_file({root / 'secrets' / 'nested.txt'})" not in rules
     assert f"read_file({root / '.env.example'})" not in rules
     assert f"read_file({root / 'app.py'})" not in rules
+    assert f"read_file({root / '.venv'})" in rules
     assert f"read_file({root / '.venv' / '.env'})" not in rules
 
     ro = agy_readonly_settings(workspace=tmp_path)
@@ -440,3 +442,261 @@ def test_agy_sensitive_read_deny_rules_symlinks_loops_escaping_and_bfs(tmp_path:
     (shallow / ".env").write_text("Z=1\n", encoding="utf-8")
     bfs_rules = agy_sensitive_read_deny_rules(bfs_ws, max_rules=2)
     assert f"read_file({bfs_ws.resolve() / 'z_service' / '.env'})" in bfs_rules
+
+
+def test_agy_sensitive_scanner_blocks_escaping_dir_symlinks_without_walking(
+    tmp_path: Path,
+) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside_dir = tmp_path / "outside_tree"
+    outside_dir.mkdir()
+    for i in range(15):
+        (outside_dir / f"leaked_{i}.pem").write_text("PEM\n", encoding="utf-8")
+    (outside_dir / "nested").mkdir()
+    (outside_dir / "nested" / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    # Escaping directory symlinks (both an arbitrary outside dir and /) plus an in-workspace
+    # symlink pointing back to root must each produce ONE deny rule and never be traversed.
+    (ws / "link_outside").symlink_to(outside_dir)
+    (ws / "link_fs_root").symlink_to(Path("/"))
+    (ws / "link_self").symlink_to(ws)
+    (ws / ".env").write_text("REAL=1\n", encoding="utf-8")
+
+    root = ws.resolve()
+    rules = agy_sensitive_read_deny_rules(ws)
+    assert f"read_file({root / 'link_outside'})" in rules
+    assert f"read_file({root / 'link_fs_root'})" in rules
+    assert f"read_file({root / 'link_self'})" in rules
+    assert f"read_file({root / '.env'})" in rules
+    # Never recursed into link_outside or /: total rules should be tiny (exact 4 here).
+    assert not any(f"{root / 'link_outside'}/" in r for r in rules)
+    assert not any(f"{root / 'link_fs_root'}/" in r for r in rules)
+    assert len(rules) == 4
+
+
+def test_agy_sensitive_scanner_uses_strict_resolve_for_python313_symlink_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "loop_a").symlink_to(ws / "loop_b")
+    (ws / "loop_b").symlink_to(ws / "loop_a")
+    (ws / "self_loop").symlink_to(ws / "self_loop")
+    (ws / "dangling").symlink_to(ws / "does_not_exist")
+
+    # Simulate Python 3.13's Path.resolve(strict=False) returning without raising on symlink loops:
+    # only resolve(strict=True) raises OSError(ELOOP) across Python 3.11-3.14+.
+    root = ws.resolve()
+    real_resolve = Path.resolve
+    seen_strict: list[bool] = []
+
+    def py313_resolve(self: Path, strict: bool = False) -> Path:
+        if self.parent == root:
+            seen_strict.append(strict)
+            if not strict and self.name in {"loop_a", "loop_b", "self_loop"}:
+                return self
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", py313_resolve)
+    rules = agy_sensitive_read_deny_rules(ws)
+    assert seen_strict and all(seen_strict), "Symlink resolution must use resolve(strict=True)"
+    assert f"read_file({root / 'loop_a'})" in rules
+    assert f"read_file({root / 'loop_b'})" in rules
+    assert f"read_file({root / 'self_loop'})" in rules
+    assert f"read_file({root / 'dangling'})" in rules
+
+
+def test_agy_sensitive_scanner_handles_fixture_overflow_and_warns_on_truncation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    # Case A: 210 .pem fixtures inside a subdir collapse to 1 rule so a deeper .env is covered
+    # with zero truncation warning.
+    ws_sub = tmp_path / "ws_sub"
+    fixtures = ws_sub / "a_fixtures"
+    fixtures.mkdir(parents=True)
+    (fixtures / "README.md").write_text("test certs\n", encoding="utf-8")
+    for i in range(210):
+        (fixtures / f"cert_{i:03d}.pem").write_text("PEM\n", encoding="utf-8")
+    deep_env_dir = ws_sub / "z_app" / "config"
+    deep_env_dir.mkdir(parents=True)
+    (deep_env_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    root_sub = ws_sub.resolve()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        rules_sub = agy_sensitive_read_deny_rules(ws_sub, max_rules=200)
+    assert f"read_file({root_sub / 'a_fixtures'})" in rules_sub
+    assert f"read_file({root_sub / 'z_app' / 'config' / '.env'})" in rules_sub
+    assert len(rules_sub) == 2
+    assert not caplog.records
+
+    # Case B: 210 .pem files directly in workspace root cannot collapse root itself, so .env
+    # still wins via higher priority and truncation logs a WARNING instead of failing silently.
+    ws_root = tmp_path / "ws_root"
+    ws_root.mkdir()
+    for i in range(210):
+        (ws_root / f"cert_{i:03d}.pem").write_text("PEM\n", encoding="utf-8")
+    nested = ws_root / "z_service"
+    nested.mkdir()
+    (nested / ".env").write_text("ROOT_SECRET=1\n", encoding="utf-8")
+
+    root_ws = ws_root.resolve()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        rules_root = agy_sensitive_read_deny_rules(ws_root, max_rules=200)
+    assert len(rules_root) == 200
+    assert f"read_file({root_ws / 'z_service' / '.env'})" in rules_root
+    assert any("max_rules=200" in rec.message for rec in caplog.records)
+
+
+def test_agy_sensitive_scanner_covers_pruned_and_build_directories(tmp_path: Path) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # Vendor/internal dirs are denied directly in O(1) without walking.
+    for dname, fname in ((".git", "config"), (".venv", ".env"), ("node_modules", "pkg.pem")):
+        d = ws / dname
+        d.mkdir()
+        (d / fname).write_text("secret\n", encoding="utf-8")
+
+    # Small build/ and dist/ dirs are scanned so secrets inside them are denied while normal
+    # build artifacts stay readable.
+    build_dir = ws / "build"
+    build_dir.mkdir()
+    (build_dir / ".env").write_text("BUILD_SECRET=1\n", encoding="utf-8")
+    (build_dir / "bundle.js").write_text("console.log(1)\n", encoding="utf-8")
+    dist_dir = ws / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "secrets.json").write_text("{}\n", encoding="utf-8")
+    (dist_dir / "index.html").write_text("<html/>\n", encoding="utf-8")
+
+    root = ws.resolve()
+    rules = agy_sensitive_read_deny_rules(ws)
+    assert f"read_file({root / '.git'})" in rules
+    assert f"read_file({root / '.venv'})" in rules
+    assert f"read_file({root / 'node_modules'})" in rules
+    assert f"read_file({root / 'build' / '.env'})" in rules
+    assert f"read_file({root / 'dist' / 'secrets.json'})" in rules
+    assert f"read_file({root / 'build'})" not in rules
+    assert f"read_file({root / 'build' / 'bundle.js'})" not in rules
+    assert f"read_file({root / 'dist'})" not in rules
+
+    # Oversized build/ dir (>250 entries) fails closed with a single directory deny rule.
+    big_ws = tmp_path / "big_ws"
+    big_build = big_ws / "build"
+    big_build.mkdir(parents=True)
+    (big_build / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    for i in range(260):
+        (big_build / f"chunk_{i:03d}.js").write_text("x\n", encoding="utf-8")
+    big_root = big_ws.resolve()
+    big_rules = agy_sensitive_read_deny_rules(big_ws)
+    assert f"read_file({big_root / 'build'})" in big_rules
+    assert not any(f"{big_root / 'build'}/" in r for r in big_rules)
+
+
+def test_agy_sensitive_scanner_priority_tiers_cycle_closure_dag_and_casefolding(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    # C1a: 210 __pycache__ dirs (priority 2) must never evict a deeper .env (priority 0).
+    ws_cache = tmp_path / "ws_cache"
+    for i in range(210):
+        (ws_cache / f"pkg_{i:03d}" / "__pycache__").mkdir(parents=True)
+    env_dir = ws_cache / "z_service" / "config"
+    env_dir.mkdir(parents=True)
+    (env_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    root_cache = ws_cache.resolve()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        cache_rules = agy_sensitive_read_deny_rules(ws_cache, max_rules=200)
+    assert len(cache_rules) == 200
+    assert f"read_file({root_cache / 'z_service' / 'config' / '.env'})" in cache_rules
+    assert any("max_rules=200" in rec.message for rec in caplog.records)
+
+    # C1b: 205 collapsed .pem-only dirs (priority 2) must never evict a deeper .env (priority 0).
+    ws_pem = tmp_path / "ws_pem"
+    for i in range(205):
+        d = ws_pem / f"a_{i:03d}"
+        d.mkdir(parents=True)
+        for j in range(11):
+            (d / f"c{j}.pem").write_text("PEM\n", encoding="utf-8")
+    env_pem = ws_pem / "z_service" / "config"
+    env_pem.mkdir(parents=True)
+    (env_pem / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    root_pem = ws_pem.resolve()
+    pem_rules = agy_sensitive_read_deny_rules(ws_pem, max_rules=200)
+    assert len(pem_rules) == 200
+    assert f"read_file({root_pem / 'z_service' / 'config' / '.env'})" in pem_rules
+
+    # C2: Real subdir closing a cycle reached via symlink must fail closed with a deny rule.
+    ws_cyc = tmp_path / "ws_cyc"
+    inner = ws_cyc / "sub" / "inner"
+    inner.mkdir(parents=True)
+    (inner / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (inner / "up").symlink_to(Path(".."))
+    (ws_cyc / "alias").symlink_to(inner)
+    root_cyc = ws_cyc.resolve()
+    cyc_rules = agy_sensitive_read_deny_rules(ws_cyc)
+    assert f"read_file({root_cyc / 'alias' / 'up' / 'inner'})" in cyc_rules
+
+    # C3: Oversized build/ or huge normal dir must fail closed without starving sibling .env.
+    ws_big = tmp_path / "ws_big"
+    huge_build = ws_big / "build"
+    huge_build.mkdir(parents=True)
+    for i in range(300):
+        (huge_build / f"b_{i:04d}.js").write_text("x\n", encoding="utf-8")
+    huge_dir = ws_big / "a_big"
+    huge_dir.mkdir()
+    (huge_dir / ".env").write_text("BIG_SECRET=1\n", encoding="utf-8")
+    for i in range(4_005):
+        (huge_dir / f"f_{i:04d}.txt").write_text("x\n", encoding="utf-8")
+    sib = ws_big / "z_app"
+    sib.mkdir()
+    (sib / ".env").write_text("SIB_SECRET=1\n", encoding="utf-8")
+    root_big = ws_big.resolve()
+    big_rules = agy_sensitive_read_deny_rules(ws_big)
+    assert f"read_file({root_big / 'build'})" in big_rules
+    assert f"read_file({root_big / 'a_big'})" in big_rules
+    assert f"read_file({root_big / 'z_app' / '.env'})" in big_rules
+
+    # I1: Symlink DAG explosion (16 dirs x 2 symlinks each = 2^15 paths) is capped fail-closed
+    # and never starves deeper .env files.
+    ws_dag = tmp_path / "ws_dag"
+    for i in range(16):
+        (ws_dag / f"d{i:02d}").mkdir(parents=True)
+    for i in range(15):
+        (ws_dag / f"d{i:02d}" / "l1").symlink_to(ws_dag / f"d{i + 1:02d}")
+        (ws_dag / f"d{i:02d}" / "l2").symlink_to(ws_dag / f"d{i + 1:02d}")
+    deep_dag = ws_dag / "z_service" / "a" / "b" / "c"
+    deep_dag.mkdir(parents=True)
+    (deep_dag / ".env").write_text("DAG_SECRET=1\n", encoding="utf-8")
+    root_dag = ws_dag.resolve()
+    dag_rules = agy_sensitive_read_deny_rules(ws_dag)
+    assert f"read_file({root_dag / 'z_service' / 'a' / 'b' / 'c' / '.env'})" in dag_rules
+
+    # I2: Pruned-dir symlinks (node_modules -> shared_deps) and case-variant dir names
+    # (NODE_MODULES, BUILD) are handled consistently.
+    ws_case = tmp_path / "ws_case"
+    shared_deps = ws_case / "shared_deps"
+    shared_deps.mkdir(parents=True)
+    (shared_deps / "dep.js").write_text("x\n", encoding="utf-8")
+    (ws_case / "node_modules").symlink_to(shared_deps)
+    upper_nm = ws_case / "sub" / "NODE_MODULES"
+    upper_nm.mkdir(parents=True)
+    (upper_nm / ".env").write_text("S=1\n", encoding="utf-8")
+    upper_build = ws_case / "BUILD"
+    upper_build.mkdir()
+    for i in range(260):
+        (upper_build / f"c_{i:03d}.js").write_text("x\n", encoding="utf-8")
+    root_case = ws_case.resolve()
+    case_rules = agy_sensitive_read_deny_rules(ws_case)
+    assert f"read_file({root_case / 'node_modules'})" in case_rules
+    assert f"read_file({root_case / 'sub' / 'NODE_MODULES'})" in case_rules
+    assert f"read_file({root_case / 'BUILD'})" in case_rules

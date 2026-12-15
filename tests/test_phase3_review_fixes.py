@@ -183,7 +183,16 @@ def test_checkpoint_refs_are_pruned_per_session(tmp_path):
             [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "ok"}]
         )
         sess._capture_checkpoint()
-    refs = _git("for-each-ref", "--format=%(refname)", "refs/atlas", cwd=repo).split()
+    assert _git("for-each-ref", "--format=%(refname)", "refs/atlas", cwd=repo).strip() == ""
+    shadow = sess.store.session_dir(sess.meta.session_id) / "shadow-git"
+    refs = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname)", "refs/atlas"],
+        cwd=repo,
+        env={**os.environ, "GIT_DIR": str(shadow)},
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
     assert len(refs) == 20
     assert len(sess.checkpoints.list_checkpoints()) == 20
 

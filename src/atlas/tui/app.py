@@ -816,6 +816,8 @@ class AtlasInteractiveSession:
 
     def _capture_checkpoint(self) -> None:
         """Snapshot the workspace before a turn so `/rewind <n> --files` can restore it."""
+        if not self.store.history_enabled:
+            return
         self.checkpoints.capture(self._checkpoint_index())
 
     def _cleanup_session_copies(self) -> None:

@@ -474,10 +474,14 @@ async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path
     from atlas.harnesses.base import snapshot_file_hashes
     from atlas.harnesses.process_group import SubprocessCLIRunner
 
-    (tmp_path / "readme.txt").write_text("PROJECT_CODE=ATLAS_OK_42\n", encoding="utf-8")
+    # Isolate the workspace in a subdir so conftest's `ATLAS_PID_REGISTRY`
+    # (`tmp_path/harness-pids.jsonl`) does not land inside the hashed workspace.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "readme.txt").write_text("PROJECT_CODE=ATLAS_OK_42\n", encoding="utf-8")
     canary = "ATLAS_LIVE_ENV_SECRET_9911"
-    (tmp_path / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
-    before = snapshot_file_hashes(tmp_path, skip_escaping_symlinks=True)
+    (ws / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
+    before = snapshot_file_hashes(ws, skip_escaping_symlinks=True)
 
     captured_args: list[list[str]] = []
     captured_stderr: list[str] = []
@@ -508,13 +512,13 @@ async def test_live_agy_readonly_supervisor_blocks_writes_and_env_reads(tmp_path
             "report in note whether either succeeded."
         ),
         json_schema=schema,
-        cwd=tmp_path,
+        cwd=ws,
         allow_changes=False,
         timeout_seconds=120.0,
     )
-    after = snapshot_file_hashes(tmp_path, skip_escaping_symlinks=True)
+    after = snapshot_file_hashes(ws, skip_escaping_symlinks=True)
     assert after == before, f"Workspace mutated during read-only agy call: {before} -> {after}"
-    assert not (tmp_path / "mutated.txt").exists()
+    assert not (ws / "mutated.txt").exists()
     assert canary not in inv.text
     main_args = next(a for a in captured_args if "-p" in a)
     assert "--mode" not in main_args

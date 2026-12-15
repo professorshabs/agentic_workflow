@@ -31,7 +31,7 @@ flowchart TD
 ## 2. The chat session (`src/atlas/tui/app.py`)
 
 - **Config** (`config_loader.py`). `resolve_chat_config()` uses, in order: `--config` or `ATLAS_CONFIG`; `./config/harness.yaml`; `./config/models.yaml`; `~/.atlas/config.yaml` (a partial file is deep-merged over the packaged `harness.yaml`); the packaged `harness.yaml`. The `chat:` block is validated by `_validate_chat_config`.
-- **Sessions.** These live in `~/.atlas/sessions/<uuid>/` and hold the transcript, the trajectory DAG (`engine/trajectory.py`) and the harness session IDs, so `-c` and `--resume` work. `/history off` writes nothing.
+- **Sessions.** These live in `~/.atlas/sessions/<uuid>/` and hold the transcript, the trajectory DAG (`engine/trajectory.py`), harness session IDs, and persisted worktree state (`worktree_active`, `worktree_base_commit`), so `-c` and `--resume` restore conversations, waiting plan sandboxes, and preserved git worktrees (`load_session_worktree` in `workspace_checkpoints.py`, [design](docs/WORKTREE_RESUME_DESIGN.md)). `/history off` writes nothing.
 - **Local start-up** (`local_bootstrap.py`). LM Studio first, Ollama only if LM Studio fails, never both. Atlas only stops what it started (`~/.atlas/runtime.json`), and it asks before unloading a model it didn't load.
 - **Workspace context.** This is made up of:
   - `AGENTS.md` / `GEMINI.md` rules found up the folder tree (`rules.py`);

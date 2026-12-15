@@ -69,6 +69,9 @@ class SessionMetadata(StrictModel):
     leaf_event_id: str | None = None
     # True when `/rewind` moved back before turn 1 so reloading stays empty.
     head_is_empty: bool = False
+    # Opt-in git worktree state so `atlas -c` / `--resume` can reattach preserved worktrees.
+    worktree_active: bool = False
+    worktree_base_commit: str | None = None
 
 
 def _ensure_dir_0700(path: Path) -> None:

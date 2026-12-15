@@ -29,6 +29,7 @@ However, when the user restarts with `atlas -c` or `atlas --resume <id>`:
 - Changing where checkpoints live (`refs/atlas/` vs shadow repo under `~/.atlas` — separate `ROADMAP.md` L45 item).
 - Supporting worktrees started from a non-root subdirectory of a git repo (out of scope for this change; existing `create_session_worktree` requires repo root).
 - Re-creating a worktree after the user explicitly exited clean or ran `/worktree off`.
+- In-session `/resume` switching (today worktree reattachment runs on CLI start-up via `atlas -c` / `atlas --resume`; in-session `/resume` reattachment is a separate follow-up).
 
 ---
 
@@ -59,14 +60,18 @@ class WorktreeLoadResult:
 5. Return `status="attached", worktree_dir=worktree_dir.resolve(), base_commit=base_commit, owner_repo=owner`.
 
 ### 3.2 Persisted state in `src/atlas/tui/session.py`
-Add two optional fields to `SessionMetadata` (backward-compatible defaults so old `session.json` files load untouched):
+Add three optional fields to `SessionMetadata` (backward-compatible defaults so old `session.json` files load untouched):
 - `worktree_active: bool = False`
 - `worktree_base_commit: str | None = None`
+- `worktree_owner_session_id: str | None = None` (set when `/clear` carries an active worktree over to a new session so `apply_worktree()`, `disable_worktree()`, and `atlas -c` all target the owning `<owner_id>/worktree` directory and `refs/atlas/sessions/<owner_id>/base` ref)
 
 Update & save (`self.store.save_metadata(self.meta)`) on every lifecycle transition in `AtlasInteractiveSession`:
-- `enable_worktree()` / `_attach_worktree(...)` → `worktree_active = True`, `worktree_base_commit = base_commit`
-- `apply_worktree()` (when `advance_session_worktree_base` returns `new_base`) → `worktree_base_commit = new_base`
-- `disable_worktree()` → `worktree_active = False`, `worktree_base_commit = None`
+- `enable_worktree()` / `_attach_worktree(...)` → `worktree_active = True`, `worktree_base_commit = base_commit`, `worktree_owner_session_id = effective_owner`
+- `/clear` → creates the new session anchored to `self._real_workspace` (not the worktree path), transfers worktree ownership (`worktree_owner_session_id`) to the new session, and clears `worktree_active` on the previous session
+- `apply_worktree()` (when `advance_session_worktree_base` returns `new_base`) → updates `refs/atlas/sessions/<owner_id>/base` and `worktree_base_commit = new_base`
+- `disable_worktree()` → `worktree_active = False`, `worktree_base_commit = None`, `worktree_owner_session_id = None`
+
+When `load_session_worktree(...)` cannot resolve either the base ref or `expected_base_commit` and falls back to worktree `HEAD`, it sets `used_head_fallback=True` so startup renders a yellow warning notice explaining that commits made inside the worktree won't appear in `/worktree diff`.
 
 ### 3.3 Startup & reattach flow in `src/atlas/tui/app.py`
 Extract `_attach_worktree(wt_path: Path, base_commit: str)` to share state wiring (`_worktree_dir`, `_worktree_base_commit`, `workspace`, `checkpoints`, metadata persistence) between `enable_worktree()` and resume reattachment.

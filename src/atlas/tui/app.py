@@ -314,11 +314,12 @@ class AtlasInteractiveSession:
         if isinstance(start_theme, str) and start_theme.strip():
             with contextlib.suppress(ValueError):
                 self.renderer.apply_theme(start_theme)
-        wt_target = self.store.session_dir(self.meta.session_id) / "worktree"
+        wt_owner_id = self._worktree_owner_id()
+        wt_target = self._worktree_target_dir()
         existing_wt = load_session_worktree(
             self._real_workspace,
             wt_target,
-            session_id=self.meta.session_id,
+            session_id=wt_owner_id,
             expected_base_commit=self.meta.worktree_base_commit,
         )
         if (
@@ -326,13 +327,23 @@ class AtlasInteractiveSession:
             and existing_wt.worktree_dir is not None
             and existing_wt.base_commit is not None
         ):
-            wt = self._attach_worktree(existing_wt.worktree_dir, existing_wt.base_commit)
+            wt = self._attach_worktree(
+                existing_wt.worktree_dir,
+                existing_wt.base_commit,
+                owner_session_id=self.meta.worktree_owner_session_id,
+            )
             dirty = "with uncommitted changes" if self.worktree_diff().strip() else "clean"
             self.renderer.render_notice(
                 f"Reattached session worktree ({wt}, {dirty}). `/worktree diff` shows "
                 "changes, `/worktree apply` applies them, `/worktree off` discards it.",
                 style="cyan",
             )
+            if existing_wt.used_head_fallback:
+                self.renderer.render_notice(
+                    "Recorded worktree base commit was missing; fell back to worktree HEAD "
+                    "(commits made inside the worktree won't appear in `/worktree diff`).",
+                    style="yellow",
+                )
         elif existing_wt.status == "wrong_repo":
             self.renderer.render_notice(
                 f"Session worktree at {wt_target} belongs to {existing_wt.owner_repo}; "
@@ -340,9 +351,14 @@ class AtlasInteractiveSession:
                 style="yellow",
             )
         elif existing_wt.status == "broken":
-            if self.meta.worktree_active or self.meta.worktree_base_commit is not None:
+            if (
+                self.meta.worktree_active
+                or self.meta.worktree_base_commit is not None
+                or self.meta.worktree_owner_session_id is not None
+            ):
                 self.meta.worktree_active = False
                 self.meta.worktree_base_commit = None
+                self.meta.worktree_owner_session_id = None
                 self.store.save_metadata(self.meta)
             self.renderer.render_notice(
                 f"Preserved session worktree at {wt_target} could not be reattached "
@@ -353,6 +369,7 @@ class AtlasInteractiveSession:
             if self.meta.worktree_active and not use_worktree:
                 self.meta.worktree_active = False
                 self.meta.worktree_base_commit = None
+                self.meta.worktree_owner_session_id = None
                 self.store.save_metadata(self.meta)
                 self.renderer.render_notice(
                     f"Previous session worktree is no longer on disk; using {self.workspace}.",
@@ -391,7 +408,20 @@ class AtlasInteractiveSession:
 
     # -- Opt-in chat git worktree helpers ------------------------------------------------
 
-    def _attach_worktree(self, wt_path: Path, base_commit: str) -> Path:
+    def _worktree_owner_id(self) -> str:
+        """Session ID whose `<id>/worktree` directory and base ref back the active worktree."""
+        return self.meta.worktree_owner_session_id or self.meta.session_id
+
+    def _worktree_target_dir(self) -> Path:
+        return self.store.session_dir(self._worktree_owner_id()) / "worktree"
+
+    def _attach_worktree(
+        self,
+        wt_path: Path,
+        base_commit: str,
+        *,
+        owner_session_id: str | None = None,
+    ) -> Path:
         """Bind session state, checkpoints, and persisted metadata to an active worktree."""
         self._worktree_dir = wt_path
         self._worktree_base_commit = base_commit
@@ -401,12 +431,19 @@ class AtlasInteractiveSession:
             session_id=self.meta.session_id,
             session_dir=self.store.session_dir(self.meta.session_id),
         )
+        effective_owner = (
+            owner_session_id
+            if owner_session_id and owner_session_id != self.meta.session_id
+            else None
+        )
         if (
             not self.meta.worktree_active
             or self.meta.worktree_base_commit != base_commit
+            or self.meta.worktree_owner_session_id != effective_owner
         ):
             self.meta.worktree_active = True
             self.meta.worktree_base_commit = base_commit
+            self.meta.worktree_owner_session_id = effective_owner
             self.store.save_metadata(self.meta)
         return wt_path
 
@@ -414,11 +451,12 @@ class AtlasInteractiveSession:
         """Create (or reattach) and switch the session into an isolated git worktree."""
         if self._worktree_dir is not None and self._worktree_dir.is_dir():
             return self._worktree_dir
-        wt_target = self.store.session_dir(self.meta.session_id) / "worktree"
+        wt_owner_id = self._worktree_owner_id()
+        wt_target = self._worktree_target_dir()
         existing = load_session_worktree(
             self._real_workspace,
             wt_target,
-            session_id=self.meta.session_id,
+            session_id=wt_owner_id,
             expected_base_commit=self.meta.worktree_base_commit,
         )
         if (
@@ -426,7 +464,11 @@ class AtlasInteractiveSession:
             and existing.worktree_dir is not None
             and existing.base_commit is not None
         ):
-            return self._attach_worktree(existing.worktree_dir, existing.base_commit)
+            return self._attach_worktree(
+                existing.worktree_dir,
+                existing.base_commit,
+                owner_session_id=self.meta.worktree_owner_session_id,
+            )
         if existing.status in ("wrong_repo", "broken"):
             raise RuntimeError(
                 existing.reason or f"Existing worktree at {wt_target} cannot be attached"
@@ -434,9 +476,13 @@ class AtlasInteractiveSession:
         wt_path, base_commit = create_session_worktree(
             self._real_workspace,
             wt_target,
-            session_id=self.meta.session_id,
+            session_id=wt_owner_id,
         )
-        return self._attach_worktree(wt_path, base_commit)
+        return self._attach_worktree(
+            wt_path,
+            base_commit,
+            owner_session_id=self.meta.worktree_owner_session_id,
+        )
 
     def worktree_diff(self) -> str:
         """Return unified diff of changes inside the active worktree against its base."""
@@ -456,7 +502,7 @@ class AtlasInteractiveSession:
         if ok:
             new_base = advance_session_worktree_base(
                 self._worktree_dir,
-                self.meta.session_id,
+                self._worktree_owner_id(),
                 parent_commit=self._worktree_base_commit,
             )
             if new_base:
@@ -468,6 +514,7 @@ class AtlasInteractiveSession:
     def disable_worktree(self, *, remove: bool = True) -> None:
         """Switch session back to `_real_workspace` and optionally remove the worktree."""
         wt = self._worktree_dir
+        owner_id = self._worktree_owner_id()
         self._worktree_dir = None
         self._worktree_base_commit = None
         self.workspace = self._real_workspace
@@ -476,12 +523,17 @@ class AtlasInteractiveSession:
             session_id=self.meta.session_id,
             session_dir=self.store.session_dir(self.meta.session_id),
         )
-        if self.meta.worktree_active or self.meta.worktree_base_commit is not None:
+        if (
+            self.meta.worktree_active
+            or self.meta.worktree_base_commit is not None
+            or self.meta.worktree_owner_session_id is not None
+        ):
             self.meta.worktree_active = False
             self.meta.worktree_base_commit = None
+            self.meta.worktree_owner_session_id = None
             self.store.save_metadata(self.meta)
         if remove and wt is not None:
-            remove_session_worktree(self._real_workspace, wt, session_id=self.meta.session_id)
+            remove_session_worktree(self._real_workspace, wt, session_id=owner_id)
 
     def folder_trusted(self) -> bool:
         return self.trust.is_trusted(self._real_workspace)
@@ -2340,17 +2392,37 @@ class AtlasInteractiveSession:
             self._flush_chat_ledger()
             self.history.clear()
             self.pending_knowledge_context.clear()
+            old_meta = self.meta
+            carried_wt = self._worktree_dir
+            carried_base = self._worktree_base_commit
+            carried_owner = self._worktree_owner_id() if carried_wt is not None else None
+            if carried_wt is not None and (
+                old_meta.worktree_active
+                or old_meta.worktree_base_commit is not None
+                or old_meta.worktree_owner_session_id is not None
+            ):
+                old_meta.worktree_active = False
+                old_meta.worktree_base_commit = None
+                old_meta.worktree_owner_session_id = None
+                self.store.save_metadata(old_meta)
             self.meta = self.store.create_session(
-                cwd=self.workspace,
-                driver=self.meta.driver,
-                permissions=self.meta.permissions,
+                cwd=self._real_workspace,
+                driver=old_meta.driver,
+                permissions=old_meta.permissions,
                 config_path=str(self.router.path),
             )
-            self.checkpoints = WorkspaceCheckpointStore(
-                workspace=self.workspace,
-                session_id=self.meta.session_id,
-                session_dir=self.store.session_dir(self.meta.session_id),
-            )
+            if carried_wt is not None and carried_base is not None:
+                self._attach_worktree(
+                    carried_wt,
+                    carried_base,
+                    owner_session_id=carried_owner,
+                )
+            else:
+                self.checkpoints = WorkspaceCheckpointStore(
+                    workspace=self.workspace,
+                    session_id=self.meta.session_id,
+                    session_dir=self.store.session_dir(self.meta.session_id),
+                )
             self.renderer.render_notice(f"Started new session {self.meta.session_id}", style="cyan")
             self.renderer.render_resume_hint(self.meta.session_id)
             return "continue"

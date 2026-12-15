@@ -72,6 +72,9 @@ class SessionMetadata(StrictModel):
     # Opt-in git worktree state so `atlas -c` / `--resume` can reattach preserved worktrees.
     worktree_active: bool = False
     worktree_base_commit: str | None = None
+    # Owning session whose `<session_id>/worktree` directory & base ref are in use (carried
+    # across `/clear` while a worktree stays active).
+    worktree_owner_session_id: str | None = None
 
 
 def _ensure_dir_0700(path: Path) -> None:

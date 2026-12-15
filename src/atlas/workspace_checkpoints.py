@@ -467,6 +467,7 @@ class WorktreeLoadResult:
     worktree_dir: Path | None = None
     base_commit: str | None = None
     owner_repo: Path | None = None
+    used_head_fallback: bool = False
     reason: str = ""
 
 
@@ -518,16 +519,19 @@ def load_session_worktree(
             owner_repo=owner_resolved,
             reason="could not resolve HEAD in preserved worktree",
         )
+    used_head_fallback = False
     base_commit = _rev_parse(worktree_dir, _session_base_ref(session_id))
     if not base_commit and expected_base_commit:
         base_commit = _rev_parse(worktree_dir, f"{expected_base_commit}^{{commit}}")
     if not base_commit:
         base_commit = head
+        used_head_fallback = True
     return WorktreeLoadResult(
         status="attached",
         worktree_dir=worktree_dir.resolve(),
         base_commit=base_commit,
         owner_repo=owner_resolved,
+        used_head_fallback=used_head_fallback,
     )
 
 

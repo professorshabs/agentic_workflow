@@ -343,3 +343,86 @@ def test_headless_continue_last_reattaches_worktree_and_preserves_changes(
     assert (wt / "from_headless.txt").read_text(encoding="utf-8") == "ok\n"
     assert not (repo / "from_headless.txt").exists()
     assert wt.is_dir()
+
+
+async def test_clear_carries_worktree_over_and_preserves_resume_after_apply(
+    tmp_path: Path,
+) -> None:
+    """Review sequence: --worktree -> edit -> /clear -> apply -> edit -> exit -> atlas -c."""
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(_CFG, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    orig_id = meta.session_id
+
+    sess1, _ = _make_session(repo, store, meta, cfg, use_worktree=True)
+    wt = sess1.worktree_dir
+    assert wt is not None
+    (wt / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    # /clear starts a new session anchored to `repo` (not `wt`) and carries the worktree over.
+    assert await sess1.handle_slash("clear", [], "") == "continue"
+    cleared_id = sess1.meta.session_id
+    assert cleared_id != orig_id
+    assert sess1.meta.cwd == str(repo.resolve())
+    assert sess1.meta.worktree_active is True
+    assert sess1.meta.worktree_owner_session_id == orig_id
+
+    # A second /clear preserves the original owner session ID.
+    assert await sess1.handle_slash("clear", [], "") == "continue"
+    latest_id = sess1.meta.session_id
+    assert latest_id != cleared_id
+    assert sess1.meta.worktree_owner_session_id == orig_id
+
+    # /worktree apply updates the repo to VALUE = 2 and advances the owner's base ref.
+    ok, msg = sess1.apply_worktree()
+    assert ok, msg
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # Make another edit and exit: worktree is preserved.
+    (wt / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    sess1._cleanup_worktree_on_exit()
+    assert wt.is_dir()
+
+    # `atlas -c` (latest session for `repo`) finds the latest session, not the pre-/clear one.
+    listed = store.list_sessions(cwd=repo)
+    assert listed and listed[0].session_id == latest_id
+    reloaded, _ = store.load_session(latest_id)
+    sess2, buf2 = _make_session(repo, store, reloaded, cfg, use_worktree=False)
+    assert sess2.worktree_dir == wt
+    assert "Reattached session worktree" in buf2.getvalue()
+
+    # Diff must contain ONLY VALUE = 2 -> VALUE = 3 (not the already-applied 1 -> 2 change).
+    diff = sess2.worktree_diff()
+    assert "-VALUE = 2" in diff
+    assert "+VALUE = 3" in diff
+    assert "-VALUE = 1" not in diff
+
+    # Applying succeeds cleanly without conflict.
+    ok2, msg2 = sess2.apply_worktree()
+    assert ok2, msg2
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 3\n"
+
+
+def test_missing_base_ref_falls_back_to_head_with_warning_notice(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(_CFG, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+
+    wt_target = store.session_dir(meta.session_id) / "worktree"
+    wt, _base = create_session_worktree(repo, wt_target, session_id=meta.session_id)
+    # Delete the recorded base ref and leave metadata without a base commit.
+    _git("update-ref", "-d", f"refs/atlas/sessions/{meta.session_id}/base", cwd=repo)
+
+    res = load_session_worktree(repo, wt, session_id=meta.session_id, expected_base_commit=None)
+    assert res.status == "attached"
+    assert res.used_head_fallback is True
+
+    reloaded, _ = store.load_session(meta.session_id)
+    sess, buf = _make_session(repo, store, reloaded, cfg, use_worktree=False)
+    assert sess.worktree_dir == wt
+    out = buf.getvalue().lower()
+    assert "fell back to worktree head" in out or "base commit was missing" in out

@@ -1196,8 +1196,23 @@ class HarnessChatDriver:
                         )
                         if in_folder:
                             extra_denies: list[str] = []
+                            warn_cb = (
+                                (
+                                    lambda msg: on_event(
+                                        {"type": "notice", "message": msg, "style": "yellow"}
+                                    )
+                                )
+                                if on_event is not None
+                                else None
+                            )
                             for folder in (resolved_ws, *added):
-                                extra_denies.extend(agy_sensitive_read_deny_rules(folder))
+                                extra_denies.extend(
+                                    agy_sensitive_read_deny_rules(
+                                        folder,
+                                        deny_vendor_dirs=False,
+                                        on_warning=warn_cb,
+                                    )
+                                )
                             if extra_denies:
                                 base_cfg = effective_agy_settings or {}
                                 perms = dict(base_cfg.get("permissions") or {})

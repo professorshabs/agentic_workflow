@@ -2903,6 +2903,11 @@ class AtlasInteractiveSession:
                     style="yellow",
                 )
                 return
+            if etype == "notice":
+                msg = str(ev.get("message") or "").strip()
+                if msg:
+                    _notify_during_stream(msg, style=str(ev.get("style") or "yellow"))
+                return
             if etype in ("tool_use", "subagent"):
                 if streamer is not None:
                     streamer.break_block()

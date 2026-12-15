@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import shlex
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -692,10 +692,10 @@ AGY_READ_ONLY_COMMANDS: tuple[str, ...] = (
 HARNESS_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
 
 
-# Vendor/internal directories that never need `read_file` access and can be huge or contain
-# credentials (`.git/config`, `.venv/.env`, `node_modules/.../.env`): denied as one directory
-# rule in O(1) without walking. Split into vendor dirs (priority 1) and bytecode/linter caches
-# (priority 2) so hundreds of `__pycache__` dirs can never evict `.env` / credential rules.
+# Vendor/internal directories that may contain credentials (`.git/config`, `.venv/.env`,
+# `node_modules/.../.env`): denied in O(1) at priority 1 for read-only supervisors
+# (`deny_vendor_dirs=True`), and skipped without blocking dependency reads in trusted-folder
+# chat (`deny_vendor_dirs=False`).
 _AGY_VENDOR_DENY_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -706,7 +706,9 @@ _AGY_VENDOR_DENY_DIRS: frozenset[str] = frozenset(
         ".nox",
     }
 )
-_AGY_CACHE_DENY_DIRS: frozenset[str] = frozenset(
+# Bytecode/linter caches hold no secrets: always skipped without emitting deny rules so they
+# can never crowd out real secrets or private keys.
+_AGY_CACHE_SKIP_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
         ".mypy_cache",
@@ -714,60 +716,48 @@ _AGY_CACHE_DENY_DIRS: frozenset[str] = frozenset(
         ".ruff_cache",
     }
 )
-_AGY_DENY_PRUNED_DIRS: frozenset[str] = _AGY_VENDOR_DENY_DIRS | _AGY_CACHE_DENY_DIRS
 # Build output directories are scanned with a per-subtree entry cap so small build outputs stay
 # readable while `build/.env` / `dist/secrets.json` are denied, and oversized build trees fail
 # closed with a single directory deny rule instead of stalling the scan.
-_AGY_BOUNDED_SCAN_DIRS: frozenset[str] = frozenset({"build", "dist"})
+_AGY_BOUNDED_SCAN_DIRS: frozenset[str] = frozenset({"build", "dist", "target", ".next"})
 _AGY_BUILD_DIR_MAX_ENTRIES = 250
 _AGY_SINGLE_DIR_MAX_ENTRIES = 4_000
 _AGY_DIR_COLLAPSE_THRESHOLD = 10
-_AGY_MAX_WALK_ENTRIES = 20_000
 _AGY_MAX_SYMLINK_EXPANSIONS_PER_DIR = 2
 _AGY_MAX_TOTAL_SYMLINK_DIR_EXPANSIONS = 32
+# Only public certificate formats are lower-priority; private-key formats (`.pem`, `.p12`,
+# `.pfx`, `.jks`, `.keystore`, `.key`) stay at top priority alongside `.env*` and credentials.
 _AGY_LOWER_PRIORITY_SUFFIXES: tuple[str, ...] = (
     ".cer",
     ".crt",
     ".der",
-    ".jks",
-    ".keystore",
-    ".p12",
-    ".pfx",
-    ".pem",
 )
 
 
 def _sensitive_rule_priority(path: Path) -> int:
     """Lower number = higher priority when trimming to `max_rules`.
 
-    Tier 0: high-value secrets (`.env*`, credentials, keys, `.tfstate`, `.token`), sensitive
-    dirs, fail-closed symlinks/dirs. Tier 1: credential-bearing vendor dirs (`.git`, `.venv`,
-    `node_modules`). Tier 2: bulk cert extensions (`*.pem`, `*.crt`, ...) and cache dirs.
+    Tier 0: high-value secrets (`.env*`, credentials, private keys `.pem`/`.p12`/`.pfx`/`.jks`/
+    `.keystore`/`.key`, `.tfstate`, `.token`), sensitive dirs, fail-closed symlinks/dirs.
+    Tier 1: credential-bearing vendor dirs (`.git`, `.venv`, `node_modules`) when enabled.
+    Tier 2: public cert extensions (`.crt`, `.cer`, `.der`) and cert-only collapsed leaf dirs.
     """
     return 2 if path.name.lower().endswith(_AGY_LOWER_PRIORITY_SUFFIXES) else 0
 
 
-def _pruned_dir_priority(name_cf: str) -> int | None:
-    """Return deny priority for a casefolded pruned dir name, or `None` if not pruned."""
-    if name_cf in _AGY_VENDOR_DENY_DIRS:
-        return 1
-    if name_cf in _AGY_CACHE_DENY_DIRS:
-        return 2
-    return None
-
-
 def _read_dir_entries(
-    real_dir: Path, *, max_entries: int
+    real_dir: Path, *, max_entries: int | None
 ) -> tuple[list[os.DirEntry[str]], bool]:
     """Stream up to `max_entries` entries from `real_dir` via a closed `os.scandir` context.
 
-    Returns `(sorted_entries, exceeded)` without materializing huge directories in memory.
+    When `max_entries` is `None`, reads all entries in `real_dir`. Returns
+    `(sorted_entries, exceeded)` without materializing oversized subdirectories in memory.
     """
     entries: list[os.DirEntry[str]] = []
     exceeded = False
     with os.scandir(real_dir) as it:
         for entry in it:
-            if len(entries) >= max_entries:
+            if max_entries is not None and len(entries) >= max_entries:
                 exceeded = True
                 break
             entries.append(entry)
@@ -789,18 +779,23 @@ def _is_sensitive_external_target(resolved: Path) -> bool:
     return is_sensitive_relative_path("/".join(parts))
 
 
-def _symlink_target_status(cand: Path, root: Path) -> tuple[bool, Path | None]:
-    """Return `(deny_cand, dir_target_to_scan)` for a symlink `cand` under `root`.
+def _symlink_target_status(
+    cand: Path, root: Path, *, deny_vendor_dirs: bool = False
+) -> tuple[int | None, Path | None]:
+    """Return `(deny_priority, dir_target_to_scan)` for a symlink `cand` under `root`.
 
     Uses `resolve(strict=True)` so symlink loops (`OSError(ELOOP)`) and broken symlinks fail
-    closed across Python 3.11–3.14+. Any symlink pointing to a directory outside `root` (e.g.
-    `link -> /` or `link -> /usr`) or into a pruned vendor/internal directory is denied directly
-    with a single rule instead of being traversed.
+    closed at priority `0` across Python 3.11–3.14+. Any symlink pointing to a directory outside
+    `root` (e.g. `link -> /` or `link -> /usr`) or to a sensitive target returns priority `0`
+    (or `2` for in-workspace public cert files `.crt`/`.cer`/`.der`). Symlinks into cache dirs
+    are skipped (`None, None`); symlinks into vendor dirs return priority `1` when
+    `deny_vendor_dirs=True` (so vendor shims never evict priority-0 secrets) and `(None, None)`
+    when `deny_vendor_dirs=False`.
     """
     try:
         resolved = cand.resolve(strict=True)
     except (OSError, RuntimeError):
-        return True, None
+        return 0, None
     rel_path: Path | None = None
     target_rel = ""
     in_workspace = False
@@ -815,44 +810,55 @@ def _symlink_target_status(cand: Path, root: Path) -> tuple[bool, Path | None]:
     try:
         target_is_dir = resolved.is_dir()
     except OSError:
-        return True, None
+        return 0, None
 
     if not in_workspace:
         if target_is_dir or _is_sensitive_external_target(resolved):
-            return True, None
-        return False, None
+            return 0, None
+        return None, None
 
     if target_rel and is_sensitive_relative_path(target_rel):
-        return True, None
-    if rel_path is not None and any(
-        part.casefold() in _AGY_DENY_PRUNED_DIRS for part in rel_path.parts
-    ):
-        return True, None
+        prio = 0 if target_is_dir else _sensitive_rule_priority(resolved)
+        return prio, None
+    if rel_path is not None:
+        parts_cf = [part.casefold() for part in rel_path.parts]
+        if any(part in _AGY_CACHE_SKIP_DIRS for part in parts_cf):
+            return None, None
+        if any(part in _AGY_VENDOR_DENY_DIRS for part in parts_cf):
+            return (1, None) if deny_vendor_dirs else (None, None)
     if target_is_dir:
-        return False, resolved
-    return False, None
+        return None, resolved
+    return None, None
 
 
 def agy_sensitive_read_deny_rules(
     workspace: Path | None,
     *,
     max_rules: int = 200,
+    deny_vendor_dirs: bool = False,
+    on_warning: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Return concrete `read_file(<abs_path>)` deny rules for sensitive files/dirs in `workspace`.
 
     Antigravity CLI `permissions.deny` rules match exact file/directory paths recursively rather
     than shell filename globs (`**/.env`, `*.pem`). Uses a breadth-first scan that:
-    - Denies vendor/internal directories (`.git`, `.venv`, `node_modules`, caches) with one rule
-      each in O(1) without walking them (case-insensitively, including symlinks named after
-      them), at lower priority than direct secrets so caches never evict `.env` rules;
-    - Scans `build/` and `dist/` with a streaming per-subtree entry cap, collapsing oversized
-      trees fail-closed to one directory deny rule without exhausting the global walk budget;
-    - Blocks escaping directory symlinks, ancestor/cycle-closing dirs, excess symlink DAG
+    - Skips bytecode/linter caches (`__pycache__`, `.mypy_cache`, `.pytest_cache`,
+      `.ruff_cache`) without emitting deny rules so they never crowd out secrets or keys;
+    - Handles vendor/internal dirs (`.git`, `.venv`, `venv`, `node_modules`, `.tox`, `.nox`)
+      case-insensitively without walking: denies them at priority 1 when `deny_vendor_dirs=True`
+      (read-only supervisors) and skips them when `deny_vendor_dirs=False` (trusted chat);
+    - Scans `build/` and `dist/` with a streaming per-subtree cap (250 entries), collapsing
+      oversized build trees fail-closed to one directory deny rule;
+    - Bounds any single non-root directory at 4,000 entries (fail-closed collapse) with no
+      global entry cutoff, so medium/large repos scan completely without leaving deeper `.env`
+      files readable;
+    - Blocks escaping directory symlinks, symmetric cycle-closing dirs, excess symlink DAG
       expansions, symlink loops (Python 3.11–3.14+ via `resolve(strict=True)`), and broken
       symlinks with one rule each without walking outside `workspace`;
-    - Collapses dense sensitive-file subdirectories (e.g., 200+ `.pem` fixtures) into one
-      directory rule, prioritizes high-value secrets (`.env*`, credentials, keys) ahead of vendor
-      dirs, caches, and bulk cert extensions, and logs a warning whenever limits truncate output.
+    - Collapses dense sensitive-file subdirectories into one rule, keeps `.env*` and private-key
+      formats (`.pem`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.key`) at top priority over vendor
+      dirs and public certs (`.crt`, `.cer`, `.der`), and reports any dropped paths via
+      `on_warning` (or `logger.warning`).
     """
     if workspace is None or max_rules <= 0:
         return []
@@ -886,8 +892,6 @@ def agy_sensitive_read_deny_rules(
     collapsed_bounded: set[Path] = set()
     symlink_dir_expansions: dict[Path, int] = {}
     total_symlink_dir_expansions = 0
-    walked_entries = 0
-    walk_truncated = False
 
     # Queue entries: (logical_dir_under_root, real_dir_on_disk, ancestor_real_dirs, bounded_root)
     queue: collections.deque[tuple[Path, Path, frozenset[Path], Path | None]] = collections.deque(
@@ -898,13 +902,13 @@ def agy_sensitive_read_deny_rules(
         if bounded_root is not None and bounded_root in collapsed_bounded:
             continue
 
-        remaining_walk = max(0, _AGY_MAX_WALK_ENTRIES - walked_entries)
+        read_cap: int | None
         if bounded_root is not None:
             read_cap = max(0, _AGY_BUILD_DIR_MAX_ENTRIES - bounded_counts.get(bounded_root, 0))
         elif logical_dir != root:
-            read_cap = min(remaining_walk, _AGY_SINGLE_DIR_MAX_ENTRIES)
+            read_cap = _AGY_SINGLE_DIR_MAX_ENTRIES
         else:
-            read_cap = remaining_walk
+            read_cap = None
 
         try:
             entries, exceeded = _read_dir_entries(real_dir, max_entries=read_cap)
@@ -919,17 +923,9 @@ def agy_sensitive_read_deny_rules(
                 _collapse_subtree(bounded_root, priority=0)
                 continue
             bounded_counts[bounded_root] = bounded_counts.get(bounded_root, 0) + len(entries)
-            walked_entries += len(entries)
-        elif exceeded:
-            walk_truncated = True
-            if logical_dir != root:
-                _collapse_subtree(logical_dir, priority=0)
-                if remaining_walk <= _AGY_SINGLE_DIR_MAX_ENTRIES:
-                    break
-                continue
-            walked_entries += len(entries)
-        else:
-            walked_entries += len(entries)
+        elif exceeded and logical_dir != root:
+            _collapse_subtree(logical_dir, priority=0)
+            continue
 
         dir_denies: list[tuple[int, Path]] = []
         direct_sensitive: list[tuple[int, Path]] = []
@@ -948,9 +944,11 @@ def agy_sensitive_read_deny_rules(
                 continue
 
             if not is_link and is_dir:
-                pruned_prio = _pruned_dir_priority(name_cf)
-                if pruned_prio is not None:
-                    dir_denies.append((pruned_prio, cand))
+                if name_cf in _AGY_CACHE_SKIP_DIRS:
+                    continue
+                if name_cf in _AGY_VENDOR_DENY_DIRS:
+                    if deny_vendor_dirs:
+                        dir_denies.append((1, cand))
                     continue
                 if is_sensitive_relative_path(rel):
                     dir_denies.append((0, cand))
@@ -969,16 +967,22 @@ def agy_sensitive_read_deny_rules(
                 continue
 
             if is_link:
-                pruned_prio = _pruned_dir_priority(name_cf)
-                if pruned_prio is not None:
-                    dir_denies.append((pruned_prio, cand))
-                    continue
+                # Inspect the target first so vendor-named or public-cert-named symlinks
+                # pointing to `/` or `.env` cannot be downgraded below priority 0.
+                target_deny_prio, dir_target = _symlink_target_status(
+                    cand, root, deny_vendor_dirs=deny_vendor_dirs
+                )
+                own_prio: int | None = None
                 if is_sensitive_relative_path(rel):
-                    direct_sensitive.append((_sensitive_rule_priority(cand), cand))
-                    continue
-                deny_link, dir_target = _symlink_target_status(cand, root)
-                if deny_link or (dir_target is not None and dir_target in ancestors):
-                    direct_sensitive.append((0, cand))
+                    own_prio = _sensitive_rule_priority(cand)
+                elif deny_vendor_dirs and name_cf in _AGY_VENDOR_DENY_DIRS:
+                    own_prio = 1
+                cycle_prio = 0 if (dir_target is not None and dir_target in ancestors) else None
+                deny_prios = [
+                    p for p in (own_prio, target_deny_prio, cycle_prio) if p is not None
+                ]
+                if deny_prios:
+                    direct_sensitive.append((min(deny_prios), cand))
                 elif dir_target is not None:
                     seen_expansions = symlink_dir_expansions.get(dir_target, 0)
                     if (
@@ -1021,31 +1025,45 @@ def agy_sensitive_read_deny_rules(
             _record(dpath, priority=prio)
         for prio, fpath in direct_sensitive:
             _record(fpath, priority=prio)
-        if not (logical_dir == root and exceeded):
-            queue.extend(dirs_to_visit)
+        queue.extend(dirs_to_visit)
 
     ordered = sorted(collected.items(), key=lambda item: (item[1][0], item[1][1]))
     truncated_rules = max(0, len(ordered) - max_rules)
-    if truncated_rules > 0 or walk_truncated:
-        logger.warning(
-            "agy sensitive-path scan in %s hit limits (max_rules=%d, truncated_rules=%d, "
-            "walk_truncated=%s); some lower-priority paths may not have individual deny rules",
-            root,
-            max_rules,
-            truncated_rules,
-            walk_truncated,
+    if truncated_rules > 0:
+        dropped = ordered[max_rules:]
+        dropped_rels = [path.relative_to(root).as_posix() for path, _ in dropped]
+        sample = ", ".join(dropped_rels[:5])
+        extra = f" (+{len(dropped_rels) - 5} more)" if len(dropped_rels) > 5 else ""
+        has_high_prio = any(prio == 0 for _, (prio, _) in dropped)
+        tier_label = "high-priority" if has_high_prio else "lower-priority"
+        msg = (
+            f"agy sensitive-path scan in {root} hit max_rules={max_rules} "
+            f"({truncated_rules} {tier_label} path(s) left without individual deny rules: "
+            f"{sample}{extra})"
         )
+        if on_warning is not None:
+            try:
+                on_warning(msg)
+            except Exception:
+                logger.warning("%s", msg)
+        else:
+            logger.warning("%s", msg)
     return [f"read_file({path})" for path, _ in ordered[:max_rules]]
 
 
-def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
+def agy_readonly_settings(
+    *,
+    workspace: Path | None = None,
+    on_warning: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     """Read-only `agy --settings` payload blocking writes, commands, URLs, MCP, and secrets.
 
     Uses `toolPermission: "request-review"` (not `"strict"`, which auto-denies `ReadFile` in
     headless `agy 1.5.15` even with an allow rule) plus an explicit `read_file(<workspace>)`
     allow rule when `workspace` is set. Because `agy` evaluates `Deny > Ask > Allow`, concrete
-    `read_file(<sensitive_path>)` entries in `deny` still block credential files while
-    `allowNonWorkspaceAccess: False` keeps reads inside `cwd`.
+    `read_file(<sensitive_path>)` entries in `deny` still block credential files (and vendor
+    dirs like `.git`, `.venv`, `node_modules`) while `allowNonWorkspaceAccess: False` keeps
+    reads inside `cwd`.
     """
     allow: list[str] = []
     if workspace is not None:
@@ -1062,7 +1080,9 @@ def agy_readonly_settings(*, workspace: Path | None = None) -> dict[str, Any]:
         "execute_url(*)",
         "download_url(*)",
         "mcp(*)",
-        *agy_sensitive_read_deny_rules(workspace),
+        *agy_sensitive_read_deny_rules(
+            workspace, deny_vendor_dirs=True, on_warning=on_warning
+        ),
     ]
     perms: dict[str, Any] = {"deny": deny}
     if allow:
@@ -1084,13 +1104,18 @@ def agy_permission_settings(
     always_allowed: Iterable[str] = (),
     read_only: bool = False,
     workspace: Path | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """The session approvals as an `agy --settings` file (`permissions.allow` / `deny`)."""
     deny = [f"command({prefix})" for prefix in AGY_HIGH_RISK_PREFIXES]
     if read_only:
         deny.append("write_file(*)")
     if workspace is not None:
-        deny.extend(agy_sensitive_read_deny_rules(workspace))
+        deny.extend(
+            agy_sensitive_read_deny_rules(
+                workspace, deny_vendor_dirs=False, on_warning=on_warning
+            )
+        )
     if auto_run_commands and not read_only:
         allow = ["command(*)"]
     else:
@@ -1288,7 +1313,12 @@ class SessionPolicy:
             return in_folder
         return False
 
-    def agy_settings(self, *, in_folder: bool = False) -> dict[str, Any]:
+    def agy_settings(
+        self,
+        *,
+        in_folder: bool = False,
+        on_warning: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
         """Project session command/web approvals onto an `agy --settings` payload."""
         return agy_permission_settings(
             allowed_commands=self.allowed_commands,
@@ -1297,6 +1327,7 @@ class SessionPolicy:
             always_allowed=self.always_allowed_agy_commands,
             read_only=(self.permission_mode == "read-only"),
             workspace=self.workspace_root if in_folder else None,
+            on_warning=on_warning,
         )
 
 

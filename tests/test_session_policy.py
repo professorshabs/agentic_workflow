@@ -336,11 +336,11 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert f"read_file({root / 'secrets'})" in rules
     assert f"read_file({root / 'link_to_env.txt'})" in rules
     # Directory rule covers nested files recursively; safe files stay readable and .venv is
-    # denied as one directory rule (never walked into).
+    # skipped by default (trusted chat may read deps) while read-only supervisors deny it.
     assert f"read_file({root / 'secrets' / 'nested.txt'})" not in rules
     assert f"read_file({root / '.env.example'})" not in rules
     assert f"read_file({root / 'app.py'})" not in rules
-    assert f"read_file({root / '.venv'})" in rules
+    assert f"read_file({root / '.venv'})" not in rules
     assert f"read_file({root / '.venv' / '.env'})" not in rules
 
     ro = agy_readonly_settings(workspace=tmp_path)
@@ -363,6 +363,7 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert "read_file(*)" not in deny
     assert f"read_file({root / '.env'})" in deny
     assert f"read_file({root / 'secrets'})" in deny
+    assert f"read_file({root / '.venv'})" in deny
 
     # Read-only SessionPolicy.agy_settings() denies write_file(*) and disables command(*) auto-run.
     ro_policy = SessionPolicy(permission_mode="read-only", auto_run_commands=True)
@@ -370,11 +371,13 @@ def test_agy_readonly_settings_and_sensitive_read_deny_rules(tmp_path: Path) -> 
     assert "write_file(*)" in ro_chat["permissions"]["deny"]
     assert "command(*)" not in ro_chat["permissions"]["allow"]
 
-    # Workspace-scoped agy_permission_settings appends exact sensitive read_file denies.
+    # Workspace-scoped agy_permission_settings appends exact sensitive read_file denies
+    # without blocking .venv/node_modules so trusted chat can debug dependencies.
     in_folder_settings = agy_permission_settings(
         allowed_commands=(), auto_run_commands=False, allow_web=False, workspace=tmp_path
     )
     assert f"read_file({root / '.env'})" in in_folder_settings["permissions"]["deny"]
+    assert f"read_file({root / '.venv'})" not in in_folder_settings["permissions"]["deny"]
 
     # SessionPolicy.agy_settings(in_folder=True) also appends concrete sensitive read denies.
     in_folder_policy = SessionPolicy(permission_mode="auto-edit", workspace_root=tmp_path)
@@ -536,15 +539,20 @@ def test_agy_sensitive_scanner_handles_fixture_overflow_and_warns_on_truncation(
     assert len(rules_sub) == 2
     assert not caplog.records
 
-    # Case B: 210 .pem files directly in workspace root cannot collapse root itself, so .env
-    # still wins via higher priority and truncation logs a WARNING instead of failing silently.
+    # Case B: 210 public .crt files directly in workspace root cannot collapse root itself, so
+    # top-priority secrets (.env and private-key formats .pem/.p12/.pfx/.jks/.keystore) win over
+    # public certs, and truncation warns with sample dropped paths (via callback or logger).
     ws_root = tmp_path / "ws_root"
     ws_root.mkdir()
     for i in range(210):
-        (ws_root / f"cert_{i:03d}.pem").write_text("PEM\n", encoding="utf-8")
+        (ws_root / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
     nested = ws_root / "z_service"
     nested.mkdir()
     (nested / ".env").write_text("ROOT_SECRET=1\n", encoding="utf-8")
+    keys_dir = ws_root / "z_keys"
+    keys_dir.mkdir()
+    for key_name in ("prod-ec2.pem", "client.p12", "cert.pfx", "store.jks", "app.keystore"):
+        (keys_dir / key_name).write_text("PRIVATE\n", encoding="utf-8")
 
     root_ws = ws_root.resolve()
     caplog.clear()
@@ -552,7 +560,21 @@ def test_agy_sensitive_scanner_handles_fixture_overflow_and_warns_on_truncation(
         rules_root = agy_sensitive_read_deny_rules(ws_root, max_rules=200)
     assert len(rules_root) == 200
     assert f"read_file({root_ws / 'z_service' / '.env'})" in rules_root
-    assert any("max_rules=200" in rec.message for rec in caplog.records)
+    for key_name in ("prod-ec2.pem", "client.p12", "cert.pfx", "store.jks", "app.keystore"):
+        assert f"read_file({root_ws / 'z_keys' / key_name})" in rules_root
+    assert any(
+        "max_rules=200" in rec.message and "pub_" in rec.message for rec in caplog.records
+    )
+
+    # When `on_warning` is passed (e.g. TUI notice callback), it receives the message instead of
+    # printing a raw stderr log line.
+    notices: list[str] = []
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        agy_sensitive_read_deny_rules(ws_root, max_rules=200, on_warning=notices.append)
+    assert len(notices) == 1
+    assert "max_rules=200" in notices[0] and "pub_" in notices[0]
+    assert not caplog.records
 
 
 def test_agy_sensitive_scanner_covers_pruned_and_build_directories(tmp_path: Path) -> None:
@@ -560,7 +582,8 @@ def test_agy_sensitive_scanner_covers_pruned_and_build_directories(tmp_path: Pat
 
     ws = tmp_path / "ws"
     ws.mkdir()
-    # Vendor/internal dirs are denied directly in O(1) without walking.
+    # Vendor/internal dirs are denied in O(1) for read-only supervisors (deny_vendor_dirs=True)
+    # and skipped for trusted-folder chat (deny_vendor_dirs=False) so deps remain readable.
     for dname, fname in ((".git", "config"), (".venv", ".env"), ("node_modules", "pkg.pem")):
         d = ws / dname
         d.mkdir()
@@ -578,15 +601,22 @@ def test_agy_sensitive_scanner_covers_pruned_and_build_directories(tmp_path: Pat
     (dist_dir / "index.html").write_text("<html/>\n", encoding="utf-8")
 
     root = ws.resolve()
-    rules = agy_sensitive_read_deny_rules(ws)
-    assert f"read_file({root / '.git'})" in rules
-    assert f"read_file({root / '.venv'})" in rules
-    assert f"read_file({root / 'node_modules'})" in rules
-    assert f"read_file({root / 'build' / '.env'})" in rules
-    assert f"read_file({root / 'dist' / 'secrets.json'})" in rules
-    assert f"read_file({root / 'build'})" not in rules
-    assert f"read_file({root / 'build' / 'bundle.js'})" not in rules
-    assert f"read_file({root / 'dist'})" not in rules
+    ro_rules = agy_sensitive_read_deny_rules(ws, deny_vendor_dirs=True)
+    assert f"read_file({root / '.git'})" in ro_rules
+    assert f"read_file({root / '.venv'})" in ro_rules
+    assert f"read_file({root / 'node_modules'})" in ro_rules
+    assert f"read_file({root / 'build' / '.env'})" in ro_rules
+    assert f"read_file({root / 'dist' / 'secrets.json'})" in ro_rules
+    assert f"read_file({root / 'build'})" not in ro_rules
+    assert f"read_file({root / 'build' / 'bundle.js'})" not in ro_rules
+    assert f"read_file({root / 'dist'})" not in ro_rules
+
+    chat_rules = agy_sensitive_read_deny_rules(ws, deny_vendor_dirs=False)
+    assert f"read_file({root / '.git'})" not in chat_rules
+    assert f"read_file({root / '.venv'})" not in chat_rules
+    assert f"read_file({root / 'node_modules'})" not in chat_rules
+    assert f"read_file({root / 'build' / '.env'})" in chat_rules
+    assert f"read_file({root / 'dist' / 'secrets.json'})" in chat_rules
 
     # Oversized build/ dir (>250 entries) fails closed with a single directory deny rule.
     big_ws = tmp_path / "big_ws"
@@ -601,39 +631,141 @@ def test_agy_sensitive_scanner_covers_pruned_and_build_directories(tmp_path: Pat
     assert not any(f"{big_root / 'build'}/" in r for r in big_rules)
 
 
-def test_agy_sensitive_scanner_priority_tiers_cycle_closure_dag_and_casefolding(
+def test_agy_sensitive_scanner_medium_repo_25k_files_still_denies_deep_env(
+    tmp_path: Path,
+) -> None:
+    """Regression: a 25,000-file repo must never stop at 20,000 entries and leave .env readable."""
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "medium_repo"
+    for d in range(50):
+        pkg = ws / f"pkg_{d:02d}"
+        pkg.mkdir(parents=True)
+        for f in range(500):
+            (pkg / f"m_{f:03d}.py").write_bytes(b"")
+    deep = ws / "zz_services" / "api" / "config"
+    deep.mkdir(parents=True)
+    (deep / ".env").write_text("PROD_KEY=1\n", encoding="utf-8")
+
+    root = ws.resolve()
+    rules = agy_sensitive_read_deny_rules(ws, deny_vendor_dirs=True)
+    assert f"read_file({root / 'zz_services' / 'api' / 'config' / '.env'})" in rules
+
+
+def test_agy_sensitive_scanner_caches_emit_zero_rules_and_private_keys_stay_top_priority(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Regression: 230 __pycache__ dirs must emit 0 rules and never crowd out prod-ec2.pem."""
+    from atlas.engine.policy import agy_sensitive_read_deny_rules
+
+    ws = tmp_path / "py_repo"
+    for i in range(230):
+        (ws / f"pkg_{i:03d}" / "__pycache__").mkdir(parents=True)
+    for cache_dir in (".mypy_cache", ".pytest_cache", ".ruff_cache"):
+        (ws / cache_dir).mkdir()
+    key_dir = ws / "zdeploy" / "keys"
+    key_dir.mkdir(parents=True)
+    (key_dir / "prod-ec2.pem").write_text("DUMMY-PEM\n", encoding="utf-8")
+
+    root = ws.resolve()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        rules = agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+    assert rules == [f"read_file({root / 'zdeploy' / 'keys' / 'prod-ec2.pem'})"]
+    assert not caplog.records
+
+    # A symlink named __pycache__ pointing to a sensitive dir must still be denied.
+    (ws / "secrets").mkdir()
+    (ws / "pkg_000" / "sub").mkdir()
+    (ws / "pkg_000" / "sub" / "__pycache__").symlink_to(ws / "secrets")
+    sym_rules = agy_sensitive_read_deny_rules(ws, deny_vendor_dirs=True)
+    assert f"read_file({root / 'pkg_000' / 'sub' / '__pycache__'})" in sym_rules
+
+    # 210 vendor dirs (priority 1) must still never evict a deeper .pem private key (priority 0).
+    ws_vendor = tmp_path / "vendor_repo"
+    for i in range(210):
+        (ws_vendor / f"pkg_{i:03d}" / "node_modules").mkdir(parents=True)
+    vkey = ws_vendor / "zdeploy" / "keys"
+    vkey.mkdir(parents=True)
+    (vkey / "prod-ec2.pem").write_text("KEY\n", encoding="utf-8")
+    vroot = ws_vendor.resolve()
+    vrules = agy_sensitive_read_deny_rules(ws_vendor, max_rules=200, deny_vendor_dirs=True)
+    assert len(vrules) == 200
+    assert f"read_file({vroot / 'zdeploy' / 'keys' / 'prod-ec2.pem'})" in vrules
+
+    # Symlink priority inversion regressions:
+    # 1) Vendor-named symlinks pointing to secrets or / stay priority 0 (never evicted by
+    #    205 vendor dirs).
+    ws_sym = tmp_path / "sym_prio"
+    for i in range(205):
+        (ws_sym / f"a_{i:03d}" / "node_modules").mkdir(parents=True)
+    (ws_sym / "secrets").mkdir()
+    (ws_sym / "zz").mkdir()
+    (ws_sym / "zz" / "node_modules").symlink_to(ws_sym / "secrets")
+    (ws_sym / "zz2").mkdir()
+    (ws_sym / "zz2" / "node_modules").symlink_to(Path("/"))
+    sroot = ws_sym.resolve()
+    srules = agy_sensitive_read_deny_rules(ws_sym, max_rules=200, deny_vendor_dirs=True)
+    assert f"read_file({sroot / 'zz' / 'node_modules'})" in srules
+    assert f"read_file({sroot / 'zz2' / 'node_modules'})" in srules
+
+    # 2) Vendor-target shims (pkg/tool -> node_modules/.bin/tool) stay priority 1 and never
+    #    evict .env.
+    ws_shims = tmp_path / "sym_shims"
+    bin_dir = ws_shims / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "tool").write_text("#!/bin/sh\n", encoding="utf-8")
+    for i in range(205):
+        d = ws_shims / f"pkg_{i:03d}"
+        d.mkdir()
+        (d / "tool").symlink_to(bin_dir / "tool")
+    env_shim = ws_shims / "zz" / "api" / "config"
+    env_shim.mkdir(parents=True)
+    (env_shim / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    shroot = ws_shims.resolve()
+    shrules = agy_sensitive_read_deny_rules(ws_shims, max_rules=200, deny_vendor_dirs=True)
+    assert f"read_file({shroot / 'zz' / 'api' / 'config' / '.env'})" in shrules
+
+    # 3) Public-cert-named symlink pointing to .env stays priority 0 (never evicted by 205 .crt).
+    ws_evil = tmp_path / "sym_evil_crt"
+    ws_evil.mkdir()
+    for i in range(205):
+        (ws_evil / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
+    (ws_evil / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws_evil / "z_evil.crt").symlink_to(ws_evil / ".env")
+    eroot = ws_evil.resolve()
+    erules = agy_sensitive_read_deny_rules(ws_evil, max_rules=200)
+    assert f"read_file({eroot / 'z_evil.crt'})" in erules
+
+    # 4) Failing on_warning callback falls back to logger.warning without aborting rule return.
+    def _boom(_msg: str) -> None:
+        raise RuntimeError("ui gone")
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        safe_rules = agy_sensitive_read_deny_rules(ws_evil, max_rules=200, on_warning=_boom)
+    assert len(safe_rules) == 200
+    assert any("max_rules=200" in rec.message for rec in caplog.records)
+
+
+def test_agy_sensitive_scanner_priority_tiers_cycle_closure_dag_and_casefolding(
+    tmp_path: Path,
 ) -> None:
     from atlas.engine.policy import agy_sensitive_read_deny_rules
 
-    # C1a: 210 __pycache__ dirs (priority 2) must never evict a deeper .env (priority 0).
-    ws_cache = tmp_path / "ws_cache"
-    for i in range(210):
-        (ws_cache / f"pkg_{i:03d}" / "__pycache__").mkdir(parents=True)
-    env_dir = ws_cache / "z_service" / "config"
-    env_dir.mkdir(parents=True)
-    (env_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    root_cache = ws_cache.resolve()
-    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
-        cache_rules = agy_sensitive_read_deny_rules(ws_cache, max_rules=200)
-    assert len(cache_rules) == 200
-    assert f"read_file({root_cache / 'z_service' / 'config' / '.env'})" in cache_rules
-    assert any("max_rules=200" in rec.message for rec in caplog.records)
-
-    # C1b: 205 collapsed .pem-only dirs (priority 2) must never evict a deeper .env (priority 0).
-    ws_pem = tmp_path / "ws_pem"
+    # 205 collapsed public .crt-only dirs (priority 2) must never evict a deeper .env (priority 0).
+    ws_crt = tmp_path / "ws_crt"
     for i in range(205):
-        d = ws_pem / f"a_{i:03d}"
+        d = ws_crt / f"a_{i:03d}"
         d.mkdir(parents=True)
         for j in range(11):
-            (d / f"c{j}.pem").write_text("PEM\n", encoding="utf-8")
-    env_pem = ws_pem / "z_service" / "config"
-    env_pem.mkdir(parents=True)
-    (env_pem / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    root_pem = ws_pem.resolve()
-    pem_rules = agy_sensitive_read_deny_rules(ws_pem, max_rules=200)
-    assert len(pem_rules) == 200
-    assert f"read_file({root_pem / 'z_service' / 'config' / '.env'})" in pem_rules
+            (d / f"c{j}.crt").write_text("CERT\n", encoding="utf-8")
+    env_crt = ws_crt / "z_service" / "config"
+    env_crt.mkdir(parents=True)
+    (env_crt / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    root_crt = ws_crt.resolve()
+    crt_rules = agy_sensitive_read_deny_rules(ws_crt, max_rules=200)
+    assert len(crt_rules) == 200
+    assert f"read_file({root_crt / 'z_service' / 'config' / '.env'})" in crt_rules
 
     # C2: Real subdir closing a cycle reached via symlink must fail closed with a deny rule.
     ws_cyc = tmp_path / "ws_cyc"
@@ -696,7 +828,7 @@ def test_agy_sensitive_scanner_priority_tiers_cycle_closure_dag_and_casefolding(
     for i in range(260):
         (upper_build / f"c_{i:03d}.js").write_text("x\n", encoding="utf-8")
     root_case = ws_case.resolve()
-    case_rules = agy_sensitive_read_deny_rules(ws_case)
+    case_rules = agy_sensitive_read_deny_rules(ws_case, deny_vendor_dirs=True)
     assert f"read_file({root_case / 'node_modules'})" in case_rules
     assert f"read_file({root_case / 'sub' / 'NODE_MODULES'})" in case_rules
     assert f"read_file({root_case / 'BUILD'})" in case_rules

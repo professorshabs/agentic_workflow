@@ -411,6 +411,89 @@ async def test_agy_trusted_folder_chat_turn_denies_sensitive_reads_in_settings(
     assert "command(sudo)" in seen_settings[0]["permissions"]["deny"]
 
 
+async def test_agy_trusted_folder_truncation_emits_tui_notice_event_and_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from atlas.router import ModelRouter
+    from atlas.tui import app as app_mod
+    from atlas.tui.branding import BrandIdentity
+    from atlas.tui.drivers import DriverTurnResult, HarnessChatDriver
+    from atlas.tui.renderer import TUIRenderer
+    from atlas.tui.session import SessionStore
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    for i in range(205):
+        (ws / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
+    (ws / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+
+    async def fake_chat_turn(self: Any, **kw: Any) -> tuple[str, str, Any]:
+        from atlas.harnesses.base import HarnessInvocationResult
+
+        return (
+            "ok",
+            "conv-notice-1",
+            HarnessInvocationResult(text="ok", used_model="gemini-4-neon-medium", harness="agy"),
+        )
+
+    monkeypatch.setattr(AntigravityCLIAdapter, "run_chat_turn", fake_chat_turn)
+
+    # Hop 1: HarnessChatDriver emits a structured `notice` event via `on_event`.
+    seen_events: list[dict[str, Any]] = []
+    drv = HarnessChatDriver(driver_name="neon-medium", router=ModelRouter(cfg))
+    await drv.run_turn(
+        user_text="hi",
+        workspace=ws,
+        permission_mode="auto-edit",
+        session_workspace=tmp_path / "sess_ws" / "agy",
+        direct=True,
+        on_event=seen_events.append,
+    )
+    notice_events = [ev for ev in seen_events if ev.get("type") == "notice"]
+    assert len(notice_events) == 1
+    assert "max_rules=200" in str(notice_events[0].get("message"))
+    assert "pub_" in str(notice_events[0].get("message"))
+
+    # Hop 2: AtlasInteractiveSession._on_harness_event renders `type == "notice"` via renderer.
+    async def fake_driver_run_turn(self: Any, **kw: Any) -> DriverTurnResult:
+        cb = kw.get("on_event")
+        if cb is not None:
+            cb({"type": "notice", "message": "scanner cap reached: pub_200.crt", "style": "yellow"})
+        return DriverTurnResult(
+            text="done",
+            driver="neon-medium",
+            model="gemini-4-neon-medium",
+            harness="agy",
+            harness_session_id="conv-notice-2",
+        )
+
+    monkeypatch.setattr(HarnessChatDriver, "run_turn", fake_driver_run_turn)
+    buf = io.StringIO()
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=ws, driver="neon-medium", permissions="auto-edit")
+    sess = app_mod.AtlasInteractiveSession(
+        workspace=ws,
+        router=ModelRouter(cfg),
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), Console(file=buf, no_color=True, width=200)),
+    )
+    sess._interactive = False
+    await sess.handle_chat_turn("hello")
+    assert "scanner cap reached: pub_200.crt" in buf.getvalue()
+
+
 async def test_agy_run_structured_recovers_once_when_denied_action_produces_empty_response(
     tmp_path: Path,
 ) -> None:

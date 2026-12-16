@@ -38,8 +38,11 @@ def test_lesson_round_trip_and_invalidation_on_edit(tmp_path):
     fresh = store.load_fresh(ws, "pkg/parser.py")
     assert fresh is not None and fresh.overview == "Tokenizer"
     assert [s.title for s in fresh.sections] == ["Split on whitespace"]
+    from atlas.state_paths import project_lessons_path
+
     assert fresh.sections[0].created_at  # stamped on write
-    saved = json.loads((ws / LESSONS_REL).read_text(encoding="utf-8"))
+    assert not (ws / LESSONS_REL).exists()
+    saved = json.loads(project_lessons_path(ws).read_text(encoding="utf-8"))
     digest = hashlib.sha256((ws / "pkg" / "parser.py").read_bytes()).hexdigest()
     assert saved["files"]["pkg/parser.py"]["content_hash"] == digest
 

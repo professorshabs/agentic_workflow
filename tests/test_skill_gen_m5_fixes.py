@@ -609,7 +609,11 @@ async def test_tui_generate_skill_ledger_records_folder_and_timestamps(
         f"{src_dir} --name raft-storage-guide --yes",
     )
 
-    entry = read_ledger(ws / "usage" / "ledger.jsonl")[0]
+    from atlas.state_paths import default_ledger_path
+
+    assert not (ws / "usage" / "ledger.jsonl").exists()
+    entry = read_ledger(default_ledger_path())[0]
+    assert entry["workspace"] == str(ws.resolve())
     assert entry["spec_path"].rstrip("/").endswith("docs"), entry["spec_path"]
     created = datetime.fromisoformat(entry["created_at"])
     completed = datetime.fromisoformat(entry["completed_at"])

@@ -4,8 +4,9 @@ A lesson belongs to one file and records that file's SHA-256 when it was written
 the file changes on disk the lesson is stale and `load_fresh` stops returning it, so the
 model is never told something about code that no longer exists.
 
-- Atlas reads and writes its lessons to `<workspace>/.atlas/lessons.json` (`.ua/` is
-  design inspiration only and is never read at runtime).
+- Atlas writes its lessons to `~/.atlas/projects/<key>/lessons.json` (with read-only fallback
+  to legacy `<workspace>/.atlas/lessons.json`; `.ua/` is design inspiration only and is never
+  read at runtime).
 - Workspace-wide rules use the key `"."` and are never invalidated.
 """
 
@@ -21,6 +22,7 @@ from pydantic import Field, ValidationError
 
 from atlas.engine.edit import atomic_write_text
 from atlas.schemas import StrictModel
+from atlas.state_paths import project_state_dir, safe_existing_project_state_dir
 
 LESSONS_REL = Path(".atlas") / "lessons.json"
 WORKSPACE_KEY = "."
@@ -85,10 +87,29 @@ def _read_json(path: Path) -> Any:
 
 
 class LessonStore:
-    """Read and write `<workspace>/.atlas/lessons.json` with content-hash invalidation."""
+    """Read and write per-project lessons under `~/.atlas/projects/<key>/lessons.json`.
 
-    def _load(self, workspace_root: Path, rel: Path) -> dict[str, FileLessons]:
-        return _parse_doc(_read_json(workspace_root / rel))
+    Falls back read-only to legacy `<workspace>/.atlas/lessons.json` when present (ignoring
+    symlinks escaping the workspace), with `~/.atlas` entries taking precedence per file.
+    """
+
+    def _safe_read_file(self, path: Path, *, root: Path) -> dict[str, FileLessons]:
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+            return {}
+        try:
+            if not path.resolve().is_relative_to(root.resolve()):
+                return {}
+        except OSError:
+            return {}
+        return _parse_doc(_read_json(path))
+
+    def _load(self, state_root: Path) -> dict[str, FileLessons]:
+        merged = self._safe_read_file(state_root / LESSONS_REL, root=state_root)
+        primary_dir = safe_existing_project_state_dir(state_root)
+        if primary_dir is not None:
+            primary = self._safe_read_file(primary_dir / "lessons.json", root=primary_dir)
+            merged.update(primary)
+        return merged
 
     def _is_fresh(self, workspace_root: Path, rel_path: str, entry: FileLessons) -> bool:
         if rel_path == WORKSPACE_KEY:
@@ -101,23 +122,33 @@ class LessonStore:
         except OSError:
             return False
 
-    def load_fresh(self, workspace_root: Path, rel_path: str) -> FileLessons | None:
+    def load_fresh(
+        self,
+        workspace_root: Path,
+        rel_path: str,
+        *,
+        state_workspace: Path | None = None,
+    ) -> FileLessons | None:
         """Lessons for `rel_path` whose recorded hash still matches the file on disk."""
         root = workspace_root.resolve()
+        state_root = (state_workspace or workspace_root).resolve()
         try:
             rel = normalize_rel_path(root, rel_path)
         except ValueError:
             return None
-        entry = self._load(root, LESSONS_REL).get(rel)
+        entry = self._load(state_root).get(rel)
         if entry is None or not self._is_fresh(root, rel, entry):
             return None
         return entry
 
-    def all_fresh(self, workspace_root: Path) -> dict[str, FileLessons]:
+    def all_fresh(
+        self, workspace_root: Path, *, state_workspace: Path | None = None
+    ) -> dict[str, FileLessons]:
         root = workspace_root.resolve()
+        state_root = (state_workspace or workspace_root).resolve()
         out: dict[str, FileLessons] = {}
-        for rel in sorted(self._load(root, LESSONS_REL)):
-            fresh = self.load_fresh(root, rel)
+        for rel in sorted(self._load(state_root)):
+            fresh = self.load_fresh(root, rel, state_workspace=state_root)
             if fresh is not None:
                 out[rel] = fresh
         return out
@@ -129,14 +160,16 @@ class LessonStore:
         section: LessonSection,
         *,
         overview: str = "",
+        state_workspace: Path | None = None,
     ) -> None:
         """Add `section` to the file's lessons, re-hashing the file; stale ones are dropped."""
         root = workspace_root.resolve()
+        state_root = (state_workspace or workspace_root).resolve()
         rel = normalize_rel_path(root, rel_path)
         if rel != WORKSPACE_KEY and not (root / rel).is_file():
             raise FileNotFoundError(f"No such file in the workspace: {rel}")
         current_hash = "" if rel == WORKSPACE_KEY else _sha256_file(root / rel)
-        doc = self._load(root, LESSONS_REL)
+        doc = self._load(state_root)
         existing = doc.get(rel)
         keep = (
             list(existing.sections)
@@ -159,16 +192,22 @@ class LessonStore:
             "version": 1,
             "files": {k: v.model_dump(mode="json") for k, v in sorted(doc.items())},
         }
-        target = root / LESSONS_REL
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.parent.resolve().is_relative_to(root):
-            # A cloned repo can ship `.atlas` as a symlink to somewhere else.
-            raise ValueError(f"Refusing to write lessons: {target.parent} resolves outside {root}.")
+        state_dir = project_state_dir(state_root, create=True)
+        target = state_dir / "lessons.json"
+        if target.is_symlink() or not target.resolve().is_relative_to(state_dir.resolve()):
+            raise ValueError(f"Refusing to write lessons: {target} resolves outside {state_dir}.")
         atomic_write_text(target, json.dumps(payload, indent=2) + "\n")
 
-    def render(self, workspace_root: Path, rel_path: str, *, max_chars: int = 1500) -> str:
+    def render(
+        self,
+        workspace_root: Path,
+        rel_path: str,
+        *,
+        max_chars: int = 1500,
+        state_workspace: Path | None = None,
+    ) -> str:
         """One line per fresh lesson for `rel_path` (empty when there are none)."""
-        fresh = self.load_fresh(workspace_root, rel_path)
+        fresh = self.load_fresh(workspace_root, rel_path, state_workspace=state_workspace)
         if fresh is None:
             return ""
         lines: list[str] = []

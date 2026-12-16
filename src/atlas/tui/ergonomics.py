@@ -12,7 +12,8 @@ forwards any name in `ERGONOMIC_COMMANDS` to `SessionErgonomics.handle`.
   answer; saved as `design.md` (`/plan` can turn it into a plan).
 - `/goal [--check CMD] [--max N] [--no-changes] <objective>`: keep working until the
   structural critics pass (and `CMD`, which Atlas runs itself, exits 0).
-- `/learn [@file] [note]`: propose a lesson; saved to `.atlas/lessons.json` only if you say yes.
+- `/learn [@file] [note]`: propose a lesson; saved under `~/.atlas/projects/<key>/`
+  only if you say yes.
 - `/btw <question>`: a side question on a copy of the context; the conversation, the
   transcript and the trajectory are not touched.
 - `/diff [--stat]`: uncommitted changes (git), or the files this session touched.
@@ -58,6 +59,7 @@ from atlas.harnesses import (
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
 from atlas.lessons import WORKSPACE_KEY, LessonSection, LessonStore, normalize_rel_path
 from atlas.rules import discover_hierarchy_rules, render_rules_block
+from atlas.state_paths import project_state_dir
 
 from .clipboard import copy_text, write_private_text
 from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
@@ -287,7 +289,14 @@ class SessionErgonomics:
 
     @property
     def artifacts(self) -> ArtifactStore:
-        return ArtifactStore(workspace_artifacts_dir(self.s.workspace), root=self.s.workspace)
+        real = self.s.real_workspace
+        return ArtifactStore(
+            workspace_artifacts_dir(real),
+            root=project_state_dir(real),
+            fallback_dir=real / ".atlas" / "artifacts",
+            fallback_root=real,
+            ensure_root=lambda: project_state_dir(real, create=True),
+        )
 
     def note_files(self, files: list[str]) -> None:
         for rel in files:
@@ -674,7 +683,7 @@ class SessionErgonomics:
             "design.md", brief, summary=f"Design: {topic}", request_feedback=True
         )
         self.s.renderer.render_notice(
-            f"Saved .atlas/artifacts/design.md ({len(qa)} decisions, sha256 "
+            f"Saved artifact design.md ({len(qa)} decisions, sha256 "
             f"{meta.sha256[:12]}).",
             style="cyan",
         )
@@ -855,12 +864,15 @@ class SessionErgonomics:
             title = title or " ".join(explanation.split()[:6])
         where = "the whole workspace" if rel == WORKSPACE_KEY else rel
         self.s.renderer.render_markdown(f"**Lesson for {where}:** {title}\n\n{explanation}")
-        if not await self.s.ui.confirm_yes_no("Save this lesson to .atlas/lessons.json?"):
+        if not await self.s.ui.confirm_yes_no("Save this lesson?"):
             self.s.renderer.render_notice("Lesson not saved.")
             return
         try:
             LessonStore().upsert(
-                self.s.workspace, rel, LessonSection(title=title, explanation=explanation)
+                self.s.workspace,
+                rel,
+                LessonSection(title=title, explanation=explanation),
+                state_workspace=self.s.real_workspace,
             )
         except (ValueError, OSError) as exc:
             self.s.renderer.render_error(f"Lesson not saved: {exc}")
@@ -1024,7 +1036,7 @@ class SessionErgonomics:
             return
 
         try:
-            result = copy_text(masked, workspace=self.s.workspace)
+            result = copy_text(masked, workspace=self.s.real_workspace)
         except (ValueError, OSError) as exc:
             self.s.renderer.render_error(f"/copy: {exc}")
             return
@@ -1039,13 +1051,20 @@ class SessionErgonomics:
     async def export(self, args: list[str], raw_arg: str) -> None:
         del raw_arg
         sid = self.s.meta.session_id
-        default_rel = f".atlas/exports/{sid[:12]}.md"
-        raw_out = args[0] if args else default_rel
-        try:
-            target = self._resolve_workspace_output(raw_out)
-        except ValueError as exc:
-            self.s.renderer.render_error(str(exc))
-            return
+        default_target = not args
+        if default_target:
+            try:
+                state_dir = project_state_dir(self.s.real_workspace, create=True)
+            except (ValueError, OSError) as exc:
+                self.s.renderer.render_error(str(exc))
+                return
+            target = state_dir / "exports" / f"{sid[:12]}.md"
+        else:
+            try:
+                target = self._resolve_workspace_output(args[0])
+            except ValueError as exc:
+                self.s.renderer.render_error(str(exc))
+                return
 
         branch = self._branch()
         lines: list[str] = [
@@ -1079,10 +1098,15 @@ class SessionErgonomics:
             if touched:
                 lines.extend([f"_Files changed: {', '.join(touched)}_", ""])
 
-        default_target = not args
-        if await self._write_user_file(
-            target, "\n".join(lines).rstrip() + "\n", atlas_owned=default_target
-        ):
+        content = "\n".join(lines).rstrip() + "\n"
+        if default_target:
+            try:
+                write_private_text(target, content, root=state_dir)
+            except (ValueError, OSError) as exc:
+                self.s.renderer.render_error(f"Could not write {target}: {exc}")
+                return
+            self.s.renderer.render_notice(f"Exported conversation to {target}.", style="green")
+        elif await self._write_user_file(target, content, atlas_owned=False):
             rel = target.relative_to(self.s.workspace.resolve()).as_posix()
             self.s.renderer.render_notice(f"Exported conversation to {rel}.", style="green")
 

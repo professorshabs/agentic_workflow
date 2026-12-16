@@ -177,7 +177,10 @@ async def test_supervisors_review_plan_md_and_plan_is_revised_once(monkeypatch, 
     assert "wrong password is rejected" in calls[1]
     plan_md = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
     assert plan_md.startswith("# Plan: add login") and "2. Test a wrong password" in plan_md
-    review_md = sess.workspace / ".atlas" / "artifacts" / "review.md"
+    from atlas.artifacts import workspace_artifacts_dir
+
+    review_md = workspace_artifacts_dir(sess.real_workspace) / "review.md"
+    assert not (sess.workspace / ".atlas").exists()
     assert "no step that tests login failures" in review_md.read_text(encoding="utf-8")
     roles = [c["role"] for c in sess.session_calls]
     assert "chat_supervisor" in roles  # (plan reviews have no consolidator call)
@@ -210,14 +213,17 @@ async def test_build_uses_the_model_picked_and_switches_to_it(monkeypatch, tmp_p
     assert len(calls) == 1  # only the planning turn went to the old chat model
     assert len(harness_calls) == 1
     assert harness_calls[0]["provider"] == "claude_code" and harness_calls[0]["model"] == "opus"
+    from atlas.artifacts import workspace_artifacts_dir
+
     approval = json.loads(
-        (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").read_text()
+        (workspace_artifacts_dir(sess.real_workspace) / "plan.approval.json").read_text()
     )
     assert approval["sha256"] in harness_calls[0]["user_text"]
     assert "PLAN.md" in harness_calls[0]["user_text"]
     # The record names the file the build follows, and Atlas's hashed copy of it.
     assert approval["file"] == "PLAN.md"
-    assert approval["copy"] == ".atlas/artifacts/plan.md"
+    assert approval["copy"] == "artifacts/plan.md"
+    assert not (sess.workspace / ".atlas").exists()
     assert "building with opus" in console.export_text()
 
 
@@ -230,7 +236,9 @@ async def test_no_model_picked_keeps_the_plan_and_builds_nothing(monkeypatch, tm
     await sess.handle_slash("plan", ["login"], "login")
     assert len(calls) == 1
     assert sess.meta.driver == "openrouter/test-model"
-    assert not (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").exists()
+    from atlas.artifacts import workspace_artifacts_dir
+
+    assert not (workspace_artifacts_dir(sess.real_workspace) / "plan.approval.json").exists()
     assert "No model picked; plan kept in PLAN.md" in console.export_text()
 
 
@@ -249,8 +257,10 @@ async def test_approval_binds_to_your_edits_of_plan_md(monkeypatch, tmp_path):
     _answers(monkeypatch, sess, [edit_then_build, "1", "f"])
     await sess.handle_slash("plan", ["login"], "login")
 
+    from atlas.artifacts import workspace_artifacts_dir
+
     approval = json.loads(
-        (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").read_text()
+        (workspace_artifacts_dir(sess.real_workspace) / "plan.approval.json").read_text()
     )
     assert approval["sha256"] == hashlib.sha256(edited.encode("utf-8")).hexdigest()
     assert approval["sha256"] in calls[-1]
@@ -266,7 +276,10 @@ async def test_existing_plan_md_is_kept_unless_you_say_overwrite(monkeypatch, tm
     await sess.handle_slash("plan", ["login"], "login")
     assert (sess.workspace / "PLAN.md").read_text(encoding="utf-8") == mine
     assert any("PLAN.md already exists" in q for q in asked)
-    artifact = sess.workspace / ".atlas" / "artifacts" / "plan.md"
+    from atlas.artifacts import workspace_artifacts_dir
+
+    artifact = workspace_artifacts_dir(sess.real_workspace) / "plan.md"
+    assert not (sess.workspace / ".atlas").exists()
     assert "Add login form" in artifact.read_text(encoding="utf-8")
     assert "your PLAN.md is untouched" in console.export_text()
 

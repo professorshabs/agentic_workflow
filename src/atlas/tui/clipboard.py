@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from atlas.state_paths import project_state_dir
+
 
 @dataclass(frozen=True)
 class CopyResult:
@@ -96,13 +98,13 @@ def copy_text(
 ) -> CopyResult:
     """Copy `text` via native clipboard + gated OSC 52, always writing a `0600` backup."""
     env_backup = os.environ.get("ATLAS_COPY_FILE", "").strip()
-    backup_path = (
-        Path(env_backup).expanduser()
-        if env_backup
-        else workspace.resolve() / ".atlas" / "last-copy.txt"
-    )
-    # The default backup lives in the workspace, which may be a cloned repo: keep it there.
-    write_private_text(backup_path, text, root=None if env_backup else workspace)
+    if env_backup:
+        backup_path = Path(env_backup).expanduser()
+        write_private_text(backup_path, text, root=None)
+    else:
+        state_dir = project_state_dir(workspace, create=True)
+        backup_path = state_dir / "last-copy.txt"
+        write_private_text(backup_path, text, root=state_dir)
 
     routes: list[str] = []
     native = _native_clipboard_cmd()

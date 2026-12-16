@@ -68,7 +68,8 @@ from atlas.knowledge import (
 from atlas.local_bootstrap import BootstrapResult, ensure_local_brain, stop_local_brain
 from atlas.router import ModelRouter, resolve_chat_config
 from atlas.schemas import TokenUsageSummary
-from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
+from atlas.state_paths import default_ledger_path
+from atlas.telemetry import append_ledger, ledger_entry, summarize_usage
 from atlas.trust import TrustStore
 from atlas.verify import credential_free_env, verify_app
 from atlas.workspace_checkpoints import (
@@ -1975,8 +1976,9 @@ class AtlasInteractiveSession:
             ),
             builder_backend=self.meta.driver,
             session_id=self.meta.session_id,
+            workspace=str(self._real_workspace.resolve()),
         )
-        append_ledger(self._real_workspace / DEFAULT_LEDGER, entry)
+        append_ledger(default_ledger_path(), entry)
         self.session_calls.clear()
 
     async def _handle_generate_skill(self, raw_arg: str) -> None:
@@ -3433,7 +3435,7 @@ class AtlasInteractiveSession:
         self._prompt_history = InMemoryHistory()
         prompt_session: PromptSession[str] = CompactPromptSession(
             history=self._prompt_history,
-            completer=AtlasCompleter(self.workspace),
+            completer=AtlasCompleter(self.workspace, state_workspace=self.real_workspace),
             key_bindings=kb,
             bottom_toolbar=self._prompt_toolbar_text if interactive_color else None,
         )

@@ -454,6 +454,7 @@ def ledger_entry(
     builder_backend: str | None = None,
     fix_rounds: int = 0,
     session_id: str | None = None,
+    workspace: str | None = None,
 ) -> dict[str, Any]:
     """Compact, append-only record of one run's token use."""
     entry: dict[str, Any] = {
@@ -484,12 +485,44 @@ def ledger_entry(
     }
     if session_id is not None:
         entry["session_id"] = session_id
+    if workspace is not None and workspace.strip():
+        entry["workspace"] = workspace.strip()
     return entry
 
 
 def append_ledger(path: Path, entry: dict[str, Any]) -> None:
+    import contextlib
+
+    from atlas.state_paths import atlas_home
+
+    home = atlas_home()
+    in_atlas_home = False
+    try:
+        in_atlas_home = path.resolve().is_relative_to(home.resolve())
+    except OSError:
+        in_atlas_home = False
+    if in_atlas_home and home.is_symlink():
+        raise ValueError(f"Refusing to append ledger: {home} is a symlink.")
+    if path.parent.is_symlink():
+        raise ValueError(f"Refusing to append ledger: {path.parent} is a symlink.")
+    if path.is_symlink():
+        raise ValueError(f"Refusing to append ledger: {path} is a symlink.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
+    if in_atlas_home:
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+    existed = os.path.lexists(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if path.is_symlink():
+            raise ValueError(f"Refusing to append ledger: {path} is a symlink.") from exc
+        raise
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        if not existed:
+            with contextlib.suppress(OSError):
+                os.fchmod(fh.fileno(), 0o600)
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
@@ -508,6 +541,29 @@ def read_ledger(path: Path) -> list[dict[str, Any]]:
         if isinstance(value, dict):
             entries.append(value)
     return entries
+
+
+def filter_ledger_by_workspace(
+    entries: list[dict[str, Any]], workspace: Path
+) -> list[dict[str, Any]]:
+    """Return ledger entries tagged for `workspace` (matching resolved paths)."""
+    try:
+        target = str(workspace.resolve())
+    except OSError:
+        target = str(workspace)
+    matched: list[dict[str, Any]] = []
+    for entry in entries:
+        raw = entry.get("workspace")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        stripped = raw.strip()
+        try:
+            normalized = str(Path(stripped).resolve())
+        except (OSError, ValueError, RuntimeError):
+            normalized = stripped
+        if normalized == target or stripped == target:
+            matched.append(entry)
+    return matched
 
 
 def _sum_group(entries: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:

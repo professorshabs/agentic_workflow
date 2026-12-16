@@ -2,8 +2,9 @@
 
 An artifact is a Markdown file plus a metadata row holding its SHA-256, so an approval
 can be bound to the exact text the human read (the same rule as
-`runner.record_approval(plan_sha256=...)`). Chat sessions keep artifacts in
-`<workspace>/.atlas/artifacts/`; pipeline runs keep them in `runs/<id>/artifacts/`.
+`runner.record_approval(plan_sha256=...)`). Chat sessions keep artifacts under
+`~/.atlas/projects/<key>/artifacts/` (with read-only fallback to legacy
+`<workspace>/.atlas/artifacts/`); pipeline runs keep them in `runs/<id>/artifacts/`.
 
 Writing one publishes an `artifact_created` event so the workflow UI can list it.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from pydantic import ValidationError
 
 from atlas.engine.edit import atomic_write_text
 from atlas.schemas import StrictModel
+from atlas.state_paths import project_artifacts_dir
 
 INDEX_NAME = "index.json"
 MAX_ARTIFACT_CHARS = 1_000_000
@@ -51,7 +54,8 @@ def normalize_artifact_name(name: str) -> str:
 
 
 def workspace_artifacts_dir(workspace: Path) -> Path:
-    return workspace / ".atlas" / "artifacts"
+    """Per-workspace artifacts directory under `~/.atlas/projects/<key>/artifacts`."""
+    return project_artifacts_dir(workspace)
 
 
 def run_artifacts_dir(run_dir: Path) -> Path:
@@ -59,29 +63,78 @@ def run_artifacts_dir(run_dir: Path) -> Path:
 
 
 class ArtifactStore:
-    """Markdown artifacts in one directory, indexed by `index.json`."""
+    """Markdown artifacts in one directory, indexed by `index.json`.
 
-    def __init__(self, directory: Path, *, root: Path | None = None) -> None:
+    When `fallback_dir` is provided (e.g. legacy `<workspace>/.atlas/artifacts`), reads and
+    listings fall back read-only to that directory for artifacts not yet present in `directory`.
+    All writes and approvals go exclusively to `directory`.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        root: Path | None = None,
+        fallback_dir: Path | None = None,
+        fallback_root: Path | None = None,
+        ensure_root: Callable[[], Path] | None = None,
+    ) -> None:
         self.directory = Path(directory)
-        # Writes must stay inside `root` (the workspace): a cloned repo can ship
-        # `.atlas` as a symlink to somewhere else.
+        # Writes must stay inside `root`: refuse symlinked dirs escaping outside.
         self.root = Path(root) if root is not None else None
+        self.fallback_dir = Path(fallback_dir) if fallback_dir is not None else None
+        self.fallback_root = Path(fallback_root) if fallback_root is not None else None
+        self._ensure_root = ensure_root
 
     def _check_inside_root(self) -> None:
         if self.root is None:
             return
-        real = self.directory.resolve()
-        if not real.is_relative_to(self.root.resolve()):
+        if self.root.is_symlink():
+            raise ValueError(
+                f"Refusing to write artifacts: {self.root} is a symlink."
+            )
+        real_root = self.root.resolve()
+        real_dir = self.directory.resolve()
+        if not real_dir.is_relative_to(real_root):
             raise ValueError(
                 f"Refusing to write artifacts: {self.directory} resolves outside {self.root}."
             )
+        # Walk strictly between `self.directory` and `self.root` (stopping at lexical OR
+        # resolved equality so OS symlinks above `root`, such as `/var -> /private/var` on
+        # macOS, are never flagged as symlinks inside `root`).
+        cur = self.directory
+        while cur != self.root and cur != cur.parent:
+            if cur.is_symlink():
+                raise ValueError(
+                    f"Refusing to write artifacts: {cur} is a symlink outside {self.root}."
+                )
+            if cur.resolve() == real_root:
+                break
+            cur = cur.parent
 
-    def _index_path(self) -> Path:
-        return self.directory / INDEX_NAME
+    def _safe_fallback_dir(self) -> Path | None:
+        fb = self.fallback_dir
+        if fb is None or fb == self.directory:
+            return None
+        if fb.is_symlink() or fb.parent.is_symlink() or not fb.is_dir():
+            return None
+        if self.fallback_root is not None:
+            try:
+                if not fb.resolve().is_relative_to(self.fallback_root.resolve()):
+                    return None
+            except OSError:
+                return None
+        return fb
 
-    def _load_index(self) -> dict[str, ArtifactMetadata]:
+    def _index_path(self, directory: Path | None = None) -> Path:
+        return (directory or self.directory) / INDEX_NAME
+
+    def _load_index(self, directory: Path | None = None) -> dict[str, ArtifactMetadata]:
+        idx = self._index_path(directory)
+        if idx.is_symlink():
+            return {}
         try:
-            raw = json.loads(self._index_path().read_text(encoding="utf-8"))
+            raw = json.loads(idx.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         out: dict[str, ArtifactMetadata] = {}
@@ -100,10 +153,11 @@ class ArtifactStore:
         }
         atomic_write_text(self._index_path(), json.dumps(payload, indent=2) + "\n")
 
-    def _path(self, name: str) -> Path:
+    def _path(self, name: str, *, directory: Path | None = None) -> Path:
+        base = directory or self.directory
         safe = normalize_artifact_name(name)
-        target = (self.directory / safe).resolve()
-        if target.parent != self.directory.resolve():
+        target = (base / safe).resolve()
+        if target.parent != base.resolve():
             raise ValueError(f"Invalid artifact name {name!r}.")
         return target
 
@@ -118,6 +172,9 @@ class ArtifactStore:
     ) -> ArtifactMetadata:
         if len(content) > MAX_ARTIFACT_CHARS:
             raise ValueError(f"Artifact is too large ({len(content):,} chars).")
+        if self._ensure_root is not None:
+            self._ensure_root()
+        self._check_inside_root()
         self.directory.mkdir(parents=True, exist_ok=True)
         self._check_inside_root()
         target = self._path(name)
@@ -136,21 +193,48 @@ class ArtifactStore:
         self._save_index(index)
         return meta
 
+    def _safe_present_artifact(self, base: Path, name: str) -> bool:
+        try:
+            safe = normalize_artifact_name(name)
+        except ValueError:
+            return False
+        candidate = base / safe
+        if candidate.is_symlink() or not candidate.is_file():
+            return False
+        try:
+            return candidate.resolve().parent == base.resolve()
+        except OSError:
+            return False
+
     def list_artifacts(self) -> list[ArtifactMetadata]:
         """Indexed artifacts whose file still exists, newest first."""
-        index = self._load_index()
-        present = [m for m in index.values() if (self.directory / m.name).is_file()]
-        return sorted(present, key=lambda m: m.created_at, reverse=True)
+        merged: dict[str, ArtifactMetadata] = {}
+        fb = self._safe_fallback_dir()
+        if fb is not None:
+            for name, meta in self._load_index(fb).items():
+                if self._safe_present_artifact(fb, meta.name):
+                    merged[name] = meta
+        if not self.directory.is_symlink() and self.directory.is_dir():
+            for name, meta in self._load_index().items():
+                if self._safe_present_artifact(self.directory, meta.name):
+                    merged[name] = meta
+        return sorted(merged.values(), key=lambda m: m.created_at, reverse=True)
 
     def get(self, name: str) -> ArtifactMetadata | None:
         try:
             safe = normalize_artifact_name(name)
         except ValueError:
             return None
-        return self._load_index().get(safe)
+        found = self._load_index().get(safe)
+        if found is not None:
+            return found
+        fb = self._safe_fallback_dir()
+        if fb is not None:
+            return self._load_index(fb).get(safe)
+        return None
 
     def _display_path(self, name: str) -> str:
-        """`name`'s path relative to the workspace (`.atlas/artifacts/plan.md`), else the name."""
+        """`name`'s path relative to `self.root` when set, else the name."""
         if self.root is None:
             return name
         try:
@@ -166,8 +250,21 @@ class ArtifactStore:
         `file` is the workspace file the approval is for when the artifact is a hashed copy
         of it (`PLAN.md` for `plan.md`); without it, the approval is for the artifact itself.
         """
+        if self._ensure_root is not None:
+            self._ensure_root()
         self._check_inside_root()
-        meta, _text = self.read_artifact(name)
+        meta, text = self.read_artifact(name)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._check_inside_root()
+        # Materialize fallback-only artifacts into `self.directory` so `copy` always exists.
+        if not (self.directory / meta.name).is_file():
+            meta = self.write_artifact(
+                meta.name,
+                text,
+                summary=meta.summary,
+                user_facing=meta.user_facing,
+                request_feedback=meta.request_feedback,
+            )
         copy = self._display_path(meta.name)
         record = {
             "file": file or copy,
@@ -181,20 +278,30 @@ class ArtifactStore:
         atomic_write_text(target, json.dumps(record, indent=2) + "\n")
         return record
 
-    def read_artifact(self, name: str) -> tuple[ArtifactMetadata, str]:
-        """Metadata and text; the metadata's `sha256` is re-checked against the file."""
-        target = self._path(name)
+    def _read_from_dir(self, directory: Path, name: str) -> tuple[ArtifactMetadata, str]:
+        target = self._path(name, directory=directory)
         if not target.is_file():
             raise FileNotFoundError(f"No artifact named {target.name}.")
         text = target.read_text(encoding="utf-8", errors="replace")
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        meta = self._load_index().get(target.name) or ArtifactMetadata(
+        meta = self._load_index(directory).get(target.name) or ArtifactMetadata(
             name=target.name, summary="(not indexed)", sha256=digest, size=len(text)
         )
         if meta.sha256 != digest:
-            meta = meta.model_copy(update={"summary": f"{meta.summary} (edited since written)",
-                                           "sha256": digest})
+            meta = meta.model_copy(
+                update={"summary": f"{meta.summary} (edited since written)", "sha256": digest}
+            )
         return meta, text
+
+    def read_artifact(self, name: str) -> tuple[ArtifactMetadata, str]:
+        """Metadata and text; the metadata's `sha256` is re-checked against the file."""
+        try:
+            return self._read_from_dir(self.directory, name)
+        except FileNotFoundError:
+            fb = self._safe_fallback_dir()
+            if fb is not None:
+                return self._read_from_dir(fb, name)
+            raise
 
 
 __all__ = [

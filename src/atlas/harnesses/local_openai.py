@@ -426,6 +426,7 @@ def _build_tool_registry(
     repo_map: bool = False,
     history: FileHistoryManager | None = None,
     include_undo: bool = False,
+    state_workspace: Path | None = None,
 ) -> ToolRegistry:
     """The build tools as a `ToolRegistry`: reads run in parallel, writes take file locks."""
     registry = ToolRegistry()
@@ -524,7 +525,9 @@ def _build_tool_registry(
     if repo_map:
 
         async def lookup(query: str = "", **_extra: Any) -> str:
-            return lookup_repo_map(resolved_app_dir, str(query or ""))
+            return lookup_repo_map(
+                resolved_app_dir, str(query or ""), state_workspace=state_workspace
+            )
 
         fn = LOOKUP_REPO_MAP_SCHEMA["function"]
         registry.register(

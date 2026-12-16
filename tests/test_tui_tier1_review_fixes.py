@@ -258,13 +258,16 @@ def test_write_private_text_modes(tmp_path):
 
 
 def test_copy_backup_never_follows_a_planted_symlink(monkeypatch, tmp_path):
+    from atlas.state_paths import project_state_dir
+
     monkeypatch.setenv("ATLAS_NO_OSC52", "1")
     monkeypatch.delenv("ATLAS_COPY_FILE", raising=False)
     ws = tmp_path / "ws"
-    (ws / ".atlas").mkdir(parents=True)
+    ws.mkdir()
+    state_dir = project_state_dir(ws, create=True)
     victim = tmp_path / "zshrc"
     victim.write_text("export PATH=x", encoding="utf-8")
-    (ws / ".atlas" / "last-copy.txt").symlink_to(victim)
+    (state_dir / "last-copy.txt").symlink_to(victim)
     with pytest.raises(ValueError):
         copy_text("reply", workspace=ws)
     assert victim.read_text(encoding="utf-8") == "export PATH=x"
@@ -294,16 +297,21 @@ async def test_copy_to_an_existing_file_asks_first(monkeypatch, tmp_path):
 
 
 def test_artifacts_and_lessons_stay_inside_the_workspace(tmp_path):
+    from atlas.state_paths import project_state_dir
+
     ws = tmp_path / "ws"
     ws.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (ws / ".atlas").symlink_to(elsewhere, target_is_directory=True)
-    store = ArtifactStore(workspace_artifacts_dir(ws), root=ws)
-    with pytest.raises(ValueError, match="outside"):
+    # Symlinked project state dir under ATLAS_HOME must be refused for both artifacts and lessons.
+    state_dir = project_state_dir(ws, create=False)
+    state_dir.parent.mkdir(parents=True, exist_ok=True)
+    state_dir.symlink_to(elsewhere, target_is_directory=True)
+    store = ArtifactStore(workspace_artifacts_dir(ws), root=state_dir)
+    with pytest.raises(ValueError, match="symlink|outside"):
         store.write_artifact("plan.md", "# p", summary="p")
     (ws / "a.py").write_text("x", encoding="utf-8")
-    with pytest.raises(ValueError, match="outside"):
+    with pytest.raises(ValueError, match="symlink|outside"):
         LessonStore().upsert(ws, "a.py", LessonSection(title="t", explanation="e"))
     assert not any(elsewhere.rglob("*.md")) and not any(elsewhere.rglob("*.json"))
 

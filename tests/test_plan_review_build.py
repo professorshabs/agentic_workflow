@@ -281,7 +281,7 @@ async def test_existing_plan_md_is_kept_unless_you_say_overwrite(monkeypatch, tm
     artifact = workspace_artifacts_dir(sess.real_workspace) / "plan.md"
     assert not (sess.workspace / ".atlas").exists()
     assert "Add login form" in artifact.read_text(encoding="utf-8")
-    assert "your PLAN.md is untouched" in console.export_text()
+    assert "your PLAN.md is untouched" in " ".join(console.export_text().split())
 
 
 async def test_saying_yes_overwrites_and_atlas_owned_plan_is_not_asked_about_again(

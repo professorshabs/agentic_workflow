@@ -75,6 +75,9 @@ class SessionMetadata(StrictModel):
     # Owning session whose `<session_id>/worktree` directory & base ref are in use (carried
     # across `/clear` while a worktree stays active).
     worktree_owner_session_id: str | None = None
+    # Set on an old session when `/clear` transfers its active worktree to a newer session,
+    # preventing explicit `atlas --resume <old_id>` from reattaching or deleting it.
+    worktree_transferred_to: str | None = None
 
 
 def _ensure_dir_0700(path: Path) -> None:

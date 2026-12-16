@@ -21,6 +21,7 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import Field
 
 from atlas.engine.delegation import FilteredRollout
+from atlas.engine.policy import agy_sensitive_scan_cache
 from atlas.harnesses import (
     AntigravityCLIAdapter,
     ClaudeCodeAdapter,
@@ -378,80 +379,87 @@ async def run_supervisors_structured(
             name=sup_name, model=res.used_model, harness=res.harness, data=data, usage=res
         )
 
-    coros: list[Coroutine[Any, Any, StructuredReply[ModelT]]] = [
-        _ask_one(harness, sup_name, model_id)
-        for harness, model_id, sup_name in selected
-    ]
-    raw_results = await asyncio.gather(*coros, return_exceptions=True)
+    def _add_notice(msg: str) -> None:
+        if msg not in run.notices:
+            run.notices.append(msg)
 
-    if has_agy:
-        after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-        run.mutated = diff_workspace_hashes(before_hashes, after_hashes)
+    with agy_sensitive_scan_cache(on_warning=_add_notice):
+        coros: list[Coroutine[Any, Any, StructuredReply[ModelT]]] = [
+            _ask_one(harness, sup_name, model_id)
+            for harness, model_id, sup_name in selected
+        ]
+        raw_results = await asyncio.gather(*coros, return_exceptions=True)
 
-    failed_slots: list[tuple[str, str, str]] = []
-    for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
-        if isinstance(outcome, BaseException):
-            run.notices.append(f"Supervisor '{name}' unavailable: {short_error(outcome)}")
-            run.replies.append(
-                StructuredReply(name=name, model=model_id, harness=harness, error=str(outcome))
-            )
-            failed_slots.append((harness, model_id, name))
-        else:
-            run.replies.append(outcome)
+        if has_agy:
+            after_hashes = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
+            run.mutated = diff_workspace_hashes(before_hashes, after_hashes)
 
-    if failed_slots and fallbacks:
-        fb_lookup = {k.strip().lower(): list(v) for k, v in fallbacks.items() if k.strip()}
-        attempted: set[str] = {name.lower() for _, _, name in selected}
-        agy_used_in_fb: list[str] = []
-        for harness, model_id, name in failed_slots:
-            candidates = (
-                fb_lookup.get(name.lower())
-                or fb_lookup.get(model_id.lower())
-                or fb_lookup.get(harness.lower())
-                or []
-            )
-            for raw_fb in candidates:
-                fb_spec = resolve_harness_model(raw_fb)
-                if fb_spec is None:
-                    run.notices.append(f"Unknown fallback supervisor '{raw_fb}'; skipping.")
-                    continue
-                fb_harness, fb_model_id, fb_name = fb_spec
-                if fb_name.lower() in attempted:
-                    continue
-                attempted.add(fb_name.lower())
-                fb_before = (
-                    snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-                    if provider_needs_readonly_hash_guard(fb_harness)
-                    else {}
+        failed_slots: list[tuple[str, str, str]] = []
+        for (harness, model_id, name), outcome in zip(selected, raw_results, strict=True):
+            if isinstance(outcome, BaseException):
+                run.notices.append(f"Supervisor '{name}' unavailable: {short_error(outcome)}")
+                run.replies.append(
+                    StructuredReply(name=name, model=model_id, harness=harness, error=str(outcome))
                 )
-                try:
-                    fb_reply = await _ask_one(fb_harness, fb_name, fb_model_id)
-                except BaseException as fb_exc:
-                    run.notices.append(
-                        f"Fallback supervisor '{fb_name}' for '{name}' unavailable: "
-                        f"{short_error(fb_exc)}"
+                failed_slots.append((harness, model_id, name))
+            else:
+                run.replies.append(outcome)
+
+        if failed_slots and fallbacks:
+            fb_lookup = {k.strip().lower(): list(v) for k, v in fallbacks.items() if k.strip()}
+            attempted: set[str] = {name.lower() for _, _, name in selected}
+            agy_used_in_fb: list[str] = []
+            for harness, model_id, name in failed_slots:
+                candidates = (
+                    fb_lookup.get(name.lower())
+                    or fb_lookup.get(model_id.lower())
+                    or fb_lookup.get(harness.lower())
+                    or []
+                )
+                for raw_fb in candidates:
+                    fb_spec = resolve_harness_model(raw_fb)
+                    if fb_spec is None:
+                        run.notices.append(f"Unknown fallback supervisor '{raw_fb}'; skipping.")
+                        continue
+                    fb_harness, fb_model_id, fb_name = fb_spec
+                    if fb_name.lower() in attempted:
+                        continue
+                    attempted.add(fb_name.lower())
+                    fb_before = (
+                        snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
+                        if provider_needs_readonly_hash_guard(fb_harness)
+                        else {}
                     )
-                    run.replies.append(
-                        StructuredReply(
-                            name=fb_name,
-                            model=fb_model_id,
-                            harness=fb_harness,
-                            error=str(fb_exc),
+                    try:
+                        fb_reply = await _ask_one(fb_harness, fb_name, fb_model_id)
+                    except BaseException as fb_exc:
+                        run.notices.append(
+                            f"Fallback supervisor '{fb_name}' for '{name}' unavailable: "
+                            f"{short_error(fb_exc)}"
                         )
-                    )
-                    continue
-                finally:
-                    if provider_needs_readonly_hash_guard(fb_harness):
-                        agy_used_in_fb.append(fb_name)
-                        fb_after = snapshot_file_hashes(resolved_ws, skip_escaping_symlinks=True)
-                        for changed in diff_workspace_hashes(fb_before, fb_after):
-                            if changed not in run.mutated:
-                                run.mutated.append(changed)
-                run.notices.append(f"Supervisor '{name}' failed; fell back to '{fb_name}'.")
-                run.replies.append(fb_reply)
-                break
-        if agy_used_in_fb and run.mutated:
-            selected = [*selected, *[("agy", n, n) for n in agy_used_in_fb]]
+                        run.replies.append(
+                            StructuredReply(
+                                name=fb_name,
+                                model=fb_model_id,
+                                harness=fb_harness,
+                                error=str(fb_exc),
+                            )
+                        )
+                        continue
+                    finally:
+                        if provider_needs_readonly_hash_guard(fb_harness):
+                            agy_used_in_fb.append(fb_name)
+                            fb_after = snapshot_file_hashes(
+                                resolved_ws, skip_escaping_symlinks=True
+                            )
+                            for changed in diff_workspace_hashes(fb_before, fb_after):
+                                if changed not in run.mutated:
+                                    run.mutated.append(changed)
+                    run.notices.append(f"Supervisor '{name}' failed; fell back to '{fb_name}'.")
+                    run.replies.append(fb_reply)
+                    break
+            if agy_used_in_fb and run.mutated:
+                selected = [*selected, *[("agy", n, n) for n in agy_used_in_fb]]
 
     if run.mutated:
         guarded = [n for h, _, n in selected if provider_needs_readonly_hash_guard(h)]
@@ -925,10 +933,15 @@ async def review_answer_parallel(
             name=name, model=res.used_model, harness=res.harness, review=review, usage=res
         )
 
+    def _add_review_notice(msg: str) -> None:
+        if msg not in notices:
+            notices.append(msg)
+
     try:
-        outcomes = await asyncio.gather(
-            *(_review(h, m, n) for h, m, n in selected), return_exceptions=True
-        )
+        with agy_sensitive_scan_cache(on_warning=_add_review_notice):
+            outcomes = await asyncio.gather(
+                *(_review(h, m, n) for h, m, n in selected), return_exceptions=True
+            )
     except BaseException:
         for edit in edits.values():
             edit.copies.cleanup()

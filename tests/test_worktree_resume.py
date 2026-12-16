@@ -405,6 +405,111 @@ async def test_clear_carries_worktree_over_and_preserves_resume_after_apply(
     assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 3\n"
 
 
+async def test_resuming_old_session_after_clear_does_not_reattach_or_delete_transferred_worktree(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(_CFG, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    orig_id = meta.session_id
+
+    sess1, _ = _make_session(repo, store, meta, cfg, use_worktree=True)
+    wt = sess1.worktree_dir
+    assert wt is not None
+    (wt / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    # /clear transfers ownership from orig_id -> new_id.
+    assert await sess1.handle_slash("clear", [], "") == "continue"
+    new_id = sess1.meta.session_id
+    sess1._cleanup_worktree_on_exit()
+    assert wt.is_dir()
+
+    # Explicitly resuming the pre-/clear old session must NOT attach or allow deleting `wt`.
+    old_meta, _ = store.load_session(orig_id)
+    assert old_meta.worktree_transferred_to == new_id
+    sess_old, buf_old = _make_session(repo, store, old_meta, cfg, use_worktree=False)
+    assert sess_old.worktree_dir is None
+    assert sess_old.workspace == repo.resolve()
+    assert new_id in buf_old.getvalue()
+    with pytest.raises(RuntimeError, match="transferred"):
+        sess_old.enable_worktree()
+    # Calling disable_worktree on old session is a no-op and leaves the worktree intact.
+    sess_old.disable_worktree(remove=True)
+    assert wt.is_dir()
+    assert (wt / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # The owning new session still reattaches and can finish / disable it cleanly.
+    new_meta, _ = store.load_session(new_id)
+    sess_new, _ = _make_session(repo, store, new_meta, cfg, use_worktree=False)
+    assert sess_new.worktree_dir == wt
+    sess_new.disable_worktree(remove=True)
+    assert not wt.exists()
+
+    # Once the transferred worktree is gone, resuming the old session with `--worktree` clears the
+    # stale pointer and creates a fresh worktree instead of silently ignoring `--worktree`.
+    old_meta2, _ = store.load_session(orig_id)
+    sess_old2, buf_old2 = _make_session(repo, store, old_meta2, cfg, use_worktree=True)
+    assert sess_old2.worktree_dir is not None and sess_old2.worktree_dir.is_dir()
+    assert "transferred" not in buf_old2.getvalue().lower()
+    old_meta3, _ = store.load_session(orig_id)
+    assert old_meta3.worktree_transferred_to is None
+    sess_old2.disable_worktree(remove=True)
+
+
+async def test_double_clear_preserves_transfer_guard_on_intermediate_session(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(_CFG, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    s1_id = meta.session_id
+
+    sess, _ = _make_session(repo, store, meta, cfg, use_worktree=True)
+    wt = sess.worktree_dir
+    assert wt is not None
+    (wt / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    assert await sess.handle_slash("clear", [], "") == "continue"
+    s2_id = sess.meta.session_id
+    assert await sess.handle_slash("clear", [], "") == "continue"
+    s3_id = sess.meta.session_id
+    sess._cleanup_worktree_on_exit()
+    assert wt.is_dir()
+
+    # Resuming intermediate S2 must still recognize the physical S1/worktree and point to S3.
+    s2_meta, _ = store.load_session(s2_id)
+    assert s2_meta.worktree_owner_session_id == s1_id
+    assert s2_meta.worktree_transferred_to == s3_id
+    sess_s2, buf_s2 = _make_session(repo, store, s2_meta, cfg, use_worktree=False)
+    assert sess_s2.worktree_dir is None
+    assert s3_id in buf_s2.getvalue()
+    with pytest.raises(RuntimeError, match=s3_id):
+        sess_s2.enable_worktree()
+    sess_s2.disable_worktree(remove=True)
+    assert wt.is_dir()
+    s2_reloaded, _ = store.load_session(s2_id)
+    assert s2_reloaded.worktree_owner_session_id == s1_id
+    assert s2_reloaded.worktree_transferred_to == s3_id
+
+    # S3 still owns and can remove the worktree; afterwards S2 clears both stale fields.
+    s3_meta, _ = store.load_session(s3_id)
+    sess_s3, _ = _make_session(repo, store, s3_meta, cfg, use_worktree=False)
+    assert sess_s3.worktree_dir == wt
+    sess_s3.disable_worktree(remove=True)
+    assert not wt.exists()
+
+    s2_after, _ = store.load_session(s2_id)
+    sess_s2_after, _ = _make_session(repo, store, s2_after, cfg, use_worktree=False)
+    assert sess_s2_after.worktree_dir is None
+    s2_clean, _ = store.load_session(s2_id)
+    assert s2_clean.worktree_transferred_to is None
+    assert s2_clean.worktree_owner_session_id is None
+
+
 def test_missing_base_ref_falls_back_to_head_with_warning_notice(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     cfg = tmp_path / "cfg.yaml"

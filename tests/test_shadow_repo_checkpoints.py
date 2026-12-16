@@ -498,6 +498,68 @@ def test_prune_old_shadow_repos_keeps_newest_and_excluded_and_preserves_transcri
     assert not (newer_idle / "shadow-git").exists()
 
 
+def test_prune_old_shadow_repos_scopes_keep_last_per_project(tmp_path: Path) -> None:
+    sessions_root = tmp_path / "sessions_multi"
+    sessions_root.mkdir()
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    a_dirs: list[Path] = []
+    b_dirs: list[Path] = []
+    # Project A has 4 older sessions; Project B has 4 newer sessions.
+    for i in range(4):
+        sa = sessions_root / f"a-{i}"
+        (sa / "shadow-git" / "objects").mkdir(parents=True)
+        (sa / "shadow-git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (sa / "session.json").write_text(
+            json.dumps({"cwd": str(proj_a.resolve())}), encoding="utf-8"
+        )
+        t = 1_700_000_000 + i * 10
+        os.utime(sa / "shadow-git", (t, t))
+        a_dirs.append(sa)
+
+    for i in range(4):
+        sb = sessions_root / f"b-{i}"
+        (sb / "shadow-git" / "objects").mkdir(parents=True)
+        (sb / "shadow-git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (sb / "session.json").write_text(
+            json.dumps({"cwd": str(proj_b.resolve())}), encoding="utf-8"
+        )
+        t = 1_800_000_000 + i * 10
+        os.utime(sb / "shadow-git", (t, t))
+        b_dirs.append(sb)
+
+    # Corrupt/binary session.json and NUL-byte cwd must not abort pruning of valid sessions.
+    corrupt_bin = sessions_root / "corrupt-bin"
+    (corrupt_bin / "shadow-git" / "objects").mkdir(parents=True)
+    (corrupt_bin / "session.json").write_bytes(b"\xff\xfe\x00not-utf8")
+    corrupt_nul = sessions_root / "corrupt-nul"
+    (corrupt_nul / "shadow-git" / "objects").mkdir(parents=True)
+    (corrupt_nul / "session.json").write_text(json.dumps({"cwd": "bad\x00path"}), encoding="utf-8")
+
+    # Global call keeps keep_last=2 per project (so Project B never wipes out Project A).
+    removed = prune_old_shadow_repos(sessions_root, keep_last=2)
+    assert removed == 4
+    assert not (a_dirs[0] / "shadow-git").exists()
+    assert not (a_dirs[1] / "shadow-git").exists()
+    assert (a_dirs[2] / "shadow-git").is_dir()
+    assert (a_dirs[3] / "shadow-git").is_dir()
+    assert not (b_dirs[0] / "shadow-git").exists()
+    assert not (b_dirs[1] / "shadow-git").exists()
+    assert (b_dirs[2] / "shadow-git").is_dir()
+    assert (b_dirs[3] / "shadow-git").is_dir()
+
+    # Scoped workspace call prunes only Project B, leaving Project A untouched.
+    removed_b = prune_old_shadow_repos(sessions_root, keep_last=1, workspace=proj_b)
+    assert removed_b == 1
+    assert (a_dirs[2] / "shadow-git").is_dir()
+    assert (a_dirs[3] / "shadow-git").is_dir()
+    assert not (b_dirs[2] / "shadow-git").exists()
+    assert (b_dirs[3] / "shadow-git").is_dir()
+
+
 async def test_rewind_files_surfaces_last_restore_error_when_shadow_pruned(tmp_path: Path) -> None:
     import io
     import shutil

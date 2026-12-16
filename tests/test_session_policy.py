@@ -900,3 +900,80 @@ def test_agy_sensitive_scanner_overflow_collapses_common_parent_never_drops_secr
     assert _covered(root_f / "services" / "api" / "config" / ".env", rules_f)
     assert _covered(root_f / "pkg_209" / "cert.pem", rules_f)
     assert warnings_f and "max_rules=200" in warnings_f[0]
+
+    # Case 3 (deepest-first): 30 modules under src/modNN/keys/ (5 .pem each = 150) +
+    # 60 tests/caseNN/.env = 210 priority-0 secrets. Deepest-first collapses just 3 keys/
+    # folders (saving 12 rules -> 198 <= 200), keeping src/ and src/mod00/app.py readable.
+    ws_deep = tmp_path / "ws_deep"
+    for i in range(30):
+        kdir = ws_deep / "src" / f"mod{i:02d}" / "keys"
+        kdir.mkdir(parents=True)
+        (ws_deep / "src" / f"mod{i:02d}" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        for j in range(5):
+            (kdir / f"k{j}.pem").write_text("KEY\n", encoding="utf-8")
+    for i in range(60):
+        tdir = ws_deep / "tests" / f"case{i:02d}"
+        tdir.mkdir(parents=True)
+        (tdir / ".env").write_text("S=1\n", encoding="utf-8")
+
+    root_d = ws_deep.resolve()
+    rules_d = agy_sensitive_read_deny_rules(ws_deep, max_rules=200)
+    assert len(rules_d) <= 200
+    assert f"read_file({root_d / 'src'})" not in rules_d
+    assert not _covered(root_d / "src" / "mod00" / "app.py", rules_d)
+    assert _covered(root_d / "src" / "mod00" / "keys" / "k0.pem", rules_d)
+    assert _covered(root_d / "src" / "mod29" / "keys" / "k4.pem", rules_d)
+    assert _covered(root_d / "tests" / "case59" / ".env", rules_d)
+
+
+def test_agy_sensitive_scan_cache_reuses_scan_within_scope_and_resets_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import os
+
+    from atlas.engine.policy import agy_sensitive_read_deny_rules, agy_sensitive_scan_cache
+
+    ws = tmp_path / "cached_ws"
+    ws.mkdir()
+    for i in range(205):
+        (ws / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
+    (ws / ".env").write_text("S=1\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+    scan_calls = 0
+
+    def counting_scandir(path: object = ".") -> object:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    notices: list[str] = []
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        with agy_sensitive_scan_cache(on_warning=notices.append):
+            r1 = agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+            calls_after_first = scan_calls
+            r2 = agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+    assert r1 == r2
+    assert scan_calls == calls_after_first
+    assert len(notices) == 1 and "max_rules=200" in notices[0]
+    assert not caplog.records
+
+    # If an explicit on_warning caller populates the cache first, a subsequent caller relying on
+    # cache.on_warning must still receive the cached warning once (deduped across repeats).
+    cache_sink: list[str] = []
+    explicit_sink: list[str] = []
+    with agy_sensitive_scan_cache(on_warning=cache_sink.append):
+        agy_sensitive_read_deny_rules(
+            ws, max_rules=200, deny_vendor_dirs=True, on_warning=explicit_sink.append
+        )
+        assert len(explicit_sink) == 1
+        assert not cache_sink
+        agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+        agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+    assert len(cache_sink) == 1 and "max_rules=200" in cache_sink[0]
+
+    # Outside the context scope, new files are immediately visible (never stale across turns).
+    (ws / "fresh.key").write_text("K\n", encoding="utf-8")
+    r3 = agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
+    assert f"read_file({ws.resolve() / 'fresh.key'})" in r3

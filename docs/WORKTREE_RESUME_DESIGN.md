@@ -60,10 +60,11 @@ class WorktreeLoadResult:
 5. Return `status="attached", worktree_dir=worktree_dir.resolve(), base_commit=base_commit, owner_repo=owner`.
 
 ### 3.2 Persisted state in `src/atlas/tui/session.py`
-Add three optional fields to `SessionMetadata` (backward-compatible defaults so old `session.json` files load untouched):
+Add four optional fields to `SessionMetadata` (backward-compatible defaults so old `session.json` files load untouched):
 - `worktree_active: bool = False`
 - `worktree_base_commit: str | None = None`
 - `worktree_owner_session_id: str | None = None` (set when `/clear` carries an active worktree over to a new session so `apply_worktree()`, `disable_worktree()`, and `atlas -c` all target the owning `<owner_id>/worktree` directory and `refs/atlas/sessions/<owner_id>/base` ref)
+- `worktree_transferred_to: str | None = None` (recorded on the pre-`/clear` session so explicitly resuming `<old_id>` refuses to reattach or delete the worktree now owned by the newer session; cleared automatically once that worktree is removed)
 
 Update & save (`self.store.save_metadata(self.meta)`) on every lifecycle transition in `AtlasInteractiveSession`:
 - `enable_worktree()` / `_attach_worktree(...)` → `worktree_active = True`, `worktree_base_commit = base_commit`, `worktree_owner_session_id = effective_owner`

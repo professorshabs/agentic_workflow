@@ -10,13 +10,16 @@ even `turbo`) and no "never confirm" policy can allow it.
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import difflib
 import json
 import logging
 import os
 import re
 import shlex
-from collections.abc import Callable, Collection, Iterable, Sequence
+import threading
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -831,6 +834,38 @@ def _symlink_target_status(
     return None, None
 
 
+@dataclass
+class _AgySensitiveScanCache:
+    """Per-turn/per-burst cache and notice sink for `agy_sensitive_read_deny_rules`."""
+
+    on_warning: Callable[[str], None] | None = None
+    entries: dict[tuple[Path, int, bool], tuple[list[str], list[str]]] = field(default_factory=dict)
+    emitted_warnings: set[str] = field(default_factory=set)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_ACTIVE_AGY_SCAN_CACHE: contextvars.ContextVar[_AgySensitiveScanCache | None] = (
+    contextvars.ContextVar("_ACTIVE_AGY_SCAN_CACHE", default=None)
+)
+
+
+@contextlib.contextmanager
+def agy_sensitive_scan_cache(
+    *, on_warning: Callable[[str], None] | None = None
+) -> Iterator[None]:
+    """Reuse sensitive-path scans and route warnings within a read-only turn or supervisor burst.
+
+    Scoped via `ContextVar` so concurrent `asyncio.gather` supervisors share one filesystem walk
+    and route overflow warnings into `notices`, while subsequent turns always see fresh files.
+    """
+    cache = _AgySensitiveScanCache(on_warning=on_warning)
+    token = _ACTIVE_AGY_SCAN_CACHE.set(cache)
+    try:
+        yield
+    finally:
+        _ACTIVE_AGY_SCAN_CACHE.reset(token)
+
+
 def _collapse_high_priority_overflow(
     collected: dict[Path, tuple[int, int]],
     *,
@@ -839,10 +874,11 @@ def _collapse_high_priority_overflow(
 ) -> list[Path]:
     """Fold excess priority-0 paths into nearest common parent folders until `<= max_rules`.
 
-    Never drops a priority-0 secret: repeatedly collapses the non-root ancestor covering the
-    most priority-0 paths (breaking ties by deepest ancestor, then path order). If more than
-    `max_rules` disjoint top-level priority-0 paths still remain, collapses fail-closed to
-    `root` so zero secrets are left readable.
+    Never drops a priority-0 secret: repeatedly collapses the deepest non-root ancestor covering
+    at least 2 priority-0 paths (breaking ties by largest count covered, then path order) and
+    stops as soon as `<= max_rules`, avoiding unnecessary collapse of large top-level source
+    trees like `src/`. If more than `max_rules` disjoint top-level priority-0 paths still
+    remain, collapses fail-closed to `root` so zero secrets are left readable.
     """
     high = {p: seq for p, (prio, seq) in collected.items() if prio == 0}
     if len(high) <= max_rules:
@@ -860,14 +896,13 @@ def _collapse_high_priority_overflow(
         if not candidates:
             collected.clear()
             collected[root] = (0, 0)
-            collapsed_parents.append(root)
-            return collapsed_parents
+            return [root]
 
         best_anc, members = min(
             candidates,
             key=lambda item: (
-                -len(item[1]),
                 -len(item[0].relative_to(root).parts),
+                -len(item[1]),
                 item[0].as_posix(),
             ),
         )
@@ -879,6 +914,7 @@ def _collapse_high_priority_overflow(
                 del collected[existing]
         high[best_anc] = min_seq
         collected[best_anc] = (0, min_seq)
+        collapsed_parents = [p for p in collapsed_parents if not p.is_relative_to(best_anc)]
         collapsed_parents.append(best_anc)
     return collapsed_parents
 
@@ -920,6 +956,30 @@ def agy_sensitive_read_deny_rules(
             return []
     except (OSError, RuntimeError):
         return []
+
+    cache = _ACTIVE_AGY_SCAN_CACHE.get()
+    cache_key = (root, max_rules, deny_vendor_dirs)
+    if cache is not None:
+        with cache.lock:
+            cached = cache.entries.get(cache_key)
+        if cached is not None:
+            cached_rules, cached_warnings = cached
+            target_warning = on_warning or cache.on_warning
+            if target_warning is not None:
+                use_cache_dedup = (
+                    cache.on_warning is not None and target_warning == cache.on_warning
+                )
+                for wmsg in cached_warnings:
+                    if use_cache_dedup:
+                        with cache.lock:
+                            if wmsg in cache.emitted_warnings:
+                                continue
+                            cache.emitted_warnings.add(wmsg)
+                    try:
+                        target_warning(wmsg)
+                    except Exception:
+                        logger.warning("%s", wmsg)
+            return list(cached_rules)
 
     collapse_threshold = min(_AGY_DIR_COLLAPSE_THRESHOLD, max(2, max_rules // 4))
     collected: dict[Path, tuple[int, int]] = {}  # path -> (priority, seq)
@@ -1079,10 +1139,23 @@ def agy_sensitive_read_deny_rules(
             _record(fpath, priority=prio)
         queue.extend(dirs_to_visit)
 
+    emitted_messages: list[str] = []
+    effective_warning = on_warning or (cache.on_warning if cache is not None else None)
+
     def _emit_warning(msg: str) -> None:
-        if on_warning is not None:
+        emitted_messages.append(msg)
+        if effective_warning is not None:
+            if (
+                cache is not None
+                and cache.on_warning is not None
+                and effective_warning == cache.on_warning
+            ):
+                with cache.lock:
+                    if msg in cache.emitted_warnings:
+                        return
+                    cache.emitted_warnings.add(msg)
             try:
-                on_warning(msg)
+                effective_warning(msg)
             except Exception:
                 logger.warning("%s", msg)
         else:
@@ -1121,7 +1194,11 @@ def agy_sensitive_read_deny_rules(
             f"({truncated_rules} lower-priority path(s) left without individual deny rules: "
             f"{sample}{extra})"
         )
-    return [f"read_file({path})" for path, _ in ordered[:max_rules]]
+    result = [f"read_file({path})" for path, _ in ordered[:max_rules]]
+    if cache is not None:
+        with cache.lock:
+            cache.entries[cache_key] = (list(result), list(emitted_messages))
+    return result
 
 
 def agy_readonly_settings(
@@ -1696,6 +1773,7 @@ __all__ = [
     "agy_permission_settings",
     "agy_readonly_settings",
     "agy_sensitive_read_deny_rules",
+    "agy_sensitive_scan_cache",
     "is_protected_system_path",
     "is_sensitive_relative_path",
     "make_harness_approver",

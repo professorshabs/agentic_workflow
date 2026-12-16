@@ -969,16 +969,40 @@ def prune_old_worktrees(
     return removed
 
 
+def _session_project_key(session_dir: Path) -> str:
+    """Normalized project `cwd` key from `<session_dir>/session.json`, or `""` if absent."""
+    meta_path = session_dir / "session.json"
+    if meta_path.is_symlink() or not meta_path.is_file():
+        return ""
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    raw_cwd = raw.get("cwd")
+    if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+        return ""
+    stripped = raw_cwd.strip()
+    try:
+        return str(Path(stripped).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return stripped
+
+
 def prune_old_shadow_repos(
     sessions_root: Path,
     *,
     keep_last: int = 20,
     exclude: Iterable[Path] = (),
+    workspace: Path | None = None,
 ) -> int:
-    """Remove the oldest per-session `shadow-git/` checkpoint repos beyond `keep_last`.
+    """Remove the oldest per-session `shadow-git/` checkpoint repos beyond `keep_last` per project.
 
-    Preserves `session.json` and `transcript.jsonl`, skips symlinks, and never removes any
-    session directory (or shadow repo) listed in `exclude`.
+    When `workspace` is given, prunes only sessions whose `session.json` `cwd` matches
+    `workspace.resolve()`. When `workspace` is `None`, groups sessions by their project `cwd`
+    so working in one repository never prunes another project's checkpoint history. Preserves
+    `session.json` and `transcript.jsonl`, skips symlinks, and never removes anything in `exclude`.
     """
     if not sessions_root.is_dir():
         return 0
@@ -986,7 +1010,13 @@ def prune_old_shadow_repos(
     for p in exclude:
         with contextlib.suppress(OSError):
             skip.add(p.resolve())
-    candidates: list[tuple[int, Path]] = []
+    target_project: str | None = None
+    if workspace is not None:
+        try:
+            target_project = str(workspace.resolve())
+        except OSError:
+            target_project = str(workspace)
+    buckets: dict[str, list[tuple[int, Path]]] = {}
     for entry in sessions_root.iterdir():
         if entry.is_symlink() or not entry.is_dir():
             continue
@@ -996,20 +1026,25 @@ def prune_old_shadow_repos(
         try:
             if entry.resolve() in skip or shadow.resolve() in skip:
                 continue
+            project_key = _session_project_key(entry)
+            if target_project is not None and project_key != target_project:
+                continue
             mtime_ns = shadow.stat().st_mtime_ns
             meta = entry / "checkpoints.json"
             if not meta.is_symlink() and meta.is_file():
                 with contextlib.suppress(OSError):
                     mtime_ns = max(mtime_ns, meta.stat().st_mtime_ns)
-            candidates.append((mtime_ns, shadow))
+            buckets.setdefault(project_key, []).append((mtime_ns, shadow))
         except OSError:
             continue
-    candidates.sort(key=lambda item: item[0], reverse=True)
     removed = 0
-    for _mtime, shadow in candidates[max(0, keep_last) :]:
-        shutil.rmtree(shadow, ignore_errors=True)
-        if not shadow.exists():
-            removed += 1
+    keep = max(0, keep_last)
+    for candidates in buckets.values():
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, shadow in candidates[keep:]:
+            shutil.rmtree(shadow, ignore_errors=True)
+            if not shadow.exists():
+                removed += 1
     return removed
 
 

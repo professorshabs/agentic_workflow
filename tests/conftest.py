@@ -37,7 +37,11 @@ def _no_real_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _private_trust_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never read or change the developer's real `~/.atlas/trusted-folders.json`."""
+    """Never read or change the developer's real `~/.atlas/` state in tests."""
+    atlas_home = tmp_path / ".atlas-home"
+    monkeypatch.setenv("ATLAS_HOME", str(atlas_home))
+    monkeypatch.delenv("ATLAS_LEDGER_FILE", raising=False)
+    monkeypatch.delenv("ATLAS_COPY_FILE", raising=False)
     monkeypatch.setenv("ATLAS_TRUST_FILE", str(tmp_path / "trusted-folders.json"))
 
 

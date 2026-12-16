@@ -94,14 +94,32 @@ def test_argument_completion(tmp_path):
 
 
 def test_artifact_completion_lists_saved_artifacts(tmp_path: Path):
-    folder = tmp_path / ".atlas" / "artifacts"
-    folder.mkdir(parents=True)
-    (folder / "plan.md").write_text("x", encoding="utf-8")
-    (folder / "design.md").write_text("x", encoding="utf-8")
-    (folder / "index.json").write_text("{}", encoding="utf-8")
+    from atlas.artifacts import ArtifactStore, workspace_artifacts_dir
+    from atlas.state_paths import project_state_dir
+
+    # Legacy `.atlas/artifacts` and state-home `~/.atlas/projects/<key>/artifacts` both complete.
+    legacy = tmp_path / ".atlas" / "artifacts"
+    legacy.mkdir(parents=True)
+    (legacy / "legacy.md").write_text("x", encoding="utf-8")
+    (legacy / "index.json").write_text("{}", encoding="utf-8")
+
+    store = ArtifactStore(
+        workspace_artifacts_dir(tmp_path),
+        root=project_state_dir(tmp_path),
+        ensure_root=lambda: project_state_dir(tmp_path, create=True),
+    )
+    store.write_artifact("plan.md", "x", summary="p")
+    store.write_artifact("design.md", "x", summary="d")
+
     comp = AtlasCompleter(tmp_path)
-    assert _complete(comp, "/artifact ") == ["design.md", "plan.md"]
+    assert _complete(comp, "/artifact ") == ["design.md", "legacy.md", "plan.md"]
     assert _complete(comp, "/artifact pl") == ["plan.md"]
+
+    # In a worktree, anchoring `state_workspace=tmp_path` still completes the real repo's artifacts.
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    wt_comp = AtlasCompleter(wt, state_workspace=tmp_path)
+    assert _complete(wt_comp, "/artifact ") == ["design.md", "legacy.md", "plan.md"]
 
 
 def test_shell_escape_and_shortcuts_parsing():

@@ -28,6 +28,7 @@ from atlas.review_lenses import (
     select_lenses,
 )
 from atlas.skills import SkillMatch, rank_skills_for_text, skills_named_in_text
+from atlas.state_paths import project_state_dir
 
 from .effort import bar_model_label
 from .models import (
@@ -345,7 +346,20 @@ class PlanWorkflow:
 
     @property
     def artifacts(self) -> ArtifactStore:
-        return ArtifactStore(workspace_artifacts_dir(self.s.workspace), root=self.s.workspace)
+        real = self.s.real_workspace
+        return ArtifactStore(
+            workspace_artifacts_dir(real),
+            root=project_state_dir(real),
+            fallback_dir=real / ".atlas" / "artifacts",
+            fallback_root=real,
+            ensure_root=lambda: project_state_dir(real, create=True),
+        )
+
+    def _plan_inside_workspace(self, plan_path: Path) -> bool:
+        try:
+            return plan_path.resolve().is_relative_to(self.s.workspace.resolve())
+        except OSError:
+            return False
 
     async def run(
         self,
@@ -574,11 +588,17 @@ class PlanWorkflow:
                 f"Asking {label} to check {rel} against the review and the requirements...",
                 style="cyan",
             )
+            verify_reqs = topic
+            if not self._plan_inside_workspace(plan_path):
+                verify_reqs = (
+                    f"{topic}\n\n"
+                    f"Revised plan contents (stored outside workspace at {rel}):\n\n{current}"
+                )
             try:
                 run = await verify_plan_revision(
                     plan_file=rel,
                     workspace=self.s.workspace,
-                    requirements=topic,
+                    requirements=verify_reqs,
                     items=items,
                     supervisor=verifier,
                     claude_adapter=self._claude,
@@ -932,11 +952,22 @@ class PlanWorkflow:
             style="cyan",
         )
         fallbacks = self._supervisor_fallbacks()
+        review_ctx = self._review_context(topic)
+        if not self._plan_inside_workspace(plan_path):
+            try:
+                inline_plan = plan_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                inline_plan = ""
+            if inline_plan:
+                review_ctx = (
+                    f"{review_ctx}\n\nPlan to review (stored outside workspace at {rel}):"
+                    f"\n\n{inline_plan}"
+                )
         try:
             review = await review_plan_parallel(
                 question=_PLAN_REVIEW_QUESTION.format(path=rel),
                 workspace=self.s.workspace,
-                context_summary=self._review_context(topic),
+                context_summary=review_ctx,
                 relevant_files=[rel],
                 supervisors=sups,
                 lenses=lenses,
@@ -1022,6 +1053,10 @@ class PlanWorkflow:
             style="green",
         )
         prompt = _IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"])
+        if not self._plan_inside_workspace(plan_path):
+            prompt = (
+                f"{prompt}\n\nPlan contents (stored outside workspace at {rel}):\n\n{text}"
+            )
         if place == "folder":
             await self.s.handle_chat_turn(prompt, knowledge_query=topic)
             return

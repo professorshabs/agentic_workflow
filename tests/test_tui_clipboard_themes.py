@@ -77,12 +77,16 @@ def test_copy_text_writes_0600_backup_native_clipboard_and_osc52_gating(monkeypa
     monkeypatch.delenv("ATLAS_NO_OSC52", raising=False)
     osc_buf = io.StringIO()
 
+    from atlas.state_paths import project_copy_backup_path
+
     res = copy_text("hello secret", workspace=ws, osc_stream=osc_buf)
     assert res.route == "pbcopy+osc52"
     assert sent[0][0] == ["/usr/bin/pbcopy"]
     assert sent[0][1] == b"hello secret"
-    assert (ws / ".atlas" / "last-copy.txt").read_text(encoding="utf-8") == "hello secret"
-    assert (os.stat(ws / ".atlas" / "last-copy.txt").st_mode & 0o777) == 0o600
+    assert not (ws / ".atlas").exists()
+    backup = project_copy_backup_path(ws)
+    assert backup.read_text(encoding="utf-8") == "hello secret"
+    assert (os.stat(backup).st_mode & 0o777) == 0o600
     b64 = base64.b64encode(b"hello secret").decode("ascii")
     assert f"\x1b]52;c;{b64}\x07" in osc_buf.getvalue()
 
@@ -125,10 +129,13 @@ async def test_slash_copy_and_export_mask_secrets_and_reject_traversal(monkeypat
     assert "escapes" in console.export_text().lower() or "outside" in console.export_text().lower()
     assert not (tmp_path / "evil.md").exists()
 
-    # /export masks secrets and enforces 0600
+    # /export masks secrets and enforces 0600 under ~/.atlas/projects/<key>/exports/
+    from atlas.state_paths import project_exports_dir
+
     await sess.handle_slash("export", [], "")
-    export_file = sess.workspace / ".atlas" / "exports" / f"{sess.meta.session_id[:12]}.md"
+    export_file = project_exports_dir(sess.real_workspace) / f"{sess.meta.session_id[:12]}.md"
     assert export_file.is_file()
+    assert not (sess.workspace / ".atlas" / "exports").exists()
     txt = export_file.read_text(encoding="utf-8")
     assert "first q" in txt and "reply two clean" in txt
     assert "[REDACTED:TOK]" in txt and "top-secret-999" not in txt

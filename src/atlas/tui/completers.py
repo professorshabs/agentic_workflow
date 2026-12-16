@@ -10,6 +10,7 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 
 from atlas.harnesses.base import _WORKSPACE_IGNORED_DIRS
+from atlas.state_paths import safe_existing_project_state_dir
 
 from .models import (
     harness_completion_choices,
@@ -168,8 +169,9 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
 class AtlasCompleter(Completer):
     """Completes `/commands` at line start and `@path` mentions anywhere."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, *, state_workspace: Path | None = None) -> None:
         self.workspace = workspace.resolve()
+        self.state_workspace = (state_workspace or workspace).resolve()
 
     def _workspace_files(self, limit: int = 400) -> list[str]:
         files: list[str] = []
@@ -187,12 +189,31 @@ class AtlasCompleter(Completer):
         return files
 
     def _artifact_completions(self, partial: str) -> Iterable[Completion]:
-        folder = self.workspace / ".atlas" / "artifacts"
-        if not folder.is_dir():
-            return
-        for path in sorted(folder.glob("*.md")):
-            if path.name.startswith(partial):
-                yield Completion(path.name, start_position=-len(partial), display_meta="artifact")
+        candidates: list[Path] = []
+        state_dir = safe_existing_project_state_dir(self.state_workspace)
+        if state_dir is not None:
+            art = state_dir / "artifacts"
+            if not art.is_symlink() and art.is_dir():
+                candidates.append(art)
+        legacy_parent = self.state_workspace / ".atlas"
+        legacy_art = legacy_parent / "artifacts"
+        if (
+            not legacy_parent.is_symlink()
+            and not legacy_art.is_symlink()
+            and legacy_art.is_dir()
+        ):
+            try:
+                if legacy_art.resolve().is_relative_to(self.state_workspace):
+                    candidates.append(legacy_art)
+            except OSError:
+                pass
+        names: set[str] = set()
+        for folder in candidates:
+            for path in folder.glob("*.md"):
+                if not path.is_symlink() and path.is_file() and path.name.startswith(partial):
+                    names.add(path.name)
+        for name in sorted(names):
+            yield Completion(name, start_position=-len(partial), display_meta="artifact")
 
     def get_completions(
         self, document: Document, complete_event: object

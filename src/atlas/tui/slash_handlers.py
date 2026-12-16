@@ -31,7 +31,8 @@ async def handle_generate_skill_command(
     """Handle `/generate-skill` preview, model execution, and install workflow."""
     from atlas.router import TokenBudgetExceededError
     from atlas.schemas import TokenUsageSummary
-    from atlas.telemetry import DEFAULT_LEDGER, append_ledger, ledger_entry, summarize_usage
+    from atlas.state_paths import default_ledger_path
+    from atlas.telemetry import append_ledger, ledger_entry, summarize_usage
 
     tokens = shlex.split(raw_arg) if raw_arg.strip() else []
     dry_run = False
@@ -188,8 +189,9 @@ async def handle_generate_skill_command(
         summary=usage_obj,
         created_at=started_at,
         completed_at=datetime.now(UTC).isoformat(),
+        workspace=str(sess.real_workspace.resolve()),
     )
-    append_ledger(sess.workspace / DEFAULT_LEDGER, entry)
+    append_ledger(default_ledger_path(), entry)
 
     if not val_report.passed:
         for val_err in val_report.errors:

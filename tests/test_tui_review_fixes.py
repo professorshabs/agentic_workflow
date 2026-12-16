@@ -632,11 +632,15 @@ async def test_supervise_and_handoff_reach_the_chat_ledger(monkeypatch, tmp_path
     expected_total = sum(int(c["total_tokens"]) for c in sess.session_calls)
     assert sess.meta.total_tokens == expected_total
 
+    from atlas.state_paths import default_ledger_path
+
     sess._flush_chat_ledger()
-    ledger = sess.workspace / "usage" / "ledger.jsonl"
+    assert not (sess.workspace / "usage" / "ledger.jsonl").exists()
+    ledger = default_ledger_path()
     entry = json.loads(ledger.read_text().strip().splitlines()[-1])
     assert entry["mode"] == "chat"
     assert entry["total_tokens"] == expected_total
+    assert entry["workspace"] == str(sess.real_workspace.resolve())
 
 
 # ---------------------------------------------------------------------------------------------

@@ -7,7 +7,7 @@ Two tiers:
    so it never disturbs the prompt-prefix cache.
 2. `lookup_repo_map(query)`: a lazy, on-demand view of one file or symbol with its
    1-hop neighbours (what it imports, what imports it, which tests cover it) and any
-   matching `.atlas/lessons.json` notes.
+   matching `/learn` lessons (`~/.atlas/projects/<key>/lessons.json`).
 
 Atlas builds the map deterministically using the stdlib `ast` module for Python and small
 regexes for TypeScript/JavaScript/Go, using `.ua/`-inspired fingerprinting as design
@@ -321,7 +321,12 @@ def build_or_load_repo_map(
 
 
 def lookup_repo_map(
-    workspace_root: Path, query: str, *, cache_path: Path | None = None, max_matches: int = 5
+    workspace_root: Path,
+    query: str,
+    *,
+    cache_path: Path | None = None,
+    max_matches: int = 5,
+    state_workspace: Path | None = None,
 ) -> str:
     """One file or symbol with its 1-hop neighbours and matching lessons (untrusted-wrapped)."""
     repo = load_repo_map(workspace_root, cache_path=cache_path)
@@ -370,9 +375,9 @@ def lookup_repo_map(
             if rel in [str(f) for f in files if f]:
                 title = lesson.get("section") or lesson.get("title") or "lesson"
                 out.append(f"lesson ({title}): {str(lesson.get('body') or '')[:600]}")
-        # Fresh `/learn` lessons (`.atlas/lessons.json`); a lesson whose file changed since it
-        # was written is skipped.
-        fresh = store.render(workspace_root, rel)
+        # Fresh `/learn` lessons (`~/.atlas/projects/<key>/lessons.json`, with legacy fallback);
+        # a lesson whose file changed since it was written is skipped.
+        fresh = store.render(workspace_root, rel, state_workspace=state_workspace)
         if fresh:
             out.append(fresh)
     return wrap_untrusted_tool_result("\n".join(out), source="repo_map")

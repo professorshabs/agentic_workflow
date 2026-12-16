@@ -165,7 +165,10 @@ async def test_plan_is_read_only_saved_and_approval_binds_hash(monkeypatch, tmp_
     assert calls[0]["permission_mode"] == "read-only" and calls[0]["allow_shell"] is False
     assert calls[1]["permission_mode"] == "ask"  # restored for the implementation turn
     assert sess.meta.permissions == "ask"
-    folder = sess.workspace / ".atlas" / "artifacts"
+    from atlas.artifacts import workspace_artifacts_dir
+
+    folder = workspace_artifacts_dir(sess.real_workspace)
+    assert not (sess.workspace / ".atlas").exists()
     plan_text = (sess.workspace / "PLAN.md").read_text(encoding="utf-8")
     assert plan_text.startswith("# Plan: add login") and "Test first" in plan_text
     assert (folder / "plan.md").read_text(encoding="utf-8") == plan_text
@@ -191,7 +194,9 @@ async def test_plan_revise_then_cancel(monkeypatch, tmp_path):
     await sess.handle_slash("plan", ["login"], "login")
     assert len(calls) == 2
     assert "Feedback: use OAuth" in calls[1]["user_text"]
-    assert not (sess.workspace / ".atlas" / "artifacts" / "plan.approval.json").exists()
+    from atlas.artifacts import workspace_artifacts_dir
+
+    assert not (workspace_artifacts_dir(sess.real_workspace) / "plan.approval.json").exists()
     assert "nothing changed" in console.export_text()
 
 
@@ -406,7 +411,12 @@ async def test_grill_me_one_question_at_a_time_then_design_md(monkeypatch, tmp_p
     asked = _answers(monkeypatch, sess, ["", "3"], confirms=[False])
     await sess.handle_slash("grill-me", ["todo", "app"], "todo app")
 
-    design = (sess.workspace / ".atlas" / "artifacts" / "design.md").read_text(encoding="utf-8")
+    from atlas.artifacts import workspace_artifacts_dir
+
+    design = (workspace_artifacts_dir(sess.real_workspace) / "design.md").read_text(
+        encoding="utf-8"
+    )
+    assert not (sess.workspace / ".atlas").exists()
     assert "1. **Where is data stored?** — SQLite" in design
     assert "2. **Auth?** — OAuth (recommended: Magic link)" in design
     assert "Q: Where is data stored?\nA: SQLite" in prompts[1]  # earlier answers fed back

@@ -496,7 +496,10 @@ async def test_the_whole_review_reaches_the_reviser(monkeypatch, tmp_path):
     for i in range(15):
         assert f"Finding {i} " in revision and f"Do {i}" in revision
     assert "Published quality measures" in revision and "Maturity window" in revision
-    review_md = (sess.workspace / ".atlas" / "artifacts" / "review.md").read_text("utf-8")
+    from atlas.artifacts import workspace_artifacts_dir
+
+    review_md = (workspace_artifacts_dir(sess.real_workspace) / "review.md").read_text("utf-8")
+    assert not (sess.workspace / ".atlas").exists()
     assert "Finding 14" in review_md and "[truncated]" not in review_md
     roles = [c["role"] for c in sess.session_calls]
     assert "chat_supervisor" in roles
@@ -589,7 +592,10 @@ async def test_the_gate_revises_only_unaddressed_items_and_stops_after_two_revis
     assert "Published quality measures" in status and "[high]" in status
     out = console.export_text()
     assert "Still open after 2 revisions" in out and "Published quality measures" in out
-    review_md = (sess.workspace / ".atlas" / "artifacts" / "review.md").read_text("utf-8")
+    from atlas.artifacts import workspace_artifacts_dir
+
+    review_md = (workspace_artifacts_dir(sess.real_workspace) / "review.md").read_text("utf-8")
+    assert not (sess.workspace / ".atlas").exists()
     assert "Still open" in review_md
 
 

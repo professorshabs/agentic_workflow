@@ -3,6 +3,7 @@ import asyncio
 import importlib
 import json
 import logging
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,12 +35,14 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "run_skill_gen_pipeline": ("atlas.skill_gen", "run_skill_gen_pipeline"),
     "source_display_path": ("atlas.skill_gen", "source_display_path"),
     "append_ledger": ("atlas.telemetry", "append_ledger"),
+    "filter_ledger_by_workspace": ("atlas.telemetry", "filter_ledger_by_workspace"),
     "ledger_entry": ("atlas.telemetry", "ledger_entry"),
     "ledger_totals": ("atlas.telemetry", "ledger_totals"),
     "read_ledger": ("atlas.telemetry", "read_ledger"),
     "render_ledger_report_md": ("atlas.telemetry", "render_ledger_report_md"),
     "render_token_report_md": ("atlas.telemetry", "render_token_report_md"),
     "summarize_usage": ("atlas.telemetry", "summarize_usage"),
+    "default_ledger_path": ("atlas.state_paths", "default_ledger_path"),
     "check_product_contract": ("atlas.verify", "check_product_contract"),
     "check_test_hygiene": ("atlas.verify", "check_test_hygiene"),
     "verify_app": ("atlas.verify", "verify_app"),
@@ -99,8 +102,11 @@ def _add_ledger_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--ledger",
         type=Path,
-        default=Path(DEFAULT_LEDGER),
-        help=f"append this run's token totals to a project ledger (default: {DEFAULT_LEDGER})",
+        default=None,
+        help=(
+            "append this run's token totals to a ledger file "
+            "(default: ~/.atlas/usage/ledger.jsonl)"
+        ),
     )
     p.add_argument("--no-ledger", action="store_true", help="do not write to the ledger")
 
@@ -263,9 +269,20 @@ def main() -> None:
     tokens_parser.add_argument("--runs-root", type=Path, default=Path("runs"))
     tokens_parser.add_argument("--json", action="store_true")
     tokens_parser.add_argument(
-        "--all", action="store_true", help="every recorded run, from the project ledger"
+        "--all", action="store_true", help="every recorded run, from the usage ledger"
     )
-    tokens_parser.add_argument("--ledger", type=Path, default=Path(DEFAULT_LEDGER))
+    tokens_parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=None,
+        help="path to a ledger JSONL file (default: ~/.atlas/usage/ledger.jsonl)",
+    )
+    tokens_parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        help="filter `--all` ledger entries to a single workspace folder",
+    )
     tokens_parser.add_argument(
         "--session",
         type=str,
@@ -586,7 +603,28 @@ def main() -> None:
                 if meta.api_cost_usd is not None:
                     print(f"API-equivalent est.: ~${meta.api_cost_usd:.4f}")
         elif args.cmd == "tokens" and args.all:
-            entries = _cli_attr("read_ledger")(args.ledger)
+            ledger_path = (
+                args.ledger if args.ledger is not None else _cli_attr("default_ledger_path")()
+            )
+            entries = _cli_attr("read_ledger")(ledger_path)
+            has_env_ledger = bool(os.environ.get("ATLAS_LEDGER_FILE", "").strip())
+            used_legacy = False
+            if args.ledger is None and not has_env_ledger and not entries:
+                legacy_root = (args.project if args.project is not None else Path.cwd()).resolve()
+                legacy_path = legacy_root / DEFAULT_LEDGER
+                if (
+                    not legacy_path.is_symlink()
+                    and not legacy_path.parent.is_symlink()
+                    and legacy_path.is_file()
+                ):
+                    try:
+                        if legacy_path.resolve().is_relative_to(legacy_root):
+                            entries = _cli_attr("read_ledger")(legacy_path)
+                            used_legacy = bool(entries)
+                    except OSError:
+                        pass
+            if args.project is not None and not used_legacy:
+                entries = _cli_attr("filter_ledger_by_workspace")(entries, args.project)
             if args.json:
                 print(json.dumps(_cli_attr("ledger_totals")(entries), indent=2))
             else:
@@ -787,6 +825,9 @@ def main() -> None:
                 result.usage_summary or _cli_attr("summarize_usage")([])
             )
             if not args.no_ledger:
+                ledger_path = (
+                    args.ledger if args.ledger is not None else _cli_attr("default_ledger_path")()
+                )
                 entry = _cli_attr("ledger_entry")(
                     run_id=Path(result.run_dir).name,
                     mode="generate-skill",
@@ -798,8 +839,9 @@ def main() -> None:
                     summary=usage_obj,
                     created_at=started_at,
                     completed_at=datetime.now(UTC).isoformat(),
+                    workspace=str(Path.cwd().resolve()),
                 )
-                _cli_attr("append_ledger")(args.ledger, entry)
+                _cli_attr("append_ledger")(ledger_path, entry)
 
             if not val_report.passed:
                 for err in val_report.errors:

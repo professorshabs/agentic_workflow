@@ -494,6 +494,82 @@ async def test_agy_trusted_folder_truncation_emits_tui_notice_event_and_renders(
     assert "scanner cap reached: pub_200.crt" in buf.getvalue()
 
 
+async def test_readonly_agy_supervisor_routes_overflow_warning_to_notices_not_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pydantic import BaseModel
+
+    from atlas.harnesses.process_group import MockCLIRunner
+    from atlas.tui.supervisors import run_supervisors_structured
+
+    class _Reply(BaseModel):
+        summary: str
+
+    ws = tmp_path / "sup_ws"
+    ws.mkdir()
+    for i in range(205):
+        (ws / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    ok_payload = json.dumps({"status": "SUCCESS", "response": '{"summary": "ok"}'})
+    runner = MockCLIRunner(
+        binaries={"agy": "/fake/agy"},
+        responses=[
+            (0, "1.5.20\n", ""),
+            (0, "--settings\n", ""),
+            (0, ok_payload, ""),
+            (0, "1.5.20\n", ""),
+            (0, "--settings\n", ""),
+            (0, ok_payload, ""),
+        ],
+    )
+    adapter = AntigravityCLIAdapter(runner=runner)
+
+    import atlas.harnesses.antigravity as agy_mod
+
+    real_scandir = os.scandir
+    real_readonly = agy_mod.agy_readonly_settings
+    in_readonly = False
+    settings_calls = 0
+    policy_scan_calls = 0
+
+    def counting_readonly(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal in_readonly, settings_calls
+        settings_calls += 1
+        in_readonly = True
+        try:
+            return real_readonly(*args, **kwargs)
+        finally:
+            in_readonly = False
+
+    def counting_scandir(path: object = ".") -> object:
+        nonlocal policy_scan_calls
+        if in_readonly and str(path) == str(ws.resolve()):
+            policy_scan_calls += 1
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(agy_mod, "agy_readonly_settings", counting_readonly)
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    with caplog.at_level("WARNING", logger="atlas.engine.policy"):
+        run = await run_supervisors_structured(
+            supervisors=["neon-medium", "carbon-medium"],
+            system="s",
+            user_prompt="u",
+            output_model=_Reply,
+            workspace=ws,
+            agy_adapter=adapter,
+        )
+    assert len(run.replies) == 2
+    assert all(r.data is not None for r in run.replies)
+    # Both parallel agy supervisors requested settings, but the workspace was scanned once;
+    # the overflow notice surfaced cleanly once in run.notices and never hit stderr logging.
+    assert settings_calls == 2
+    assert policy_scan_calls == 1
+    cap_notices = [n for n in run.notices if "max_rules=200" in n]
+    assert len(cap_notices) == 1
+    assert not caplog.records
+
+
 async def test_agy_run_structured_recovers_once_when_denied_action_produces_empty_response(
     tmp_path: Path,
 ) -> None:

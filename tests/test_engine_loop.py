@@ -462,29 +462,6 @@ async def test_litellm_transport_maps_responses_and_retries():
     assert resp.usage["prompt_tokens"] == 7 and resp.cost_usd == 0.001
 
 
-async def test_local_build_registry_repairs_gemma_arguments(tmp_path):
-    from atlas.engine.tools import ToolCallRequest
-    from atlas.harnesses.local_openai import _build_tool_registry
-
-    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
-    registry = _build_tool_registry(tmp_path.resolve(), allow_shell=False, protected_lower=set())
-    out = await registry.execute_batch(
-        [
-            ToolCallRequest(id="1", name="read_file",
-                            arguments={"file_path": '"a.py"', "start_line": "1", "junk": 1}),
-            ToolCallRequest(
-                id="2",
-                name="edit_file",
-                arguments={"path": "a.py", "old_string": "x = 1", "new_string": "x = 2"},
-            ),
-            ToolCallRequest(id="3", name="run_command", arguments={"command": "ls"}),
-        ],
-        caps=LOCAL,
-    )
-    assert out[0].content.startswith("1: x = 1") and not out[0].is_error
-    assert out[1].mutated and (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
-    assert out[2].is_error and "run_command is disabled" in out[2].content
-
 
 async def test_loop_logs_user_dispatch_tools_and_clears_verify_on_wrapped_exit_zero(tmp_path):
     from atlas.engine.trajectory import TrajectoryLog

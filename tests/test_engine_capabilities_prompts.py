@@ -1,4 +1,4 @@
-"""Model capabilities, error classification and the cache-tiered prompt registry (A4, A8)."""
+"""Model capabilities, error classification and cache-friendly prompt helpers (A4, A8)."""
 
 from __future__ import annotations
 
@@ -17,12 +17,7 @@ from atlas.engine.capabilities import (
     translate_ollama_error,
 )
 from atlas.engine.prompts import (
-    CacheTier,
-    CallableSection,
-    PromptRegistry,
-    TextSection,
     apply_anthropic_cache_control,
-    create_registry,
     normalize_assistant_tool_calls,
     normalize_tool_call_arguments,
 )
@@ -137,40 +132,6 @@ def test_translate_ollama_errors_are_actionable():
     assert "out of memory" in oom and "ollama stop" in oom
     other = translate_ollama_error(RuntimeError("weird"), model="m")
     assert other.startswith("Ollama error: weird")
-
-
-def test_registry_freezes_dynamic_block_after_turn_zero():
-    calls = {"n": 0}
-
-    def env(ctx):
-        calls["n"] += 1
-        return f"date: {ctx['date']}"
-
-    reg = PromptRegistry()
-    reg.register(TextSection("role", "You build apps."))
-    reg.register(CallableSection("env", env))
-    reg.register(TextSection("rules", "Run tests.", when=lambda ctx: ctx.get("rules", True)))
-
-    first = reg.render_blocks({"date": "2026-11-30"})
-    second = reg.render_blocks({"date": "2026-12-01"})
-    assert first == second == ("You build apps.\n\nRun tests.", "date: 2026-11-30")
-    assert calls["n"] == 1
-    reg.refresh()
-    assert reg.render_blocks({"date": "2026-12-01"})[1] == "date: 2026-12-01"
-    assert reg.render({"rules": False}).startswith("You build apps.\n\ndate:")
-    with pytest.raises(ValueError):
-        reg.register(TextSection("role", "again"))
-    assert reg.names == ["role", "env", "rules"]
-    assert CacheTier.STATIC.value == "static"
-
-
-def test_create_registry_kinds():
-    reg = create_registry("build")
-    static, dynamic = reg.render_blocks({"workspace": "/w", "date": "d", "platform": "Darwin"})
-    assert "builder" in static
-    assert "workspace: /w" in dynamic and "platform: Darwin" in dynamic
-    with pytest.raises(ValueError):
-        create_registry("nope")
 
 
 def test_tool_call_arguments_are_canonical():

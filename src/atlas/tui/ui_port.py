@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .pickers import PickerOption
+from .pickers import PickerOption, parse_multi_picker_reply, parse_picker_reply
 
 if TYPE_CHECKING:
     from .app import AtlasInteractiveSession
@@ -95,37 +95,6 @@ class SessionTerminalUI:
         )
 
 
-def _match_picker_reply(
-    raw: str,
-    options: Sequence[PickerOption],
-    shortcuts: dict[str, str] | None = None,
-) -> PickerOption | None:
-    token = raw.strip()
-    if not token:
-        return None
-    low = token.lower()
-    if shortcuts:
-        mapped = shortcuts.get(low)
-        if mapped is not None:
-            for opt in options:
-                if opt.value == mapped:
-                    return opt
-            return None
-    if token.isdigit():
-        idx = int(token) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    for opt in options:
-        if (
-            opt.value == token
-            or opt.value.lower() == low
-            or opt.label == token
-            or opt.label.lower() == low
-        ):
-            return opt
-    return None
-
-
 class ScriptedUI:
     """Deterministic in-memory `TerminalUI` adapter for offline tests (zero monkeypatching)."""
 
@@ -138,7 +107,11 @@ class ScriptedUI:
         answers: Sequence[str | Callable[[], Any]] = (),
         interactive: bool = True,
         interactive_picker: bool | None = None,
+        strict: bool = True,
     ) -> None:
+        # `strict` (default): running out of scripted answers fails the test instead of
+        # answering with a default it never meant to rely on. `strict=False` allows that.
+        self._strict = strict
         self._picks: list[str | None] = list(picks)
         self._multi_picks: list[Sequence[str] | None] = list(multi_picks)
         self._confirms: list[bool] = list(confirms)
@@ -159,6 +132,10 @@ class ScriptedUI:
     def use_interactive_picker(self) -> bool:
         return self._interactive_picker
 
+    def _exhausted(self, kind: str, title: str) -> None:
+        if self._strict:
+            raise AssertionError(f"ScriptedUI has no scripted {kind} left for {title!r}")
+
     def _pop_answer(self, default: str = "") -> str:
         if not self._answers:
             return default
@@ -170,11 +147,16 @@ class ScriptedUI:
     async def confirm_yes_no(self, question: str) -> bool:
         self.confirm_questions.append(question)
         self.prompts.append(question)
-        return self._confirms.pop(0) if self._confirms else False
+        if not self._confirms:
+            self._exhausted("confirm", question)
+            return False
+        return self._confirms.pop(0)
 
     async def ask(self, prompt: str, *, default: str = "") -> str:
         self.ask_prompts.append(prompt)
         self.prompts.append(prompt)
+        if not self._answers:
+            self._exhausted("answer", prompt)
         return self._pop_answer(default)
 
     async def pick_option(
@@ -194,9 +176,10 @@ class ScriptedUI:
             wanted = self._picks.pop(0)
             if wanted is None:
                 return None
-            return _match_picker_reply(wanted, options, shortcuts)
+            return parse_picker_reply(wanted, options, shortcuts=shortcuts)
         if not self._interactive_picker and self._answers:
-            return _match_picker_reply(self._pop_answer(""), options, shortcuts)
+            return parse_picker_reply(self._pop_answer(""), options, shortcuts=shortcuts)
+        self._exhausted("pick", title)
         return None
 
     async def pick_multiple_options(
@@ -211,27 +194,15 @@ class ScriptedUI:
             return None
         self.pick_titles.append(title)
         self.prompts.append(title)
-        raw_tokens: list[str] | None = None
         if self._multi_picks:
             wanted = self._multi_picks.pop(0)
             if wanted is None:
                 return None
-            raw_tokens = list(wanted)
-        elif not self._interactive_picker and self._answers:
-            raw = self._pop_answer("").strip()
-            if not raw:
-                return None
-            raw_tokens = raw.replace(",", " ").split()
-        if not raw_tokens:
-            return None
-        chosen: list[PickerOption] = []
-        seen_vals: set[str] = set()
-        for part in raw_tokens:
-            opt = _match_picker_reply(part, options)
-            if opt is not None and opt.value not in seen_vals:
-                seen_vals.add(opt.value)
-                chosen.append(opt)
-        return chosen or None
+            return parse_multi_picker_reply(",".join(wanted), options)
+        if not self._interactive_picker and self._answers:
+            return parse_multi_picker_reply(self._pop_answer(""), options)
+        self._exhausted("multi-pick", title)
+        return None
 
 
 __all__ = ["ScriptedUI", "SessionTerminalUI", "TerminalUI"]

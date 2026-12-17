@@ -1049,7 +1049,7 @@ class PlanWorkflow:
         where = "in a sandbox" if place == "sandbox" else f"in {self.s.workspace}"
         self.s.renderer.render_notice(
             f"Plan approved (sha256 {approval['sha256'][:12]}); building with "
-            f"{self.s.meta.driver} {where}.",
+            f"{bar_model_label(self.s.meta.driver)} {where}.",
             style="green",
         )
         prompt = _IMPLEMENT_PROMPT.format(path=rel, sha=approval["sha256"])

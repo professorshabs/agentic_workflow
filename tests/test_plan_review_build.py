@@ -224,7 +224,7 @@ async def test_build_uses_the_model_picked_and_switches_to_it(monkeypatch, tmp_p
     assert approval["file"] == "PLAN.md"
     assert approval["copy"] == "artifacts/plan.md"
     assert not (sess.workspace / ".atlas").exists()
-    assert "building with opus" in console.export_text()
+    assert "building with Claude Opus 5.5" in console.export_text()  # the label, not the id
 
 
 async def test_no_model_picked_keeps_the_plan_and_builds_nothing(monkeypatch, tmp_path):

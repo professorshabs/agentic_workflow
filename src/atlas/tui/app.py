@@ -659,6 +659,19 @@ class AtlasInteractiveSession:
             if problem is not None:
                 self.renderer.render_error(problem)
                 return False
+        if effort is not None and not restore_exact_effort:
+            # Check the requested effort before changing anything (`/model sonnet ultra`).
+            wanted = effort.strip().lower()
+            if wanted not in EFFORT_LEVELS:
+                self.renderer.render_error(f"Effort is one of: {' | '.join(EFFORT_LEVELS)}.")
+                return False
+            offered = effort_levels_for(target)
+            if offered and wanted not in offered:
+                self.renderer.render_notice(
+                    f"{bar_model_label(target)} has no {wanted} level; it offers "
+                    f"{' | '.join(offered)}."
+                )
+                return False
         if target == "gemma" and (
             self.bootstrap_result is None or not self.bootstrap_result.ready
         ):

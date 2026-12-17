@@ -16,6 +16,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -607,6 +608,10 @@ class _MockAnthropic(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     requests: list[dict[str, Any]] = []
     fail_status: int | None = None
+    # A request whose last user text holds `slow_marker` is answered after `delay` seconds;
+    # one holding `RUN-BASH` (before any tool result) asks for one `Bash` call.
+    slow_marker: str | None = None
+    delay: float = 0.0
 
     def log_message(self, *args: Any) -> None:
         return
@@ -635,6 +640,15 @@ class _MockAnthropic(BaseHTTPRequestHandler):
             return
         tools = [t.get("name") for t in req.get("tools", [])]
         structured = next((t for t in tools if t and "structured" in t.lower()), None)
+        msgs = req.get("messages") or []
+        users = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
+        last_user = json.dumps(users[-1]) if users else ""
+        marker = type(self).slow_marker
+        if marker and marker in last_user and type(self).delay:
+            time.sleep(type(self).delay)
+        wants_bash = (
+            "RUN-BASH" in last_user and "tool_result" not in last_user and "Bash" in tools
+        )
         usage = {
             "input_tokens": 5,
             "cache_creation_input_tokens": 100,
@@ -646,6 +660,12 @@ class _MockAnthropic(BaseHTTPRequestHandler):
                                      "input": {}}
             delta = {"type": "input_json_delta",
                      "partial_json": json.dumps({"verdict": "pass", "score": 9})}
+            stop = "tool_use"
+        elif wants_bash:
+            block = {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {}}
+            delta = {"type": "input_json_delta",
+                     "partial_json": json.dumps({"command": "touch atlas-live-ok.txt",
+                                                 "description": "create a marker file"})}
             stop = "tool_use"
         else:
             block = {"type": "text", "text": ""}
@@ -679,6 +699,8 @@ class _MockAnthropic(BaseHTTPRequestHandler):
 def mock_anthropic(monkeypatch, tmp_path):
     _MockAnthropic.requests = []
     _MockAnthropic.fail_status = None
+    _MockAnthropic.slow_marker = None
+    _MockAnthropic.delay = 0.0
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockAnthropic)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -743,6 +765,112 @@ async def test_real_claude_cli_against_mock_api(mock_anthropic, tmp_path):
         await adapter.run_structured(
             role="judge", model="opus", system="s", user="u", auth="api", timeout_seconds=120
         )
+
+
+@pytest.mark.skipif(
+    shutil.which("claude") is None or os.environ.get("ATLAS_CLAUDE_CONTRACT") != "1",
+    reason="set ATLAS_CLAUDE_CONTRACT=1 with `claude` on PATH to check the real CLI",
+)
+async def test_real_claude_live_session_against_mock_api(mock_anthropic, tmp_path):
+    """One `claude` process across turns, a steer, `--resume` on a config change, approvals."""
+    from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalRequest
+    from atlas.harnesses.claude_live import ClaudeLiveConfig, ClaudeLiveSessionManager
+    from atlas.harnesses.process_group import spawn_in_group
+
+    spawned: list[asyncio.subprocess.Process] = []
+
+    async def spawn(args: list[str], *, cwd: Path, env: dict[str, str]) -> Any:
+        proc = await spawn_in_group(
+            *args,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=16 * 1024 * 1024,
+        )
+        spawned.append(proc)
+        return proc
+
+    def request_with(marker: str) -> str:
+        found = [json.dumps(r) for r in mock_anthropic.requests if marker in json.dumps(r)]
+        assert found, f"no API request carried {marker}"
+        return found[-1]
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mgr = ClaudeLiveSessionManager(spawn_fn=spawn)
+    turn_kw: dict[str, Any] = {"timeout_seconds": 120, "idle_timeout_seconds": 60}
+    cfg = ClaudeLiveConfig(model="sonnet", cwd=ws, auth="api", tools=("Read", "Grep", "Glob"))
+    try:
+        t1, sid1, inv1 = await mgr.run_turn(cfg, "LIVE-ONE", **turn_kw)
+        t2, sid2, inv2 = await mgr.run_turn(cfg, "LIVE-TWO", session_id=sid1, **turn_kw)
+        assert (t1, t2) == ("MOCK_OK", "MOCK_OK") and sid1 and sid1 == sid2
+        assert len(spawned) == 1  # one process served both turns
+        assert "LIVE-ONE" in request_with("LIVE-TWO")  # ...as one conversation
+        # Claude reports running totals: the ledger's per-turn delta handles them.
+        assert inv2.total_tokens > inv1.total_tokens
+
+        # A steer during a text-only turn is answered as a turn of its own; the live session
+        # reads through it, so the next turn gets only its own answer.
+        mock_anthropic.slow_marker, mock_anthropic.delay = "LIVE-SLOW", 2.0
+        turn = asyncio.create_task(mgr.run_turn(cfg, "LIVE-SLOW", **turn_kw))
+        for _ in range(100):
+            if any("LIVE-SLOW" in json.dumps(r) for r in mock_anthropic.requests):
+                break
+            await asyncio.sleep(0.05)
+        assert mgr.steer("LIVE-STEER") is True
+        assert mgr.queued_steer_count == 1
+        t3, _, _ = await turn
+        assert t3 == "MOCK_OK\n\nMOCK_OK" and mgr.queued_steer_count == 0
+        t4, _, _ = await mgr.run_turn(cfg, "LIVE-AFTER", session_id=sid1, **turn_kw)
+        assert t4 == "MOCK_OK" and len(spawned) == 1
+        assert "LIVE-STEER" in request_with("LIVE-AFTER")
+
+        # A new effort starts a new process that resumes the conversation.
+        high = ClaudeLiveConfig(
+            model="sonnet", cwd=ws, auth="api", tools=("Read", "Grep", "Glob"), effort="high"
+        )
+        t5, sid5, _ = await mgr.run_turn(high, "LIVE-EFFORT", session_id=sid1, **turn_kw)
+        assert t5 == "MOCK_OK" and sid5 == sid1 and len(spawned) == 2
+        assert spawned[0].returncode is not None
+        assert "LIVE-ONE" in request_with("LIVE-EFFORT")
+
+        # Approvals go through the live process's bridge to this turn's approver.
+        asked: list[ApprovalRequest] = []
+
+        async def allow(req: ApprovalRequest) -> ApprovalDecision:
+            asked.append(req)
+            return ApprovalDecision(True)
+
+        with_bash = ClaudeLiveConfig(
+            model="sonnet",
+            cwd=ws,
+            auth="api",
+            permission_mode="default",
+            tools=("Read", "Grep", "Glob", "Bash"),
+            allowed_tools=("Read", "Grep", "Glob"),
+            has_approver=True,
+        )
+        t6, _, _ = await mgr.run_turn(
+            with_bash, "LIVE RUN-BASH", session_id=sid1, approver=allow, **turn_kw
+        )
+        assert t6 == "MOCK_OK" and len(spawned) == 3
+        assert [r.tool_name for r in asked] == ["Bash"]
+        assert asked[0].input.get("command") == "touch atlas-live-ok.txt"
+        assert (ws / "atlas-live-ok.txt").is_file()  # approved, so Claude ran it
+
+        # A conversation this `claude` doesn't have is started afresh once, with the summary.
+        lost = "00000000-0000-4000-8000-0000000000aa"
+        t7, sid7, inv7 = await mgr.run_turn(
+            cfg, "LIVE-LOST", session_id=lost, fallback_context="EARLIER-SUMMARY", **turn_kw
+        )
+        assert t7 == "MOCK_OK" and inv7.resumed_fresh is True
+        assert sid7 and sid7 not in (lost, sid1)
+        assert "EARLIER-SUMMARY" in request_with("LIVE-LOST")
+    finally:
+        await mgr.close()
+    assert all(p.returncode is not None for p in spawned)
 
 
 # --- `atlas doctor` end to end over the shipped hybrid profile -----------------------------

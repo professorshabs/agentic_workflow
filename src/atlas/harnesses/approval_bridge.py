@@ -77,6 +77,7 @@ class ApprovalBridge:
         self.handler = handler
         self.extra_mcp_servers = dict(extra_mcp_servers) if extra_mcp_servers else {}
         self.waiting_seconds = 0.0
+        self._wait_started: float | None = None
         self.requests: list[ApprovalRequest] = []
         self.denied: list[ApprovalRequest] = []
         self._lock = asyncio.Lock()
@@ -145,9 +146,20 @@ class ApprovalBridge:
         """Environment for `claude` so it waits for a person, not the 60 s MCP default."""
         return {"MCP_TOOL_TIMEOUT": str(APPROVAL_WAIT_MS)}
 
+    def paused_seconds(self) -> float:
+        """Seconds spent waiting for the user's answers, including a prompt still open.
+
+        `waiting_seconds` grows only once an answer comes; turn timeouts use this instead, so
+        an approval card left open never counts as the harness going silent.
+        """
+        started = self._wait_started
+        current = time.monotonic() - started if started is not None else 0.0
+        return self.waiting_seconds + current
+
     async def _decide(self, request: ApprovalRequest) -> ApprovalDecision:
         async with self._lock:
             started = time.monotonic()
+            self._wait_started = started
             try:
                 return await self.handler(request)
             except asyncio.CancelledError:
@@ -155,6 +167,7 @@ class ApprovalBridge:
             except Exception as exc:  # the chat's prompt failed: never allow by accident
                 return ApprovalDecision(False, f"Atlas could not ask the user ({exc}).")
             finally:
+                self._wait_started = None
                 self.waiting_seconds += time.monotonic() - started
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

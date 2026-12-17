@@ -19,6 +19,7 @@ from rich.console import Console
 from atlas.harnesses import HarnessInvocationResult
 from atlas.harnesses.antigravity import AntigravityCLIAdapter
 from atlas.harnesses.claude_code import ClaudeCodeAdapter
+from atlas.harnesses.claude_live import ClaudeLiveConfig, ClaudeLiveSessionManager
 from atlas.router import ModelRouter
 from atlas.tui import app as app_module
 from atlas.tui.app import AtlasInteractiveSession
@@ -78,15 +79,43 @@ def _record(
     return seen
 
 
+def _record_claude(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Record a Claude Code turn, one-shot or on the live process (`live=True`)."""
+    seen = _record(monkeypatch, ClaudeCodeAdapter, "claude_code")
+    one_shot = ClaudeCodeAdapter.run_chat_turn
+
+    async def fake_live(
+        self: Any, config: ClaudeLiveConfig, prompt_text: str, **kw: Any
+    ) -> Any:
+        return await one_shot(
+            ClaudeCodeAdapter(),
+            model=config.model,
+            prompt_text=prompt_text,
+            cwd=config.cwd,
+            tools=list(config.tools),
+            permission_mode=config.permission_mode,
+            allowed_tools=list(config.allowed_tools),
+            disallowed_tools=list(config.disallowed_tools),
+            effort=config.effort,
+            approver=kw.get("approver"),
+            session_id=kw.get("session_id"),
+            live=True,
+        )
+
+    monkeypatch.setattr(ClaudeLiveSessionManager, "run_turn", fake_live)
+    return seen
+
+
 async def test_claude_code_builds_in_the_sandbox_and_still_asks_for_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sess = _session(tmp_path, monkeypatch, "sonnet")
-    seen = _record(monkeypatch, ClaudeCodeAdapter, "claude_code")
+    seen = _record_claude(monkeypatch)
     sandbox = sess.enter_plan_sandbox("test -f src/horse.js")
 
     await sess.handle_chat_turn("continue with the build")
 
+    assert seen.get("live") is True  # build turns share one live `claude` process
     assert Path(seen["cwd"]).resolve() == sandbox.root.resolve()  # the sandbox, not a copy
     assert seen["permission_mode"] == "default"
     assert seen["approver"] is not None  # commands and web pages ask

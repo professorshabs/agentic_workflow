@@ -145,6 +145,9 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
     plan_review = chat.get("plan_review")
     if plan_review is not None and not isinstance(plan_review, bool):
         raise ValueError("chat.plan_review must be true or false")
+    live = chat.get("claude_live_session")
+    if live is not None and not isinstance(live, bool):
+        raise ValueError("chat.claude_live_session must be true or false")
     plan_verify = chat.get("plan_verify")
     if plan_verify is not None and not isinstance(plan_verify, bool):
         raise ValueError("chat.plan_verify must be true or false")

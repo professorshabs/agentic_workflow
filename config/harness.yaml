@@ -168,6 +168,7 @@ chat:
   agy_allow_commands: [brain context]  # commands headless agy may always run (it can't ask); your vault's rules start with `brain context`
   turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
   turn_idle_minutes: 15            # ...and the longest it may go without any output
+  claude_live_session: true        # Claude Code in your folder (trusted / worktree): keep one `claude` process across turns (false: start one per turn)
   plan_build_attempts: 3           # /plan sandbox build: build + fix turns before giving up
   plan_check_minutes: 20           # /plan sandbox build: time limit for the plan's check command
   plan_skills: 2                   # /plan: pick up to N chat skills that fit the requirements (0 = off)

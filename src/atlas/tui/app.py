@@ -50,6 +50,7 @@ from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_act
 from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.harnesses.approval_bridge import ApprovalHandler
+from atlas.harnesses.claude_live import ClaudeLiveSessionManager
 from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
     KnowledgeConfig,
@@ -294,6 +295,9 @@ class AtlasInteractiveSession:
         self._rate_limits: dict[str, QuotaWindow] = {}
         self._mcp_servers: dict[bool, AtlasHTTPMCPServer] = {}
         self._mcp_supervisor_calls_this_turn = 0
+        # One live `claude` process for Claude Code turns in the folder itself
+        # (docs/CLAUDE_LIVE_SESSION_DESIGN.md); stopped on exit, /clear and /trust changes.
+        self._claude_live = ClaudeLiveSessionManager()
         # Trusted folders (docs/FOLDER_TRUST_DESIGN.md): Claude Code and agy work in the
         # folder itself. Asked once per session, the first time a harness turn runs.
         self.trust = TrustStore()
@@ -667,6 +671,8 @@ class AtlasInteractiveSession:
             if not self.bootstrap_result.ready:
                 self.renderer.render_error(self.bootstrap_result.reason)
                 return False
+        if (spec := resolve_harness_model(target)) is None or spec[0] != "claude_code":
+            await self._close_claude_live()  # no Claude Code turns until switched back
         self.meta.driver = target
         if restore_exact_effort:
             self.meta.effort = effort
@@ -1174,6 +1180,7 @@ class AtlasInteractiveSession:
             folder=self._real_workspace.name or str(self._real_workspace),
             trusted=self.folder_trusted(),
             effort=self.chat_effort(),
+            queued_steers=self._claude_live.queued_steer_count,
         )
         # The border under the input line (the divider printed before the prompt is above).
         border = ("─" if self.renderer._use_unicode() else "-") * max(width, 10)
@@ -1905,6 +1912,11 @@ class AtlasInteractiveSession:
             await srv.close()
         self._mcp_servers.clear()
 
+    async def _close_claude_live(self) -> None:
+        """Stop the live Claude Code process; the next turn resumes the conversation."""
+        with contextlib.suppress(Exception):
+            await self._claude_live.close()
+
     def _harness_approver_factory(self, model: str) -> Callable[[Path], ApprovalHandler]:
         """Live approvals for a harness's commands and web pages, run in its copy `ws`."""
 
@@ -2414,6 +2426,9 @@ class AtlasInteractiveSession:
             for cmd, desc in SLASH_COMMANDS:
                 self.renderer.console.print(f"  [bold]{cmd:<14}[/] {desc}")
             return "continue"
+        if name == "trust" and args and args[0].lower() in ("on", "yes", "off", "no"):
+            # Claude moves between the folder and a copy: its process belongs to the old place.
+            await self._close_claude_live()
         if name in ERGONOMIC_COMMANDS:
             return await self.ergonomics.handle(name, args, raw_arg)
         if name == "copy":
@@ -2436,6 +2451,7 @@ class AtlasInteractiveSession:
             self.renderer.render_usage(self.meta, windows=list(seen.values()))
             return "continue"
         if name == "clear":
+            await self._close_claude_live()
             self._flush_chat_ledger()
             self.history.clear()
             self.pending_knowledge_context.clear()
@@ -3243,7 +3259,9 @@ class AtlasInteractiveSession:
             if ctx_parts:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
             self._mcp_supervisor_calls_this_turn = 0
-            hdrv = HarnessChatDriver(driver_name=drv, router=self.router)
+            hdrv = HarnessChatDriver(
+                driver_name=drv, router=self.router, claude_live_manager=self._claude_live
+            )
             harness_extra_kw: dict[str, Any] = {"on_event": _on_harness_event}
             if hdrv.provider == "claude_code":
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=True)
@@ -3723,6 +3741,8 @@ def run_tui(
             await sess.repl()
         finally:
             with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_claude_live(), timeout=6.0)
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
         return 0
 
@@ -3798,6 +3818,8 @@ def run_headless_prompt(
         finally:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess.bg_tasks.shutdown_all(), timeout=1.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_claude_live(), timeout=6.0)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
             set_active_secret_registry(prev_secrets)

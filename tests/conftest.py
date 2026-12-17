@@ -63,3 +63,22 @@ def _isolate_pid_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("ATLAS_DISABLE_BINARY_FALLBACK", "1")
     DEFAULT_QUOTA_GUARD.clear()
     clear_knowledge_caches()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_claude_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test never starts the real `claude` through the live Claude Code session.
+
+    Chat turns in a trusted folder, a worktree or a `/plan` sandbox go through
+    `ClaudeLiveSessionManager`: a test stubs its `run_turn` or passes its own `spawn_fn` (the
+    opt-in real-CLI contract test does too), so the owner's `claude` login is never used.
+    """
+    from atlas.harnesses import claude_live
+
+    async def refuse(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError(
+            "A test tried to start the real `claude` (live session): stub "
+            "ClaudeLiveSessionManager.run_turn or pass spawn_fn."
+        )
+
+    monkeypatch.setattr(claude_live, "_spawn_live_process", refuse)

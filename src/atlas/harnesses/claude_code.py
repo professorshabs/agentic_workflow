@@ -488,6 +488,14 @@ class ClaudeCodeAdapter(HarnessAdapter):
         which_fn = self._runner.which if self._runner is not None else shutil.which
         return resolve_cli_binary("claude", which_fn=which_fn)
 
+    def find_binary(self) -> str | None:
+        """The `claude` executable Atlas runs (PATH first, then the usual install folders)."""
+        return self._find_binary()
+
+    async def binary_version(self, binary: str, env: dict[str, str] | None = None) -> str | None:
+        """`claude --version` for `binary` (cached per binary file)."""
+        return await self._version(binary, env)
+
     async def _exec(
         self,
         args: list[str],
@@ -970,7 +978,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     run_env = {**run_env, **bridge.claude_env()}
 
                     def _paused() -> float:
-                        return bridge.waiting_seconds
+                        return bridge.paused_seconds()
 
                     paused = _paused
                 elif extra_mcp_servers:
@@ -1119,7 +1127,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 timeout_seconds=timeout_seconds,
                 cwd=cwd.resolve(),
                 input_text=prompt_text,
-                paused_seconds=lambda: bridge.waiting_seconds,
+                paused_seconds=bridge.paused_seconds,
             )
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
         envelope = _parse_envelope(out)

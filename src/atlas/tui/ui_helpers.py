@@ -107,6 +107,7 @@ def format_bottom_toolbar(
     folder: str | None = None,
     trusted: bool = False,
     effort: str | None = None,
+    queued_steers: int = 0,
 ) -> str:
     """Render the single-line composer toolbar fitting `width`.
 
@@ -114,6 +115,8 @@ def format_bottom_toolbar(
     effort on their own at the right ("auto · Gemini 4 Neon · high"). A transient hint (mode
     changed, draft stashed) replaces the line briefly. A user status line follows Atlas's own
     badges, never instead of them, so the mode, the stash and running jobs stay visible.
+    `queued_steers` (messages sent to a running Claude Code turn that it hasn't taken yet)
+    shows as `[queued]`.
     """
     if transient_hint:
         return f"  {transient_hint}"[: max(width - 2, 20)]
@@ -131,7 +134,13 @@ def format_bottom_toolbar(
         name = folder if len(folder) <= 24 else folder[:23] + "…"
         folder_lbl = f"{name} (trusted)" if trusted else name
     wide = width >= 72
+    queued_lbl = (
+        None
+        if queued_steers <= 0
+        else ("[queued]" if queued_steers == 1 else f"[queued {queued_steers}]")
+    )
     full = [
+        queued_lbl,
         folder_lbl,
         "worktree" if worktree else None,
         "sandbox" if sandbox else None,
@@ -143,6 +152,7 @@ def format_bottom_toolbar(
         "? shortcuts" if wide else "?",
     ]
     compact = [
+        queued_lbl,
         "wt" if worktree else None,
         "sandbox" if sandbox else None,
         "Stashed" if stashed else None,

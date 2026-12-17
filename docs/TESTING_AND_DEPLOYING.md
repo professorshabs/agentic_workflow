@@ -199,7 +199,8 @@ The `chat:` block of `config/harness.yaml`, with the shipped values. `atlas vali
 | `plan_model` | (none) | `/plan`: draft and revise with this model (e.g. `sonnet`), then switch back to the chat model. |
 | `agy_allow_commands` | `[]` (`[brain context]` in this repo's config) | Commands headless `agy` may always run, next to its built-in read-only ones (`ls`, `cat`, `grep` …). Plain commands only: no `*`, `sudo`, `rm` or shell operators. |
 | `turn_timeout_minutes` | `120` | Claude Code and `agy` chat turns: the longest a turn may take (time waiting for your approvals doesn't count). |
-| `turn_idle_minutes` | `15` | Claude Code and `agy` chat turns: stopped after this long without any output, however long the turn has run. A stopped turn's work is applied (`auto-edit`) or offered (`ask`). |
+| `turn_idle_minutes` | `15` | Claude Code and `agy` chat turns: stopped after this long without any output, however long the turn has run (an approval card waiting for you doesn't count). A stopped turn's work is applied (`auto-edit`) or offered (`ask`). |
+| `claude_live_session` | `true` | Claude Code working in the folder itself (trusted folder, worktree, `/plan` sandbox): keep one `claude` process across turns, started again with `--resume` when the model, effort, permissions or folders change. `false`: one `claude -p --resume` per turn. |
 | `effort` | `medium` | The chat model's effort: `low`, `medium`, `high`, `xhigh`, `max`. `/effort` changes it for the session. |
 | `plan_build_attempts` | `3` | `/plan` sandbox build: build and fix turns before Atlas stops and leaves the build in its sandbox. |
 | `plan_check_minutes` | `20` | `/plan` sandbox build: time limit for one run of the plan's check command (stopped after 10 minutes without output). |

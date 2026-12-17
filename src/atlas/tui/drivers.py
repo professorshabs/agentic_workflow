@@ -59,6 +59,7 @@ from atlas.harnesses import (
     HarnessInvocationResult,
 )
 from atlas.harnesses.approval_bridge import ApprovalHandler
+from atlas.harnesses.claude_live import ClaudeLiveConfig, ClaudeLiveSessionManager
 from atlas.harnesses.local_openai import make_local_summarizer, run_openai_tool_loop
 from atlas.harnesses.process_group import _pid_is_alive, write_temp_json_settings
 from atlas.isolated_workspace import IsolatedWorkspace, workspace_hashes
@@ -909,6 +910,7 @@ class HarnessChatDriver:
         router: ModelRouter,
         claude_adapter: ClaudeCodeAdapter | None = None,
         agy_adapter: AntigravityCLIAdapter | None = None,
+        claude_live_manager: ClaudeLiveSessionManager | None = None,
     ) -> None:
         resolved = resolve_harness_model(driver_name)
         if resolved is None:
@@ -918,6 +920,9 @@ class HarnessChatDriver:
         self.router = router
         self.claude = claude_adapter or ClaudeCodeAdapter()
         self.agy = agy_adapter or AntigravityCLIAdapter()
+        # The session's live Claude Code process (docs/CLAUDE_LIVE_SESSION_DESIGN.md): used
+        # when Claude works in the folder itself and `chat.claude_live_session` is on.
+        self.claude_live = claude_live_manager
 
     async def run_turn(
         self,
@@ -945,7 +950,9 @@ class HarnessChatDriver:
 
         `direct` (a trusted folder, docs/FOLDER_TRUST_DESIGN.md): Claude Code works in the
         folder itself, with the session's rights (edits ask in `ask` mode); agy does in
-        `auto-edit`. Otherwise, and for agy in `ask` / `read-only`, the copy is used.
+        `auto-edit`. Otherwise, and for agy in `ask` / `read-only`, the copy is used. In the
+        folder, Claude Code turns share one live process (`claude_live_manager`) unless
+        `chat.claude_live_session` is false; a copy is new each turn, so it never does.
 
         `approver_factory(copy)` gives the live approval for a Claude Code model's commands
         and web pages (docs/SUPERVISE_SESSION_DESIGN.md, Phase 2). Without it, Claude gets
@@ -1139,23 +1146,60 @@ class HarnessChatDriver:
                     if effort is not None:
                         # `--effort`; agy's level is part of its model id instead.
                         extra_mcp_kw["effort"] = effort
-                    text, next_sid, inv = await self.claude.run_chat_turn(
-                        model=self.model,
-                        prompt_text=effective_prompt,
-                        cwd=work_ws,
-                        session_id=harness_session_id,
-                        timeout_seconds=turn_limit,
-                        idle_timeout_seconds=idle_limit,
-                        tools=claude_policy.tools,
-                        permission_mode=claude_policy.permission_mode,
-                        sandbox=True,
-                        auth="subscription",
-                        on_text_delta=on_text_delta,
-                        fallback_context=fallback_ctx,
-                        **approval_kw,
-                        **extra_mcp_kw,
-                        **extra_dir_kw,
+                    use_live = (
+                        self.claude_live is not None
+                        and in_folder
+                        and bool(chat_cfg.get("claude_live_session", True))
                     )
+                    if use_live and self.claude_live is not None:
+                        live_cfg = ClaudeLiveConfig(
+                            model=self.model,
+                            cwd=work_ws,
+                            permission_mode=claude_policy.permission_mode,
+                            tools=tuple(claude_policy.tools),
+                            allowed_tools=tuple(
+                                (claude_policy.allowed_tools or []) if approver else []
+                            ),
+                            disallowed_tools=tuple(claude_policy.disallowed_tools),
+                            add_dirs=tuple(extra_dir_kw.get("add_dirs") or ()),
+                            effort=effort,
+                            sandbox=True,
+                            auth="subscription",
+                            has_approver=approver is not None,
+                            extra_mcp_json=ClaudeLiveConfig.mcp_json(claude_mcp_servers),
+                            # This session's folder for this model: a new Atlas session or
+                            # model never continues another's live conversation.
+                            owner=str(resolved_session_ws),
+                        )
+                        text, next_sid, inv = await self.claude_live.run_turn(
+                            live_cfg,
+                            effective_prompt,
+                            session_id=harness_session_id,
+                            approver=approver,
+                            on_text_delta=on_text_delta,
+                            on_event=on_event,
+                            fallback_context=fallback_ctx,
+                            timeout_seconds=turn_limit,
+                            idle_timeout_seconds=idle_limit,
+                        )
+                    else:
+                        text, next_sid, inv = await self.claude.run_chat_turn(
+                            model=self.model,
+                            prompt_text=effective_prompt,
+                            cwd=work_ws,
+                            session_id=harness_session_id,
+                            timeout_seconds=turn_limit,
+                            idle_timeout_seconds=idle_limit,
+                            tools=claude_policy.tools,
+                            permission_mode=claude_policy.permission_mode,
+                            sandbox=True,
+                            auth="subscription",
+                            on_text_delta=on_text_delta,
+                            fallback_context=fallback_ctx,
+                            **approval_kw,
+                            **extra_mcp_kw,
+                            **extra_dir_kw,
+                        )
                 elif self.provider == "acp":
                     # The agent calls its own model API, so the sandbox lets it reach the
                     # network; `self.model` is the preset ("agy"), not a model id.

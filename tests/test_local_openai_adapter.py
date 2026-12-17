@@ -1,29 +1,32 @@
-"""Tests for the native Python LocalOpenAIAdapter workspace builder."""
+"""The local OpenAI-compatible tool loop that the Gemma chat driver runs on.
+
+`run_openai_tool_loop` streams `/chat/completions` from LM Studio or Ollama, assembles tool
+calls split across SSE chunks, dispatches them, and sums usage. These tests drive it against a
+local mock server, with the hints the Gemma driver passes. (Until 2026-12-17 they went through
+`LocalOpenAIAdapter.run_workspace_task`, the pipeline-era build, which was removed.)
+"""
 
 from __future__ import annotations
 
-import asyncio
 import http.server
 import json
-import os
 import socketserver
 import threading
+from pathlib import Path
 from typing import Any
 
-import pytest
+from atlas.harnesses import LocalOpenAIAdapter, get_local_harness_adapter
+from atlas.harnesses.local_openai import _has_repetition_loop, run_openai_tool_loop
 
-from atlas.harnesses import HarnessError, LocalOpenAIAdapter, get_local_harness_adapter
-from atlas.local_models import LocalModelCandidate
-
-
-def _candidate(base_url: str, name: str = "google/gemma-4-12b-qat") -> LocalModelCandidate:
-    return LocalModelCandidate(
-        provider="lm_studio",
-        name=name,
-        base_url=base_url,
-        parameter_size_b=12.0,
-        supports_tools=True,
-    )
+MODEL = "google/gemma-4-12b-qat"
+# The hints `LocalGemmaDriver` passes (src/atlas/tui/drivers.py).
+GEMMA_REPETITION_HINT = (
+    "Your `{names}` call entered a repetition loop and was stopped. "
+    "Use concise edits or call `consult_supervisors` for guidance."
+)
+GEMMA_TRUNCATED_HINT = (
+    "Your previous message hit the output token cap. Continue concisely or finish."
+)
 
 
 def _start_mock_openai_server(
@@ -105,12 +108,69 @@ def _sse_text_turn(text: str, *, finish_reason: str = "stop", usage: dict[str, A
     return [f"data: {json.dumps(c1)}\n\n", f"data: {json.dumps(c2)}\n\n", "data: [DONE]\n\n"]
 
 
-async def test_local_openai_adapter_multiturn_sse_tool_loop(tmp_path):
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
-    (app_dir / "BUILD_BRIEF.md").write_text("Build app.py printing hello.\n", encoding="utf-8")
+def _schema(name: str, *props: str) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": name,
+            "parameters": {
+                "type": "object",
+                "properties": {p: {"type": "string"} for p in props},
+                "required": list(props),
+            },
+        },
+    }
 
+
+TOOLS = [
+    _schema("list_files", "path"),
+    _schema("read_file", "path"),
+    _schema("write_file", "path", "content"),
+    _schema("edit_file", "path", "old_text", "new_text"),
+]
+
+
+def _recording_dispatch(root: Path, calls: list[tuple[str, dict[str, Any]]]) -> Any:
+    async def dispatch(name: str, raw_args: str) -> str:
+        args = json.loads(raw_args)
+        calls.append((name, args))
+        if name == "write_file":
+            (root / args["path"]).write_text(args["content"], encoding="utf-8")
+        return "ok"
+
+    return dispatch
+
+
+def _messages() -> list[dict[str, Any]]:
+    return [{"role": "system", "content": "You build apps."}, {"role": "user", "content": "go"}]
+
+
+async def _run_loop(handler: Any, **kw: Any) -> tuple[str, dict[str, Any]]:
+    base_url, srv, thread = _start_mock_openai_server(handler)
+    try:
+        return await run_openai_tool_loop(
+            base_url=base_url,
+            model=MODEL,
+            messages=_messages(),
+            tools=TOOLS,
+            timeout_seconds=30.0,
+            **kw,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
+async def test_local_tool_loop_streams_tool_calls_and_sums_usage(tmp_path: Path) -> None:
     requests_seen: list[dict[str, Any]] = []
+    steps = [
+        ("call_1", "list_files", {"path": "."}),
+        ("call_2", "read_file", {"path": "BRIEF.md"}),
+        ("call_3", "write_file", {"path": "app.py", "content": "print('hi')\n"}),
+        ("call_4", "edit_file", {"path": "app.py", "old_text": "hi", "new_text": "hello"}),
+    ]
 
     def handler(path: str, payload: dict[str, Any]):
         assert path == "/v1/chat/completions"
@@ -122,279 +182,98 @@ async def test_local_openai_adapter_multiturn_sse_tool_loop(tmp_path):
             "total_tokens": 100 * turn + 20,
             "completion_tokens_details": {"reasoning_tokens": 5},
         }
-        if turn == 1:
+        if turn <= len(steps):
+            tool_id, name, args = steps[turn - 1]
+            # Each call's arguments arrive split across two SSE chunks.
             return (
                 200,
                 "text/event-stream",
-                _sse_tool_turn("call_1", "list_files", json.dumps({"path": "."}), usage=u),
+                _sse_tool_turn(tool_id, name, json.dumps(args), usage=u),
             )
-        if turn == 2:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "call_2", "read_file", json.dumps({"path": "BUILD_BRIEF.md"}), usage=u
-                ),
-            )
-        if turn == 3:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "call_3",
-                    "write_file",
-                    json.dumps({"path": "app.py", "content": "print('hi')\n"}),
-                    usage=u,
-                ),
-            )
-        if turn == 4:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "call_4",
-                    "edit_file",
-                    json.dumps({"path": "app.py", "old_text": "hi", "new_text": "hello"}),
-                    usage=u,
-                ),
-            )
-        return (
-            200,
-            "text/event-stream",
-            _sse_text_turn("Created app.py.\n\nSkills used: none", usage=u),
-        )
+        return 200, "text/event-stream", _sse_text_turn("Created app.py.", usage=u)
 
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        adapter = LocalOpenAIAdapter()
-        res, inv = await adapter.run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Read BUILD_BRIEF.md and write app.py.",
-            app_dir=app_dir,
-            reasoning_effort="none",
-            max_completion_tokens=4096,
-            stall_seconds=None,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    text, totals = await _run_loop(
+        handler,
+        dispatch_tool=_recording_dispatch(tmp_path, calls),
+        reasoning_effort="none",
+        max_completion_tokens=4096,
+    )
 
-    assert (app_dir / "app.py").read_text(encoding="utf-8") == "print('hello')\n"
-    assert res.harness == "local_openai"
-    assert res.created_files == ["app.py"]
+    assert text == "Created app.py."
+    assert calls == [(name, args) for _, name, args in steps]
+    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "print('hi')\n"
     assert len(requests_seen) == 5
-    # `run_command` omitted when allow_shell=False
-    tool_names = [t["function"]["name"] for t in requests_seen[0]["tools"]]
-    assert tool_names == ["list_files", "read_file", "write_file", "edit_file"]
+    assert [t["function"]["name"] for t in requests_seen[0]["tools"]] == [
+        "list_files",
+        "read_file",
+        "write_file",
+        "edit_file",
+    ]
     assert requests_seen[0]["reasoning_effort"] == "none"
     assert requests_seen[0]["max_completion_tokens"] == 4096
-    assert inv.usage_reported is True
-    assert inv.prompt_tokens == 1500
-    assert inv.completion_tokens == 100
-    assert inv.reasoning_tokens == 25
-    assert inv.total_tokens == 1600
+    # Every tool result went back to the model with its call id.
+    replies = [m for m in requests_seen[-1]["messages"] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in replies] == ["call_1", "call_2", "call_3", "call_4"]
+    assert totals["usage_reported"] is True
+    assert totals["prompt_tokens"] == 1500
+    assert totals["completion_tokens"] == 100
+    assert totals["reasoning_tokens"] == 25
+    assert totals["total_tokens"] == 1600
 
 
-async def test_local_openai_adapter_workspace_boundaries_and_skill_symlinks(tmp_path):
-    from atlas.harnesses.local_openai import _read_file_tool, _write_file_tool
-
-    app_dir = tmp_path / "app"
-    skill_src = tmp_path / "external_skills" / "demo"
-    secret = tmp_path / "secret.txt"
-    app_dir.mkdir()
-    skill_src.mkdir(parents=True)
-    secret.write_text("TOP_SECRET", encoding="utf-8")
-    (skill_src / "SKILL.md").write_text("# Demo Skill\nUse clean code.", encoding="utf-8")
-    (app_dir / ".agents" / "skills").mkdir(parents=True)
-    os.symlink(skill_src, app_dir / ".agents" / "skills" / "demo")
-
-    # Direct boundary check for escaping symlink without tripping snapshot_file_hashes.
-    escape_dir = tmp_path / "app_symlink_check"
-    escape_dir.mkdir()
-    os.symlink(secret, escape_dir / "escape_link.txt")
-    with pytest.raises(ValueError, match="resolves outside workspace directory"):
-        _read_file_tool(escape_dir.resolve(), "escape_link.txt")
-    with pytest.raises(ValueError, match="escapes workspace directory"):
-        _write_file_tool(escape_dir.resolve(), "../pwned.txt", "bad")
-
-    tool_outputs: list[str] = []
-    step = 0
+async def test_local_tool_loop_never_replays_truncated_arguments_and_nudges_a_cut_off_reply(
+    tmp_path: Path,
+) -> None:
+    payloads: list[dict[str, Any]] = []
 
     def handler(path: str, payload: dict[str, Any]):
-        nonlocal step
-        step += 1
-        if step > 1:
-            tool_outputs.append(payload["messages"][-1]["content"])
+        payloads.append(payload)
         u = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        if step == 1:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c1", "read_file", json.dumps({"path": "../secret.txt"}), usage=u
-                ),
-            )
-        if step == 2:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c2",
-                    "write_file",
-                    json.dumps({"path": "../pwned.txt", "content": "bad"}),
-                    usage=u,
-                ),
-            )
-        if step == 3:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c3",
-                    "write_file",
-                    json.dumps({"path": ".agents/skills/demo/SKILL.md", "content": "bad"}),
-                    usage=u,
-                ),
-            )
-        if step == 4:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c4",
-                    "read_file",
-                    json.dumps({"path": ".agents/skills/demo/SKILL.md"}),
-                    usage=u,
-                ),
-            )
-        if step == 5:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c5", "run_command", json.dumps({"command": "echo hi"}), usage=u
-                ),
-            )
-        return 200, "text/event-stream", _sse_text_turn("Done.", usage=u)
-
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Test boundaries",
-            app_dir=app_dir,
-            allow_shell=False,
-            stall_seconds=None,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
-
-    assert not (tmp_path / "pwned.txt").exists()
-    assert "escapes workspace directory" in tool_outputs[0]
-    # The PolicyRail floor now refuses the escaping write before the tool even runs.
-    assert "outside the workspace" in tool_outputs[1] or (
-        "escapes workspace directory" in tool_outputs[1]
-    )
-    # `.agents/skills/demo` links outside the workspace, so the policy refuses it first.
-    assert "outside the workspace" in tool_outputs[2] or (
-        "Modifying files inside '.agents/' is not permitted" in tool_outputs[2]
-    )
-    assert "# Demo Skill" in tool_outputs[3]
-    assert "run_command is disabled" in tool_outputs[4]
-
-
-async def test_local_openai_adapter_allows_shell_with_scrubbed_env_and_recovers_truncated_json(
-    tmp_path, monkeypatch
-):
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value")
-
-    turn = 0
-
-    observed_payloads: list[dict[str, Any]] = []
-
-    def handler(path: str, payload: dict[str, Any]):
-        nonlocal turn
-        turn += 1
-        observed_payloads.append(payload)
-        u = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        if turn == 1:
-            # Truncated JSON arguments must NOT be replayed in Turn 2 tool_calls.
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c1", "write_file", '{"path": "ok.py", "content": "unterminated', usage=u
-                ),
-            )
-        if turn == 2:
-            # Verify every historical tool_call sent back to the server has valid JSON args.
+        if len(payloads) == 1:
+            # The model ran out of tokens in the middle of a call's JSON arguments.
+            args = '{"path": "ok.py", "content": "unterminated'
+            return 200, "text/event-stream", _sse_tool_turn("c1", "write_file", args, usage=u)
+        if len(payloads) == 2:
             for msg in payload["messages"]:
                 for tc in msg.get("tool_calls") or []:
-                    json.loads(tc["function"]["arguments"])
-            # Truncated text turn nudges the model to call write_file.
+                    json.loads(tc["function"]["arguments"])  # only valid JSON is replayed
             return (
                 200,
                 "text/event-stream",
                 _sse_text_turn("Thinking out loud...", finish_reason="length", usage=u),
             )
-        if turn == 3:
-            cmd = (
-                'python3 -c "import os; print(os.getenv(\'OPENAI_API_KEY\', \'NONE\'))" '
-                "> env.txt"
-            )
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn("c3", "run_command", json.dumps({"command": cmd}), usage=u),
-            )
         return 200, "text/event-stream", _sse_text_turn("Done.", usage=u)
 
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        res, _ = await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Check shell",
-            app_dir=app_dir,
-            allow_shell=True,
-            stall_seconds=None,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    text, _ = await _run_loop(
+        handler,
+        dispatch_tool=_recording_dispatch(tmp_path, calls),
+        truncated_text_hint=GEMMA_TRUNCATED_HINT,
+    )
 
-    assert "env.txt" in res.created_files
-    assert (app_dir / "env.txt").read_text(encoding="utf-8").strip() == "NONE"
-    assert not any(msg.get("tool_calls") for msg in observed_payloads[1]["messages"])
+    assert text == "Done."
+    assert calls == []  # the broken call was never run
+    assert not (tmp_path / "ok.py").exists()
+    assert not any(msg.get("tool_calls") for msg in payloads[1]["messages"])
+    assert len(payloads) == 3
+    assert GEMMA_TRUNCATED_HINT in json.dumps(payloads[2]["messages"][-1])
 
 
-async def test_local_openai_adapter_breaks_repetition_loop_and_recovers(tmp_path):
-    from atlas.harnesses.local_openai import _has_repetition_loop
-
+async def test_local_tool_loop_breaks_a_repetition_loop_and_recovers(tmp_path: Path) -> None:
     assert _has_repetition_loop("prefix " + "6c5JPQ0aHBwgGB" * 10) is True
     assert _has_repetition_loop("/" * 120) is False
     assert _has_repetition_loop("<div><p>Hello Claremont home</p></div>" * 3) is False
 
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
-    observed_payloads: list[dict[str, Any]] = []
-    turn = 0
+    payloads: list[dict[str, Any]] = []
 
     def handler(path: str, payload: dict[str, Any]):
-        nonlocal turn
-        turn += 1
-        observed_payloads.append(payload)
+        payloads.append(payload)
         u = {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}
-        if turn == 1:
+        if len(payloads) == 1:
             repeated = "6c5JPQ0aHBwgGB" * 30
             args_str = '{"path": "index.html", "content": "<img src=\\"' + repeated
-            # Stream chunks in >=300-char segments so the loop detector fires mid-stream.
-            d1 = {
+            first = {
                 "choices": [
                     {
                         "index": 0,
@@ -412,7 +291,7 @@ async def test_local_openai_adapter_breaks_repetition_loop_and_recovers(tmp_path
                     }
                 ]
             }
-            d2 = {
+            rest = {
                 "choices": [
                     {
                         "index": 0,
@@ -422,275 +301,39 @@ async def test_local_openai_adapter_breaks_repetition_loop_and_recovers(tmp_path
                     }
                 ]
             }
-            chunks = [
-                f"data: {json.dumps(d1)}\n\n",
-                f"data: {json.dumps(d2)}\n\n",
-                "data: [DONE]\n\n",
-            ]
-            return 200, "text/event-stream", chunks
-        if turn == 2:
-            # Recovery message asks to avoid repeating base64 blobs, and no invalid tool_calls.
-            assert not any(msg.get("tool_calls") for msg in payload["messages"])
-            assert "repeating output loop" in payload["messages"][-1]["content"]
+            chunks = [f"data: {json.dumps(first)}\n\n", f"data: {json.dumps(rest)}\n\n"]
+            return 200, "text/event-stream", [*chunks, "data: [DONE]\n\n"]
+        if len(payloads) == 2:
+            clean = {"path": "index.html", "content": "<h1>Clean</h1>\n"}
             return (
                 200,
                 "text/event-stream",
-                _sse_tool_turn(
-                    "ok_1",
-                    "write_file",
-                    json.dumps({"path": "index.html", "content": "<h1>Clean</h1>\n"}),
-                    usage=u,
-                ),
+                _sse_tool_turn("ok_1", "write_file", json.dumps(clean), usage=u),
             )
         return 200, "text/event-stream", _sse_text_turn("Finished index.html.", usage=u)
 
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        res, _ = await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Build page.",
-            app_dir=app_dir,
-            stall_seconds=None,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    repetitions: list[bool] = []
+    text, _ = await _run_loop(
+        handler,
+        dispatch_tool=_recording_dispatch(tmp_path, calls),
+        repetition_recovery_hint=GEMMA_REPETITION_HINT,
+        on_repetition=lambda: repetitions.append(True),
+    )
 
-    assert res.created_files == ["index.html"]
-    assert (app_dir / "index.html").read_text(encoding="utf-8") == "<h1>Clean</h1>\n"
-
-
-async def test_local_openai_adapter_stall_preserves_partial_usage(tmp_path):
-    import time
-
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
-
-    async def stall_immediately(app_dir, stall_seconds, poll_seconds):
-        await asyncio.sleep(0.05)
-        return stall_seconds
-
-    import atlas.harnesses.local_openai as lo_mod
-
-    orig_wait = lo_mod._wait_for_stall
-    lo_mod._wait_for_stall = stall_immediately  # type: ignore[assignment]
-    turn = 0
-
-    def handler(path: str, payload: dict[str, Any]):
-        nonlocal turn
-        turn += 1
-        u = {"prompt_tokens": 250, "completion_tokens": 50, "total_tokens": 300}
-        if turn >= 2:
-            time.sleep(0.3)
-        return (
-            200,
-            "text/event-stream",
-            _sse_tool_turn("c1", "list_files", json.dumps({"path": "."}), usage=u),
-        )
-
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        with pytest.raises(HarnessError, match="stalled") as info:
-            await LocalOpenAIAdapter().run_workspace_task(
-                candidate=_candidate(base_url),
-                prompt_text="Stall test",
-                app_dir=app_dir,
-                stall_seconds=0.05,
-                timeout_seconds=10.0,
-            )
-    finally:
-        lo_mod._wait_for_stall = orig_wait  # type: ignore[assignment]
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
-
-    assert info.value.usage["prompt_tokens"] >= 250
-    assert info.value.usage["total_tokens"] >= 300
-    assert isinstance(get_local_harness_adapter("local_openai"), LocalOpenAIAdapter)
+    assert text == "Finished index.html."
+    assert repetitions == [True]
+    # The looping call was dropped, never replayed, and the model was told why.
+    assert not any(msg.get("tool_calls") for msg in payloads[1]["messages"])
+    last = json.dumps(payloads[1]["messages"][-1])
+    assert "write_file" in last and "entered a repetition loop" in last
+    assert calls == [("write_file", {"path": "index.html", "content": "<h1>Clean</h1>\n"})]
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Clean</h1>\n"
 
 
-async def test_local_openai_adapter_blocks_modification_of_preseeded_and_protected_files(tmp_path):
-    app_dir = tmp_path / "app"
-    (app_dir / "tests").mkdir(parents=True)
-    orig_e2e = "def test_contract():\n    assert True\n"
-    orig_brief = "# Build brief\nKeep intact.\n"
-    orig_extra = "LOCKED\n"
-    (app_dir / "tests" / "test_e2e_product.py").write_text(orig_e2e, encoding="utf-8")
-    (app_dir / "BUILD_BRIEF.md").write_text(orig_brief, encoding="utf-8")
-    (app_dir / "contract.txt").write_text(orig_extra, encoding="utf-8")
-
-    tool_outputs: list[str] = []
-    step = 0
-
-    def handler(path: str, payload: dict[str, Any]):
-        nonlocal step
-        step += 1
-        if step > 1:
-            tool_outputs.append(payload["messages"][-1]["content"])
-        u = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
-        if step == 1:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c1",
-                    "write_file",
-                    json.dumps({"path": "tests/test_e2e_product.py", "content": "overwritten"}),
-                    usage=u,
-                ),
-            )
-        if step == 2:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c2",
-                    "edit_file",
-                    json.dumps(
-                        {
-                            "path": "Tests/Test_E2E_Product.py",
-                            "old_text": "True",
-                            "new_text": "False",
-                        }
-                    ),
-                    usage=u,
-                ),
-            )
-        if step == 3:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c3",
-                    "write_file",
-                    json.dumps({"path": "BUILD_BRIEF.md", "content": "wiped"}),
-                    usage=u,
-                ),
-            )
-        if step == 4:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c4",
-                    "write_file",
-                    json.dumps({"path": "contract.txt", "content": "hacked"}),
-                    usage=u,
-                ),
-            )
-        if step == 5:
-            return (
-                200,
-                "text/event-stream",
-                _sse_tool_turn(
-                    "c5",
-                    "write_file",
-                    json.dumps({"path": "index.html", "content": "<h1>Real App</h1>\n"}),
-                    usage=u,
-                ),
-            )
-        return 200, "text/event-stream", _sse_text_turn("Built index.html.", usage=u)
-
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    try:
-        res, _ = await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Build app without touching tests.",
-            app_dir=app_dir,
-            stall_seconds=None,
-            protected_files=["contract.txt"],
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
-
-    assert (app_dir / "tests" / "test_e2e_product.py").read_text(encoding="utf-8") == orig_e2e
-    assert (app_dir / "BUILD_BRIEF.md").read_text(encoding="utf-8") == orig_brief
-    assert (app_dir / "contract.txt").read_text(encoding="utf-8") == orig_extra
-    assert res.created_files == ["index.html"]
-    assert res.modified_files == []
-    assert all("pre-seeded read-only file" in out for out in tool_outputs[:4])
-
-
-async def test_local_openai_allow_shell_false_ignores_concurrent_parent_repo_edits(tmp_path):
-    import subprocess
-
-    repo = tmp_path / "repo"
-    app_dir = repo / "app" / "demo"
-    app_dir.mkdir(parents=True)
-    (repo / "usage").mkdir()
-    (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r0"}\n', encoding="utf-8")
-    (repo / "README.md").write_text("# Root\n", encoding="utf-8")
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Tester")
-    git("config", "user.email", "tester@example.com")
-    git("add", "README.md", "usage/ledger.jsonl")
-    git("commit", "-m", "init")
-
-    u = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
-    step = 0
-
-    def make_handler(outside_filename: str):
-        nonlocal step
-        step = 0
-
-        def handler(_path: str, _payload: dict[str, Any]):
-            nonlocal step
-            step += 1
-            if step == 1:
-                # Simulate unrelated concurrent work in the enclosing repo during the build.
-                (repo / outside_filename).write_text("concurrent edit\n", encoding="utf-8")
-                (repo / "usage" / "ledger.jsonl").write_text('{"run_id":"r1"}\n', encoding="utf-8")
-                return (
-                    200,
-                    "text/event-stream",
-                    _sse_tool_turn(
-                        "c1",
-                        "write_file",
-                        json.dumps({"path": "app.py", "content": "print('ok')\n"}),
-                        usage=u,
-                    ),
-                )
-            return 200, "text/event-stream", _sse_text_turn("Done.", usage=u)
-
-        return handler
-
-    # With allow_shell=False, writes are path-jailed in-process so parent-repo edits stay ignored.
-    base_url, srv, thread = _start_mock_openai_server(make_handler("concurrent_edit.txt"))
-    try:
-        build, _ = await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url),
-            prompt_text="Build app.py.",
-            app_dir=app_dir,
-            allow_shell=False,
-            stall_seconds=None,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
-
-    assert build.created_files == ["app.py"]
-
-    # With allow_shell=True, parent-repo modifications outside app_dir are still flagged.
-    base_url2, srv2, thread2 = _start_mock_openai_server(make_handler("escaped_shell.txt"))
-    try:
-        with pytest.raises(HarnessError, match="Local builder modified files outside"):
-            await LocalOpenAIAdapter().run_workspace_task(
-                candidate=_candidate(base_url2),
-                prompt_text="Build app.py.",
-                app_dir=app_dir,
-                allow_shell=True,
-                sandbox=False,
-                stall_seconds=None,
-            )
-    finally:
-        srv2.shutdown()
-        srv2.server_close()
-        thread2.join(timeout=2.0)
+async def test_local_harness_is_reported_by_doctor() -> None:
+    adapter = get_local_harness_adapter("local_openai")
+    assert isinstance(adapter, LocalOpenAIAdapter)
+    status = await adapter.check_auth()
+    assert status.available and status.authenticated and status.auth_mode == "local"
+    assert not hasattr(adapter, "run_workspace_task")  # the pipeline-era build is gone

@@ -153,8 +153,8 @@ def _session(tmp_path: Path, *, driver: str = "sonnet") -> tuple[AtlasInteractiv
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
 async def test_cancelled_harness_and_shell_calls_kill_their_process(tmp_path):
+    from atlas.engine.workspace_tools import run_command_in_workspace as _run_command_tool
     from atlas.harnesses.claude_code import _run_cli
-    from atlas.harnesses.local_openai import _run_command_tool
 
     def pid_from(path: Path) -> int:
         for _ in range(50):

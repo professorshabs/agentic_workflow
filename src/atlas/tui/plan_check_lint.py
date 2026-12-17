@@ -259,7 +259,7 @@ def lint_check_command_split(check: str) -> tuple[list[str], list[str]]:
                 f"`{part}` changes or targets a real environment; the check must not "
                 "(plan and validate only, against a synthetic or dev target)."
             )
-        elif _CREDENTIALS_RE.match(cmd):
+        if _CREDENTIALS_RE.match(cmd):  # independent: `DEPLOY_ENV=prod aws …` is both
             blocking.append(
                 f"`{part}` needs cloud credentials, which the check (run from a clean "
                 "folder) does not have; run it in CI instead and keep the check offline."

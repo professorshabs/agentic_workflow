@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -158,57 +157,9 @@ async def test_context_overflow_triggers_condensation_and_retry():
     assert ContextView(second).validate_invariants() == []
 
 
-async def test_local_adapter_repo_map_rules_and_trajectory(tmp_path):
-    from atlas.harnesses.local_openai import LocalOpenAIAdapter
-    from tests.test_local_openai_adapter import (
-        _candidate,
-        _sse_text_turn,
-        _sse_tool_turn,
-        _start_mock_openai_server,
-    )
-
-    app = tmp_path / "app"
-    (app / "pkg").mkdir(parents=True)
-    (app / "pkg" / "core.py").write_text("def run(job):\n    return job\n", encoding="utf-8")
-    (app / "AGENTS.md").write_text("Use type hints everywhere.", encoding="utf-8")
-    seen: list[dict] = []
-
-    def handler(path, payload):
-        seen.append(payload)
-        u = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
-        if len(seen) == 1:
-            return 200, "text/event-stream", _sse_tool_turn(
-                "c1", "lookup_repo_map", json.dumps({"query": "core"}), usage=u
-            )
-        return 200, "text/event-stream", _sse_text_turn("Done.\n\nSkills used: none", usage=u)
-
-    base_url, srv, thread = _start_mock_openai_server(handler)
-    turns = tmp_path / "runs" / "local_turns.jsonl"
-    try:
-        await LocalOpenAIAdapter().run_workspace_task(
-            candidate=_candidate(base_url), prompt_text="Explore.", app_dir=app,
-            stall_seconds=None, repo_map=True, trajectory_path=turns,
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=2.0)
-
-    system = seen[0]["messages"][0]["content"]
-    assert "<repo_map>" in system and "def run(job)" in system
-    assert "<project_rules>" in system and "Use type hints everywhere." in system
-    assert [t["function"]["name"] for t in seen[0]["tools"]][-1] == "lookup_repo_map"
-    tool_reply = seen[1]["messages"][-1]["content"]
-    assert "## pkg/core.py" in tool_reply
-    assert seen[0]["messages"][0] == seen[1]["messages"][0]  # frozen turn-0 prefix
-    events = [json.loads(x) for x in turns.read_text(encoding="utf-8").splitlines()]
-    assert {"tool_call", "tool_result", "assistant"} <= {e["kind"] for e in events}
-
-
 async def test_run_command_tool_uses_the_sandbox_wrapper(tmp_path, monkeypatch):
     from atlas.engine import sandbox, workspace_tools
     from atlas.engine.sandbox import SeatbeltConfig
-    from atlas.harnesses import local_openai
 
     calls: list[str] = []
     real = sandbox.wrap_command_with_sandbox
@@ -219,7 +170,7 @@ async def test_run_command_tool_uses_the_sandbox_wrapper(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workspace_tools, "wrap_command_with_sandbox", spy)
     monkeypatch.setattr(sandbox, "seatbelt_available", lambda: False)
-    out = await local_openai._run_command_tool(
+    out = await workspace_tools.run_command_in_workspace(
         tmp_path, "echo $TMPDIR", sandbox_cfg=SeatbeltConfig(workspace_root=tmp_path)
     )
     assert calls == ["echo $TMPDIR"]

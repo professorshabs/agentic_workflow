@@ -144,6 +144,64 @@ def _render_picker_fragments(
     return out
 
 
+# The typed fallback lists at most this many numbered options.
+_MAX_NUMBERED_OPTIONS = 20
+
+
+def parse_picker_reply(
+    raw: str,
+    options: Sequence[PickerOption],
+    *,
+    shortcuts: Mapping[str, str] | None = None,
+) -> PickerOption | None:
+    """The option a typed picker reply names: a shortcut letter, a listed number, a value or
+    a label (case-insensitive); None for an empty or unknown reply.
+
+    The non-interactive picker and `ScriptedUI` (tests) both use this, so tests exercise the
+    real parser.
+    """
+    reply = raw.strip()
+    if not reply:
+        return None
+    keymap = {k.lower(): v for k, v in (shortcuts or {}).items() if len(k) == 1}
+    by_value = {o.value: o for o in options}
+    low = reply.lower()
+    if low in keymap and keymap[low] in by_value:
+        return by_value[keymap[low]]
+    if reply.isdigit():
+        pos = int(reply)
+        if 1 <= pos <= min(_MAX_NUMBERED_OPTIONS, len(options)):
+            return options[pos - 1]
+        return None
+    for opt in options:
+        if opt.value.lower() == low or opt.label.lower() == low:
+            return opt
+    return None
+
+
+def parse_multi_picker_reply(
+    raw: str, options: Sequence[PickerOption]
+) -> list[PickerOption] | None:
+    """The options a typed multi-pick reply names (numbers, values or labels, separated by
+    commas or spaces), in order and without repeats; None when it names none."""
+    picked: list[PickerOption] = []
+    seen_vals: set[str] = set()
+    by_low = {o.value.lower(): o for o in options}
+    by_label = {o.label.lower(): o for o in options}
+    for tok in [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]:
+        chosen: PickerOption | None = None
+        if tok.isdigit():
+            pos = int(tok)
+            if 1 <= pos <= len(options):
+                chosen = options[pos - 1]
+        else:
+            chosen = by_low.get(tok.lower()) or by_label.get(tok.lower())
+        if chosen is not None and chosen.value not in seen_vals:
+            seen_vals.add(chosen.value)
+            picked.append(chosen)
+    return picked or None
+
+
 async def select_option(
     title: str,
     options: Sequence[PickerOption],
@@ -177,13 +235,14 @@ async def select_option(
     )
     if not is_interactive:
         console.print(Text(title, style="bold" if not console.no_color else "none"))
-        for idx, opt in enumerate(options[:20], 1):
+        for idx, opt in enumerate(options[:_MAX_NUMBERED_OPTIONS], 1):
             desc = f" — {opt.description}" if opt.description else ""
             key = next((k for k, v in keymap.items() if v == opt.value), "")
             # Labels can hold user text (session titles, prompts): never parse it as markup.
             console.print(Text(f"  {idx}. {opt.label}{desc}" + (f" [{key}]" if key else "")))
-        if len(options) > 20:
-            console.print(Text(f"  ... {len(options) - 20} more: type a name to pick one"))
+        if len(options) > _MAX_NUMBERED_OPTIONS:
+            more = len(options) - _MAX_NUMBERED_OPTIONS
+            console.print(Text(f"  ... {more} more: type a name to pick one"))
         if ask_fn is not None:
             raw = (await ask_fn("Select number (or Enter to cancel): ")).strip()
         else:
@@ -193,20 +252,7 @@ async def select_option(
                 ).strip()
             except EOFError:
                 return None
-        if not raw:
-            return None
-        if raw.lower() in keymap and keymap[raw.lower()] in by_value:
-            return by_value[keymap[raw.lower()]]
-        if raw.isdigit():
-            pos = int(raw)
-            if 1 <= pos <= min(20, len(options)):
-                return options[pos - 1]
-            return None
-        low = raw.lower()
-        for opt in options:
-            if opt.value.lower() == low or opt.label.lower() == low:
-                return opt
-        return None
+        return parse_picker_reply(raw, options, shortcuts=shortcuts)
 
     state = PickerState(options, initial_value=initial_value)
     kb = KeyBindings()
@@ -432,24 +478,7 @@ async def select_multiple_options(
                 raw = (await asyncio.to_thread(input, prompt_msg)).strip()
             except EOFError:
                 return None
-        if not raw:
-            return None
-        picked: list[PickerOption] = []
-        seen_vals: set[str] = set()
-        by_low = {o.value.lower(): o for o in options}
-        by_label = {o.label.lower(): o for o in options}
-        for tok in [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]:
-            chosen: PickerOption | None = None
-            if tok.isdigit():
-                pos = int(tok)
-                if 1 <= pos <= len(options):
-                    chosen = options[pos - 1]
-            else:
-                chosen = by_low.get(tok.lower()) or by_label.get(tok.lower())
-            if chosen is not None and chosen.value not in seen_vals:
-                seen_vals.add(chosen.value)
-                picked.append(chosen)
-        return picked or None
+        return parse_multi_picker_reply(raw, options)
 
     state = MultiPickerState(options, initial_values=initial_values)
     kb = KeyBindings()

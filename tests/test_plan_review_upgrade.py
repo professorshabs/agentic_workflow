@@ -218,9 +218,11 @@ def test_lint_flags_prod_targets_and_a_grep_with_a_quoted_pipe():
     issues = lint_check_command(
         "grep -E 'a|b' notes.txt && databricks bundle validate -t prod"
     )
-    assert len(issues) == 2
+    # Task 1.4 (2026-12-14 plan): a prod target and missing credentials are reported apart.
+    assert len(issues) == 3
     assert "grep -E 'a|b' notes.txt" in issues[0]
-    assert "-t prod" in issues[1]
+    assert "-t prod" in issues[1] and "real environment" in issues[1]
+    assert "-t prod" in issues[2] and "credentials" in issues[2]
 
 
 # -- review lenses -----------------------------------------------------------------------------

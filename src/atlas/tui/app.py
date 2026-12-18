@@ -1374,25 +1374,28 @@ class AtlasInteractiveSession:
             )
         self.store.save_metadata(self.meta)
 
-    def _usage_snapshot(self) -> tuple[int, float | None, float | None]:
+    def _usage_snapshot(self) -> tuple[str, int, float | None, float | None]:
         """Session totals now, to show what one message or command used."""
         m = self.meta
-        return int(m.total_tokens or 0), m.api_cost_usd, m.cost_usd
+        return m.session_id, int(m.total_tokens or 0), m.api_cost_usd, m.cost_usd
 
     def _usage_since(
-        self, snap: tuple[int, float | None, float | None]
+        self, snap: tuple[str, int, float | None, float | None]
     ) -> tuple[int, float | None]:
         """`(tokens, cost)` added since `snap`. Cost: the API estimate when the calls have
-        one, else what was billed; `None` when neither is known."""
-        tokens = int(self.meta.total_tokens or 0) - snap[0]
+        one, else what was billed; `None` when neither is known. Nothing when the session
+        changed in between (`/clear`, `/resume`): its totals aren't comparable."""
+        if self.meta.session_id != snap[0]:
+            return 0, None
+        tokens = int(self.meta.total_tokens or 0) - snap[1]
         if self.meta.api_cost_usd is not None:
-            return tokens, self.meta.api_cost_usd - (snap[1] or 0.0)
+            return tokens, self.meta.api_cost_usd - (snap[2] or 0.0)
         if self.meta.cost_usd is not None:
-            return tokens, self.meta.cost_usd - (snap[2] or 0.0)
+            return tokens, self.meta.cost_usd - (snap[3] or 0.0)
         return tokens, None
 
     def _report_command_usage(
-        self, command: str, snap: tuple[int, float | None, float | None]
+        self, command: str, snap: tuple[str, int, float | None, float | None]
     ) -> None:
         tokens, cost = self._usage_since(snap)
         if tokens > 0 and not self._headless_pipe:
@@ -2684,6 +2687,8 @@ class AtlasInteractiveSession:
             self._flush_chat_ledger()
             self.history.clear()
             self.pending_knowledge_context.clear()
+            self._pending_quick_review = ""  # a review of the old conversation
+            self._pending_review_note = None
             old_meta = self.meta
             carried_wt = self._worktree_dir
             carried_base = self._worktree_base_commit
@@ -2966,6 +2971,8 @@ class AtlasInteractiveSession:
                 meta, entries = self.store.load_session(picked.value)
                 _validate_session_workspace(meta, self.workspace)
             self.meta = meta
+            self._pending_quick_review = ""  # a review of the other conversation
+            self._pending_review_note = None
             self._hydrate_history(entries)
             self.renderer.render_session_recap(meta, entries)
             return "continue"

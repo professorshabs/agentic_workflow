@@ -448,3 +448,21 @@ def test_command_usage_line_without_a_cost(tmp_path: Path) -> None:
     sess = _session(tmp_path)
     sess.renderer.render_command_usage("/plan", 42, None)
     assert "/plan used 42 tokens" in _out(sess) and "$" not in _out(sess)
+
+
+def test_switching_sessions_is_not_counted_as_usage(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    snap = sess._usage_snapshot()
+    other = sess.store.create_session(cwd=sess.workspace, driver="gemma", permissions="ask")
+    other.total_tokens = 50_000
+    sess.meta = other  # what `/resume` does
+    assert sess._usage_since(snap) == (0, None)
+    sess._report_command_usage("/resume", snap)
+    assert "used" not in _out(sess)
+
+
+async def test_clear_drops_a_pending_review(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    sess._pending_quick_review = "Note from Atlas: ..."
+    await sess.dispatch_user_input("/clear")
+    assert sess._pending_quick_review == ""

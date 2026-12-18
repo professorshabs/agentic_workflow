@@ -169,6 +169,8 @@ chat:
   turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
   turn_idle_minutes: 15            # ...and the longest it may go without any output
   claude_live_session: true        # Claude Code in your folder (trusted / worktree): keep one `claude` process across turns (false: start one per turn)
+  gemma_reviews: on_request        # local Gemma: cloud reviewers only when you type /review, /supervise or /handoff (auto: Gemma may consult and hand off by itself)
+  review_model: haiku              # /review: one cheap reviewer (no tools) reads your last question, the answer and the turn's diff
   plan_build_attempts: 3           # /plan sandbox build: build + fix turns before giving up
   plan_check_minutes: 20           # /plan sandbox build: time limit for the plan's check command
   plan_skills: 2                   # /plan: pick up to N chat skills that fit the requirements (0 = off)

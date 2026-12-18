@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
+from rich.text import Text
 
 from atlas.local_models import LocalModelCandidate
 
@@ -256,6 +257,19 @@ class CompactPromptSession(PromptSession[str]):
         return Dimension()
 
 
+class _WorkingLine:
+    """The spinner's text, rendered on every refresh: the label plus `extra()` (the draft
+    being typed and `[queued]` while a Claude turn runs)."""
+
+    def __init__(self, owner: _WorkingStatus) -> None:
+        self._owner = owner
+
+    def __rich__(self) -> Text:
+        line = Text.from_markup(f"[dim]{self._owner._label}[/]")
+        line.append(self._owner.extra_text(), style="dim")
+        return line
+
+
 class _WorkingStatus:
     """Safely coordinates Rich working spinner around notices, activity rows, and prompts."""
 
@@ -263,6 +277,8 @@ class _WorkingStatus:
         self.renderer = renderer
         self._status: Any = None
         self._label = "Thinking..."
+        # Text after the label, asked for on each refresh (set by the app).
+        self.extra: Callable[[], str] | None = None
         self._enabled = (
             sys.stdin.isatty()
             and sys.stdout.isatty()
@@ -270,22 +286,32 @@ class _WorkingStatus:
             and bool(renderer.console.is_terminal)
         )
 
+    def extra_text(self) -> str:
+        if self.extra is None:
+            return ""
+        try:
+            return self.extra()
+        except Exception:
+            return ""
+
+    def line_text(self) -> str:
+        """The working line as shown (without the spinner)."""
+        return Text.from_markup(self._label).plain + self.extra_text()
+
     def start(self, label: str = "Thinking...") -> None:
         self._label = label
         if not self._enabled or self._status is not None:
             return
         self._status = self.renderer.console.status(
-            f"[dim]{label}[/]",
+            _WorkingLine(self),
             spinner="dots",
             spinner_style=self.renderer.brand.accent_prompt,
         )
         self._status.start()
 
     def update(self, label: str) -> None:
+        # The spinner re-reads the label on its next refresh (`_WorkingLine`).
         self._label = label
-        if self._status is not None:
-            with contextlib.suppress(Exception):
-                self._status.update(f"[dim]{label}[/]")
 
     def stop(self) -> None:
         if self._status is not None:

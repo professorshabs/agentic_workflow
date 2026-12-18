@@ -148,6 +148,19 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
     live = chat.get("claude_live_session")
     if live is not None and not isinstance(live, bool):
         raise ValueError("chat.claude_live_session must be true or false")
+    gemma_reviews = chat.get("gemma_reviews")
+    if gemma_reviews is not None and gemma_reviews not in ("on_request", "auto"):
+        raise ValueError(
+            "chat.gemma_reviews must be 'on_request' (cloud reviewers only when you type "
+            "/review, /supervise or /handoff) or 'auto' (Gemma may consult and hand off)"
+        )
+    review_model = chat.get("review_model")
+    if review_model is not None and (
+        not isinstance(review_model, str) or not review_model.strip()
+    ):
+        raise ValueError(
+            "chat.review_model must be a model name such as haiku (the model /review uses)"
+        )
     plan_verify = chat.get("plan_verify")
     if plan_verify is not None and not isinstance(plan_verify, bool):
         raise ValueError("chat.plan_verify must be true or false")

@@ -669,8 +669,14 @@ class ClaudeCodeAdapter(HarnessAdapter):
         tools: list[str] | None = None,
         cwd: Path | None = None,
         effort: str | None = None,
+        replace_system_prompt: bool = False,
     ) -> HarnessInvocationResult:
-        """Execute a strictly read-only evaluation (`--tools ""` or `--tools Read,Grep,Glob`)."""
+        """Execute a strictly read-only evaluation (`--tools ""` or `--tools Read,Grep,Glob`).
+
+        `replace_system_prompt`: pass `system` as `--system-prompt` in place of Claude Code's
+        own (coding-agent) prompt and send only `user` on stdin. About 2,500 fewer input
+        tokens per call when `tools` is empty: the cheap `/review` uses it.
+        """
         binary = self._find_binary()
         if not binary:
             raise HarnessUnavailableError(
@@ -697,7 +703,11 @@ class ClaudeCodeAdapter(HarnessAdapter):
         env = _claude_env(auth)
         auth_mode = _resolved_auth_mode(auth, env)
         version = await self._version(binary, env)
-        prompt_text = f"SYSTEM INSTRUCTIONS:\n{system.strip()}\n\nUSER REQUEST:\n{user.strip()}"
+        prompt_text = (
+            user.strip()
+            if replace_system_prompt
+            else f"SYSTEM INSTRUCTIONS:\n{system.strip()}\n\nUSER REQUEST:\n{user.strip()}"
+        )
         # The prompt goes in on stdin (`claude -p` with no positional prompt reads it, up to
         # 10 MB): judge/supervisor prompts embed app code and can exceed the per-argument
         # argv limit (128 KiB on Linux).
@@ -719,6 +729,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
             tools_arg,
             "--no-session-persistence",
         ]
+        if replace_system_prompt:
+            args.extend(["--system-prompt", system.strip()])
         if json_schema is not None:
             args.extend(["--json-schema", json.dumps(json_schema)])
         if max_budget_usd is not None:

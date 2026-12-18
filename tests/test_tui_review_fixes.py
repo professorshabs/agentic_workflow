@@ -406,6 +406,7 @@ async def _gemma_turn(
             escalation=escalation,
             claude_adapter=claude,  # type: ignore[arg-type]
             agy_adapter=agy,  # type: ignore[arg-type]
+            gemma_reviews="auto",  # these tests cover the automatic consult / hand-off
         )
         notices: list[str] = []
         tk = WorkspaceToolkit(tmp_path, permission_mode=permission, allow_shell=False)
@@ -865,6 +866,7 @@ async def test_handoff_prompt_includes_supervisor_guidance_and_prior_attempts(
         ),
         claude_adapter=FakeClaude(),  # type: ignore[arg-type]
         agy_adapter=FakeAgy(),  # type: ignore[arg-type]
+        gemma_reviews="auto",
     )
     toolkit = WorkspaceToolkit(tmp_path, permission_mode="auto-edit")
     toolkit.files_touched.append("broken.py")

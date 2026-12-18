@@ -771,6 +771,40 @@ async def test_real_claude_cli_against_mock_api(mock_anthropic, tmp_path):
     shutil.which("claude") is None or os.environ.get("ATLAS_CLAUDE_CONTRACT") != "1",
     reason="set ATLAS_CLAUDE_CONTRACT=1 with `claude` on PATH to check the real CLI",
 )
+async def test_real_claude_cheap_review_sends_only_its_own_prompt(mock_anthropic, tmp_path):
+    """`/review`'s call: `--system-prompt` replaces Claude Code's prompt, no tools."""
+    result = await ClaudeCodeAdapter().run_structured(
+        role="reviewer",
+        model="haiku",
+        system="ATLAS-REVIEW-SYSTEM Review briefly.",
+        user="ATLAS-REVIEW-USER question, answer and diff",
+        json_schema={
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}, "score": {"type": "integer"}},
+            "required": ["verdict", "score"],
+        },
+        tools=[],
+        replace_system_prompt=True,
+        auth="api",
+        cwd=tmp_path,
+        timeout_seconds=120,
+    )
+    assert json.loads(result.text) == {"verdict": "pass", "score": 9}
+    main = [r for r in mock_anthropic.requests if "ATLAS-REVIEW-USER" in json.dumps(r)]
+    assert main, "the review prompt never reached the API"
+    system = json.dumps(main[0].get("system"))
+    assert "ATLAS-REVIEW-SYSTEM" in system and len(system) < 4000
+    assert "SYSTEM INSTRUCTIONS" not in json.dumps(main[0].get("messages"))
+    # 2.1.332 offers only `StructuredOutput` and its `DeferredToolPlaceholder`.
+    offered = {t.get("name") for t in main[0].get("tools", [])}
+    assert "StructuredOutput" in offered
+    assert not offered & {"Read", "Grep", "Glob", "Bash", "Edit", "Write", "WebFetch", "Task"}
+
+
+@pytest.mark.skipif(
+    shutil.which("claude") is None or os.environ.get("ATLAS_CLAUDE_CONTRACT") != "1",
+    reason="set ATLAS_CLAUDE_CONTRACT=1 with `claude` on PATH to check the real CLI",
+)
 async def test_real_claude_live_session_against_mock_api(mock_anthropic, tmp_path):
     """One `claude` process across turns, a steer, `--resume` on a config change, approvals."""
     from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalRequest

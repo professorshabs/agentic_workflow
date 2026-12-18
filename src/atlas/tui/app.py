@@ -100,6 +100,7 @@ from .drivers import (
     HarnessChatDriver,
     LocalGemmaDriver,
     OpenRouterChatDriver,
+    gemma_reviews_auto,
     invocation_to_call_dict,
     prune_harness_workspaces,
     remove_harness_workspaces,
@@ -155,6 +156,7 @@ from .supervisors import (
     format_reviewer_reports,
     format_supervisors_label,
     review_answer_parallel,
+    short_error,
 )
 from .terminal_restore import TerminalGuard
 from .tool_blocks import describe_tool_call, describe_tool_start
@@ -243,20 +245,28 @@ class AtlasInteractiveSession:
         # A `/supervise` answer for a Claude Code / agy chat model, whose own session
         # doesn't contain it: sent with the next message.
         self._pending_review_note: str | None = None
+        # What `/review` said: sent with the next message, whatever the chat model.
+        self._pending_quick_review = ""
         # Knowledge-search failures already shown this session (shown once, not per message).
         self._shown_knowledge_notices: set[str] = set()
         self.cancel_event = asyncio.Event()
         # Esc / Ctrl+C while Atlas works: cancels a turn, or asks before cancelling a build.
         self.interrupt_event = asyncio.Event()
+        # Keys typed while Atlas works make a draft; Enter steers a live Claude turn with it
+        # (docs/STEER_INPUT_DESIGN.md), otherwise it stays as the next prompt.
         self.watcher = InterruptWatcher(
-            self._on_interrupt, on_background=self._on_background_request
+            self._on_interrupt,
+            on_background=self._on_background_request,
+            on_submit=self._on_steer_submit,
         )
+        self._steer_hint_shown = False
         self._busy: str | None = None  # None | "turn" | "build"
         self._active_task: asyncio.Task[Any] | None = None
         self._interactive = sys.stdin.isatty()
         self._headless_pipe = False
         self._ask_session: PromptSession[str] | None = None
         self._working = _WorkingStatus(renderer)
+        self._working.extra = self._working_extra
         self.bg_tasks = BackgroundTaskManager()
         # The streaming reply of the running turn, so prompts can commit its text first.
         self._active_streamer: LiveMarkdownStreamer | None = None
@@ -1201,6 +1211,44 @@ class AtlasInteractiveSession:
 
     # -- interrupts ---------------------------------------------------------------------
 
+    def _working_extra(self) -> str:
+        """After the working label: the draft being typed, and `[queued]` until Claude takes
+        a sent steer."""
+        if self._busy is None:
+            return ""
+        out = ""
+        draft = self.watcher.typed_ahead
+        if draft:
+            tail = draft if len(draft) <= 60 else "…" + draft[-59:]
+            out += f" · › {tail}"
+        queued = self._claude_live.queued_steer_count
+        if queued:
+            out += " [queued]" if queued == 1 else f" [{queued} queued]"
+        return out
+
+    def _print_while_working(self, message: str, *, style: str) -> None:
+        if self._active_streamer is not None:
+            with contextlib.suppress(Exception):
+                self._active_streamer.break_block()
+        with self._working.paused():
+            self.renderer.render_notice(message, style=style)
+
+    def _on_steer_submit(self, text: str) -> bool:
+        """Enter while Atlas works: send the draft into a running live Claude turn (True
+        clears it); anywhere else keep it as the next prompt, with a hint the first time."""
+        if self._busy == "turn" and self._claude_live.steer(text):
+            arrow = "↳" if self.renderer._use_unicode() else "->"
+            self._print_while_working(f"{arrow} sent to Claude: {text}", style="dim")
+            return True
+        if not self._steer_hint_shown:
+            self._steer_hint_shown = True
+            self._print_while_working(
+                "Only a Claude Code turn in your folder takes a message while it works; "
+                "your text stays as the next prompt.",
+                style="dim",
+            )
+        return False
+
     def _on_interrupt(self, kind: str = "ctrl-c") -> None:
         """Esc or Ctrl+C while Atlas is working (from the key watcher or SIGINT)."""
         del kind
@@ -1325,6 +1373,30 @@ class AtlasInteractiveSession:
                 api_cost_usd=c.get("api_cost_usd"),
             )
         self.store.save_metadata(self.meta)
+
+    def _usage_snapshot(self) -> tuple[int, float | None, float | None]:
+        """Session totals now, to show what one message or command used."""
+        m = self.meta
+        return int(m.total_tokens or 0), m.api_cost_usd, m.cost_usd
+
+    def _usage_since(
+        self, snap: tuple[int, float | None, float | None]
+    ) -> tuple[int, float | None]:
+        """`(tokens, cost)` added since `snap`. Cost: the API estimate when the calls have
+        one, else what was billed; `None` when neither is known."""
+        tokens = int(self.meta.total_tokens or 0) - snap[0]
+        if self.meta.api_cost_usd is not None:
+            return tokens, self.meta.api_cost_usd - (snap[1] or 0.0)
+        if self.meta.cost_usd is not None:
+            return tokens, self.meta.cost_usd - (snap[2] or 0.0)
+        return tokens, None
+
+    def _report_command_usage(
+        self, command: str, snap: tuple[int, float | None, float | None]
+    ) -> None:
+        tokens, cost = self._usage_since(snap)
+        if tokens > 0 and not self._headless_pipe:
+            self.renderer.render_command_usage(command, tokens, cost)
 
     def _record_handoff(self, res: Any) -> None:
         for notice in getattr(res, "notices", []) or []:
@@ -2096,6 +2168,150 @@ class AtlasInteractiveSession:
         note, self._pending_review_note = self._pending_review_note, None
         return note or ""
 
+    # -- /review ---------------------------------------------------------------------------
+
+    async def _quick_review(self, args: list[str]) -> None:
+        """`/review [MODEL] [FOCUS]`: one cheap reviewer (default `chat.review_model`, Haiku)
+        reads the last question, the answer and the diff of that turn, with no tools.
+
+        Its verdict and issues are shown; its exact edits go through `edit_file` with the
+        session's approvals; what it said goes with the next message to the chat model
+        (docs/GEMMA_ON_REQUEST_REVIEW_DESIGN.md)."""
+        from atlas.harnesses.antigravity import AntigravityCLIAdapter
+        from atlas.harnesses.claude_code import ClaudeCodeAdapter
+
+        from .quick_review import (
+            QUICK_REVIEW_SCHEMA,
+            QUICK_REVIEW_SYSTEM,
+            build_review_request,
+            parse_review,
+            review_note,
+        )
+
+        chat_cfg = self.router.chat_config() or {}
+        model = str(chat_cfg.get("review_model") or "haiku")
+        rest = list(args)
+        if rest and resolve_harness_model(rest[0]) is not None:
+            model = rest.pop(0)
+        focus = " ".join(rest).strip()
+        spec = resolve_harness_model(model)
+        if spec is None or spec[0] not in ("claude_code", "agy"):
+            self.renderer.render_error(
+                f"/review needs a Claude Code or agy model; '{model}' is neither "
+                "(set chat.review_model, e.g. haiku)."
+            )
+            return
+        provider, model_id, canonical = spec
+        question, answer, answered_by, _ = self._last_exchange()
+        if not answer:
+            self.renderer.render_notice(
+                "Nothing to review yet: ask something first, then type /review."
+            )
+            return
+        diff: str | None = None
+        with contextlib.suppress(Exception):
+            diff = await asyncio.to_thread(
+                self.checkpoints.diff_since, self._checkpoint_index() - 1
+            )
+        mask = self.secret_registry.mask_text
+        request = build_review_request(
+            question=mask(question),
+            answer=mask(answer),
+            answered_by=answered_by,
+            diff=mask(diff) if diff is not None else None,
+            focus=focus,
+        )
+        who = format_model_display(canonical)
+        self._working.start(f"{who} is reviewing the last answer...")
+        try:
+            if provider == "claude_code":
+                res = await ClaudeCodeAdapter().run_structured(
+                    role="reviewer",
+                    model=model_id,
+                    system=QUICK_REVIEW_SYSTEM,
+                    user=request,
+                    json_schema=QUICK_REVIEW_SCHEMA,
+                    timeout_seconds=180.0,
+                    auth="subscription",
+                    max_budget_usd=0.25,
+                    tools=[],
+                    replace_system_prompt=True,
+                )
+            else:
+                res = await AntigravityCLIAdapter().run_structured(
+                    role="reviewer",
+                    model=model_id,
+                    system=QUICK_REVIEW_SYSTEM,
+                    user=request,
+                    json_schema=QUICK_REVIEW_SCHEMA,
+                    timeout_seconds=180.0,
+                    tools=[],
+                )
+        except Exception as exc:
+            self.renderer.render_error(f"/review with {who} failed: {short_error(exc)}")
+            return
+        finally:
+            self._working.stop()
+        self._record_calls([invocation_to_call_dict("chat_review", res, self.router.pricing())])
+        try:
+            review = parse_review(res.text)
+        except ValueError as exc:
+            self.renderer.render_error(f"{who} sent a review Atlas couldn't read ({exc}).")
+            return
+        lines = [f"**{review.verdict_label}.** {review.summary}"]
+        lines += [f"- {issue}" for issue in review.issues]
+        if review.edits:
+            lines.append(
+                f"\nSuggested edits: {len(review.edits)} "
+                f"({', '.join(dict.fromkeys(e.path for e in review.edits))})"
+            )
+        self.renderer.render_assistant_response(
+            mask("\n".join(lines)), label=f"REVIEW ({who})"
+        )
+        applied = await self._apply_review_edits(review.edits)
+        self._pending_quick_review = review_note(review, who, applied)
+        self.renderer.render_notice(
+            "The review goes to the chat model with your next message.", style="cyan"
+        )
+
+    async def _apply_review_edits(self, edits: Sequence[Any]) -> list[str]:
+        """Apply `/review` edits through `edit_file` (same approvals); return edited paths."""
+        from .quick_review import edit_refusal
+
+        if not edits:
+            return []
+        toolkit = self._make_toolkit()
+        if toolkit.permission_mode == "read-only":
+            self.renderer.render_notice(
+                f"Not applying the {len(edits)} suggested edit(s): the session is read-only "
+                "(/permissions ask to allow edits).",
+                style="yellow",
+            )
+            return []
+        applied: list[str] = []
+        for edit in edits:
+            refusal = edit_refusal(edit)
+            if refusal:
+                self.renderer.render_notice(
+                    f"Skipped the edit to {edit.path}: {refusal}.", style="yellow"
+                )
+                continue
+            out = await toolkit.dispatch(
+                "edit_file",
+                json.dumps(
+                    {"path": edit.path, "old_text": edit.old_text, "new_text": edit.new_text}
+                ),
+            )
+            if out.startswith("Edited "):
+                applied.append(edit.path)
+                why = f" ({edit.why})" if edit.why else ""
+                self.renderer.render_notice(f"Applied the reviewer's edit to {edit.path}{why}.")
+            else:
+                self.renderer.render_notice(
+                    f"The edit to {edit.path} was not applied: {out}", style="yellow"
+                )
+        return applied
+
     async def _supervise(self, args: list[str]) -> None:
         """`/supervise [MODELS] [--select] [--models A,B] [--merge-by M] [--raw]
         [--whole-session] [FOCUS]`, and `/supervise off`.
@@ -2652,6 +2868,9 @@ class AtlasInteractiveSession:
         if name == "supervise":
             await self._supervise(args)
             return "continue"
+        if name == "review":
+            await self._quick_review(args)
+            return "continue"
         if name == "handoff":
             target: list[str] | None = None
             task_parts = list(args)
@@ -2900,9 +3119,13 @@ class AtlasInteractiveSession:
         """Dispatch one submitted prompt line (slash command, !shell, ?, or chat/plan)."""
         parsed = parse_user_input(raw)
         if parsed.kind == "slash":
-            return await self._run_interruptible(
-                self.handle_slash(parsed.name, parsed.args, parsed.raw_arg)
-            ) or "continue"
+            snap = self._usage_snapshot()
+            try:
+                return await self._run_interruptible(
+                    self.handle_slash(parsed.name, parsed.args, parsed.raw_arg)
+                ) or "continue"
+            finally:
+                self._report_command_usage(f"/{canonical_command(parsed.name)}", snap)
         if parsed.kind == "shell":
             await self._run_interruptible(self.handle_shell_command(parsed.raw_arg))
             return "continue"
@@ -2912,7 +3135,11 @@ class AtlasInteractiveSession:
         if parsed.raw_arg:
             if self._plan_next_turn:
                 self._plan_next_turn = False
-                await self._run_interruptible(self.ergonomics.plan([], parsed.raw_arg))
+                snap = self._usage_snapshot()
+                try:
+                    await self._run_interruptible(self.ergonomics.plan([], parsed.raw_arg))
+                finally:
+                    self._report_command_usage("/plan", snap)
             else:
                 await self._run_interruptible(self.handle_chat_turn(parsed.raw_arg))
         return "continue"
@@ -3044,6 +3271,7 @@ class AtlasInteractiveSession:
         """One chat turn. `knowledge_query`: what to search Qdrant and Obsidian for, when
         `user_text` is mostly instructions (`/plan` passes the requirements)."""
         turn_started = self._clock()
+        usage_before = self._usage_snapshot()
         self.last_prompt = user_text
         skill_intent = classify_skill_intent(user_text)
         if skill_intent is not None:
@@ -3070,7 +3298,9 @@ class AtlasInteractiveSession:
         auto_blk = await self._auto_knowledge(knowledge_query or user_text)
         if auto_blk:
             turn_knowledge.append(auto_blk)
-        knowledge_parts = [p for p in (pending_knowledge, auto_blk) if p]
+        quick_review = self._pending_quick_review
+        self._pending_quick_review = ""
+        knowledge_parts = [p for p in (quick_review, pending_knowledge, auto_blk) if p]
         turn_prompt = user_text
         if knowledge_parts:
             turn_prompt = "\n\n".join(knowledge_parts) + "\n\nUSER REQUEST:\n" + user_text
@@ -3205,6 +3435,17 @@ class AtlasInteractiveSession:
                 or not self.bootstrap_result.ready
                 or self.bootstrap_result.candidate is None
             ):
+                if not gemma_reviews_auto(chat_cfg):
+                    why = self.bootstrap_result.reason if self.bootstrap_result else ""
+                    self.renderer.render_notice(
+                        "Local Gemma 4 is unavailable"
+                        + (f" ({why})" if why else "")
+                        + ". Nothing was sent to a cloud model. Start LM Studio and send "
+                        "your message again, or type `/handoff` to let Claude Code or agy do "
+                        "it, or `/model` to switch models.",
+                        style="yellow",
+                    )
+                    return
                 self.renderer.render_notice(
                     "Local Gemma 4 unavailable -> handing off to "
                     f"{' -> '.join(handoff_default)}."
@@ -3382,11 +3623,14 @@ class AtlasInteractiveSession:
             else None
         )
         if not self._headless_pipe:
+            turn_tokens, turn_cost = self._usage_since(usage_before)
             self.renderer.render_status_bar(
                 self.meta,
                 local_provider=local_prov,
                 effort=self.chat_effort(),
                 elapsed_seconds=self._clock() - turn_started,
+                turn_tokens=turn_tokens,
+                turn_cost=turn_cost,
             )
 
     async def repl(self) -> None:

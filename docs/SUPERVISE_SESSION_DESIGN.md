@@ -4,6 +4,8 @@ Status: **Phase 1 approved by the owner in chat (2026-12-05) and built. Phase 2 
 owner in chat (2026-12-05, decisions below) and built the same day; live checks on the Mac are
 listed under "Phase 2: what was built".**
 
+> **Since 2026-12-18** ([GEMMA_ON_REQUEST_REVIEW_DESIGN.md](GEMMA_ON_REQUEST_REVIEW_DESIGN.md)): the supervisor panel (`/supervisors`, shown in the start-up banner) runs only when you ask: `/supervise`, `--whole-session`, or the `/plan` review. Gemma no longer consults it on its own unless `chat.gemma_reviews: auto`. For a cheap second opinion, `/review` asks one model (Haiku by default, no tools) about the last question, answer and diff. The banner says which applies: `· only when you ask (/supervise)`, `· reviewing every answer: …`, or `· when you ask, or when Gemma is stuck`.
+
 ## Owner decisions (2026-12-05)
 1. `/supervise <models> "focus"` passes the focus to the supervisors (already supported: the
    quoted text arrives as one argument).

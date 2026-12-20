@@ -424,3 +424,23 @@ def test_knowledge_config_validation_and_cli_subcommands(monkeypatch, tmp_path, 
     cli.main()
     out = capsys.readouterr().out
     assert "Harness Routing Design" in out
+
+
+def test_describe_knowledge_search_says_what_each_source_did():
+    from atlas.knowledge import SourceStatus, describe_knowledge_search
+
+    q_found = SourceStatus("Qdrant", "found", "3 hit(s) (semantic)")
+    o_empty = SourceStatus("Obsidian", "empty")
+    assert describe_knowledge_search([q_found, SourceStatus("Obsidian", "found", "2 note(s)")]) == (
+        "Searched Qdrant and Obsidian first: Qdrant: 3 hit(s) (semantic) · Obsidian: 2 note(s)",
+        True,
+    )
+    assert describe_knowledge_search([SourceStatus("Qdrant", "empty"), o_empty]) == (
+        "Searched Qdrant and Obsidian first: nothing relevant found",
+        True,
+    )
+    assert describe_knowledge_search([SourceStatus("Qdrant", "failed"), o_empty]) == (
+        "Searched Obsidian first (Qdrant not reachable): nothing relevant found",
+        False,
+    )
+    assert describe_knowledge_search([])[1] is True  # a stub that reports nothing

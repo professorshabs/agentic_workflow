@@ -54,7 +54,9 @@ from atlas.harnesses.claude_live import ClaudeLiveSessionManager
 from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
     KnowledgeConfig,
+    SourceStatus,
     auto_knowledge_block,
+    describe_knowledge_search,
     detect_knowledge_sources,
     format_brain_results,
     format_qdrant_collections,
@@ -2112,8 +2114,9 @@ class AtlasInteractiveSession:
         if not grounding_query(text) and detect_knowledge_sources(text):
             lookup = self._previous_question() or text
         self._working.start("Searching Qdrant and Obsidian...")
+        report: list[SourceStatus] = []
         try:
-            block, notices, searched = await auto_knowledge_block(lookup, cfg)
+            block, notices, searched = await auto_knowledge_block(lookup, cfg, report=report)
         finally:
             self._working.stop()
         if not searched:
@@ -2124,8 +2127,10 @@ class AtlasInteractiveSession:
                 continue
             self._shown_knowledge_notices.add(notice)
             self.renderer.render_notice(notice, style="yellow")
-        summary = " · ".join(found) if block and found else "nothing relevant found"
-        self.renderer.render_notice(f"Searched Qdrant and Obsidian first: {summary}", style="cyan")
+        # Every message says which sources were actually searched: the reason a source
+        # failed is shown once per session (above), but that it wasn't reached, every time.
+        line, all_reached = describe_knowledge_search(report)
+        self.renderer.render_notice(line, style="cyan" if all_reached else "yellow")
         return block
 
     # -- /supervise ------------------------------------------------------------------------

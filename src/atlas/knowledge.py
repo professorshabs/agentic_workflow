@@ -9,9 +9,10 @@ import os
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import yaml
@@ -935,6 +936,45 @@ def detect_knowledge_sources(prompt_text: str) -> set[str]:
     return sources
 
 
+@dataclass(frozen=True)
+class SourceStatus:
+    """What one knowledge source did for one search, for the line the user sees."""
+
+    name: str  # "Qdrant" | "Obsidian"
+    outcome: Literal["found", "empty", "failed"]
+    detail: str = ""  # "3 hit(s) (semantic)", "2 note(s)"
+
+
+# One source's search: (excerpts, notices, status).
+_SourceResult = tuple[str, list[str], SourceStatus]
+
+
+def describe_knowledge_search(report: Sequence[SourceStatus]) -> tuple[str, bool]:
+    """`(line, all_reached)` for the notice after the search-first step, e.g.
+    `Searched Obsidian first (Qdrant not reachable): Obsidian: 4 note(s)`."""
+    if not report:
+        return "Searched your notes first: nothing relevant found", True
+    reached = [s for s in report if s.outcome != "failed"]
+    failed = [s for s in report if s.outcome == "failed"]
+    missing = ", ".join(
+        f"{s.name} not reachable" if s.name == "Qdrant" else f"{s.name} couldn't be read"
+        for s in failed
+    )
+    if not reached:
+        return f"Couldn't search your notes ({missing})", False
+    head = "Searched " + " and ".join(s.name for s in reached) + " first"
+    if failed:
+        head += f" ({missing})"
+    found = [s for s in reached if s.outcome == "found"]
+    if not found:
+        return f"{head}: nothing relevant found", not failed
+    results = " · ".join(
+        f"{s.name}: {s.detail}" if s.outcome == "found" else f"{s.name}: nothing relevant"
+        for s in reached
+    )
+    return f"{head}: {results}", not failed
+
+
 async def build_knowledge_context_block(
     prompt_text: str,
     cfg: KnowledgeConfig,
@@ -943,8 +983,12 @@ async def build_knowledge_context_block(
     qdrant_transport: httpx.AsyncBaseTransport | None = None,
     embed_transport: httpx.AsyncBaseTransport | None = None,
     enforce_backoff: bool = False,
+    report: list[SourceStatus] | None = None,
 ) -> tuple[str, list[str]]:
-    """Fetch read-only context from requested knowledge sources for non-tool harness models."""
+    """Fetch read-only context from requested knowledge sources for non-tool harness models.
+
+    `report`, when given, gets one `SourceStatus` per source searched (Qdrant first).
+    """
     active = sources if sources is not None else detect_knowledge_sources(prompt_text)
     if not active:
         return "", []
@@ -952,9 +996,13 @@ async def build_knowledge_context_block(
     sections: list[str] = []
     notices: list[str] = []
 
-    async def _run_qdrant() -> tuple[str, list[str]]:
+    async def _run_qdrant() -> _SourceResult:
         if enforce_backoff and time.monotonic() < _QDRANT_BACKOFF_UNTIL.get(cfg.qdrant_url, 0.0):
-            return "", ["Qdrant auto-search in cooldown after recent connection error."]
+            return (
+                "",
+                ["Qdrant auto-search in cooldown after recent connection error."],
+                SourceStatus("Qdrant", "failed"),
+            )
         try:
             res = await search_qdrant(
                 prompt_text,
@@ -965,34 +1013,46 @@ async def build_knowledge_context_block(
             )
             note_list = list(res.notices)
             if res.hits:
-                note_list.append(f"Qdrant: {len(res.hits)} hit(s) ({res.mode})")
-                return format_qdrant_results(res, max_chars=3000), note_list
-            return "", note_list
+                detail = f"{len(res.hits)} hit(s) ({res.mode})"
+                note_list.append(f"Qdrant: {detail}")
+                return (
+                    format_qdrant_results(res, max_chars=3000),
+                    note_list,
+                    SourceStatus("Qdrant", "found", detail),
+                )
+            return "", note_list, SourceStatus("Qdrant", "empty")
         except Exception as exc:
             if enforce_backoff:
                 _QDRANT_BACKOFF_UNTIL[cfg.qdrant_url] = time.monotonic() + _QDRANT_BACKOFF_SECONDS
-            return "", [f"Qdrant auto-search skipped: {exc}"]
+            return "", [f"Qdrant auto-search skipped: {exc}"], SourceStatus("Qdrant", "failed")
 
-    async def _run_brain() -> tuple[str, list[str]]:
+    async def _run_brain() -> _SourceResult:
         try:
             res = await asyncio.to_thread(
                 search_brain, prompt_text, cfg, scope="all", limit=min(cfg.max_results, 4)
             )
             note_list = list(res.notices)
             if res.hits:
-                note_list.append(f"Obsidian: {len(res.hits)} note(s)")
-                return format_brain_results(res, max_chars=3000), note_list
-            return "", note_list
+                detail = f"{len(res.hits)} note(s)"
+                note_list.append(f"Obsidian: {detail}")
+                return (
+                    format_brain_results(res, max_chars=3000),
+                    note_list,
+                    SourceStatus("Obsidian", "found", detail),
+                )
+            return "", note_list, SourceStatus("Obsidian", "empty")
         except Exception as exc:
-            return "", [f"Brain auto-search skipped: {exc}"]
+            return "", [f"Brain auto-search skipped: {exc}"], SourceStatus("Obsidian", "failed")
 
     coros = []
     if "qdrant" in active:
         coros.append(_run_qdrant())
     if "brain" in active:
         coros.append(_run_brain())
-    for sec, sec_notices in await asyncio.gather(*coros):
+    for sec, sec_notices, status in await asyncio.gather(*coros):
         notices.extend(sec_notices)
+        if report is not None:
+            report.append(status)
         if sec:
             sections.append(sec)
 
@@ -1104,6 +1164,7 @@ async def auto_knowledge_block(
     *,
     qdrant_transport: httpx.AsyncBaseTransport | None = None,
     embed_transport: httpx.AsyncBaseTransport | None = None,
+    report: list[SourceStatus] | None = None,
 ) -> tuple[str, list[str], bool]:
     """Search the user's knowledge for a chat message, per `cfg.auto_context`.
 
@@ -1113,6 +1174,7 @@ async def auto_knowledge_block(
 
     Returns `(block, notices, searched)`: the `<RETRIEVED_KNOWLEDGE>` block ("" when nothing
     matched), notices ("Qdrant: 3 hit(s) (semantic)", failures), and whether a search ran.
+    `report` gets what each source did (`describe_knowledge_search` turns it into a line).
     """
     mode = cfg.auto_context
     if mode == "always":
@@ -1132,5 +1194,6 @@ async def auto_knowledge_block(
         qdrant_transport=qdrant_transport,
         embed_transport=embed_transport,
         enforce_backoff=True,
+        report=report,
     )
     return block, notices, True

@@ -62,7 +62,7 @@ from atlas.rules import discover_hierarchy_rules, render_rules_block
 from atlas.state_paths import project_state_dir
 
 from .clipboard import copy_text, write_private_text
-from .drivers import _GEMMA_CHAT_SYSTEM, invocation_to_call_dict
+from .drivers import gemma_chat_system, gemma_reviews_auto, invocation_to_call_dict
 from .models import is_harness_model, resolve_harness_model
 from .pickers import PickerOption
 from .plan_review import plan_check_command as plan_check_command
@@ -427,10 +427,11 @@ class SessionErgonomics:
         native = driver == "gemma" or not is_harness_model(driver)
         if native:
             shell_hint = ", `run_command`" if s.meta.permissions != "read-only" else ""
-            rows.append(("System prompt", _text_tokens(_GEMMA_CHAT_SYSTEM.format(
-                shell_hint=shell_hint))))
+            consult = driver == "gemma" and gemma_reviews_auto(s.router.chat_config())
+            rows.append(("System prompt", _text_tokens(gemma_chat_system(
+                shell_hint, consult=consult))))
             tools = chat_tool_schemas(allow_shell=s.meta.permissions != "read-only",
-                                      include_consult=driver == "gemma")
+                                      include_consult=consult)
             model = boot.candidate.name if (boot and boot.candidate) else driver
             caps = resolve_model_capabilities(
                 model, provider=boot.candidate.provider if (boot and boot.candidate) else ""
@@ -896,7 +897,10 @@ class SessionErgonomics:
             *[dict(m) for m in self.s.history],
             {"role": "user", "content": f"(Side question; answer briefly, no tools.) {question}"},
         ]
-        answer = await self.one_shot(_GEMMA_CHAT_SYSTEM.format(shell_hint=shell_hint),
+        consult = self.s.meta.driver == "gemma" and gemma_reviews_auto(
+            self.s.router.chat_config()
+        )
+        answer = await self.one_shot(gemma_chat_system(shell_hint, consult=consult),
                                      messages, 800)
         self.s.renderer.render_assistant_response(answer or "(no answer)", label="BTW")
 

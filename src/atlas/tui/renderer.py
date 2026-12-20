@@ -879,7 +879,12 @@ class TUIRenderer:
         local_provider: str | None = None,
         effort: str | None = None,
         elapsed_seconds: float | None = None,
+        turn_tokens: int | None = None,
+        turn_cost: float | None = None,
     ) -> None:
+        """After a reply. `turn_tokens` / `turn_cost`: what this message used (every model
+        call it made: chat model, tools that ask a model, supervisors), shown before the
+        session totals."""
         plain = self._is_plain()
         unicode_ok = self._use_unicode()
         dot = " · " if unicode_ok else " | "
@@ -895,11 +900,14 @@ class TUIRenderer:
         if effort:
             drv = f"{drv}{dot}{effort}"
 
-        parts = [
-            drv,
-            f"Permission: {meta.permissions}",
-            f"{meta.total_tokens:,} tokens",
-        ]
+        parts = [drv, f"Permission: {meta.permissions}"]
+        if turn_tokens is not None:
+            this_turn = f"this turn {turn_tokens:,} tokens"
+            if turn_cost is not None:
+                this_turn += f" {approx} ${turn_cost:.4f}"
+            parts += [this_turn, f"session {meta.total_tokens:,} tokens"]
+        else:
+            parts.append(f"{meta.total_tokens:,} tokens")
         if meta.cost_usd is not None and (meta.cost_usd > 0 or meta.driver != "gemma"):
             parts.append(f"billed ${meta.cost_usd:.4f}")
         if meta.api_cost_usd is not None:
@@ -932,6 +940,14 @@ class TUIRenderer:
                 current = part
         if current:
             self.console.print(Text(current, style=style), overflow="fold")
+
+    def render_command_usage(self, command: str, tokens: int, cost: float | None) -> None:
+        """One dim line after a slash command that called a model: what it used."""
+        approx = "≈" if self._use_unicode() else "~"
+        line = f"{command} used {tokens:,} tokens"
+        if cost is not None:
+            line += f" ({approx} ${cost:.4f})"
+        self.console.print(Text(line, style="none" if self._is_plain() else "dim"))
 
     def render_tokens(self, meta: SessionMetadata) -> None:
         table = Table(title=f"Session Usage ({meta.session_id[:8]})", show_header=False)

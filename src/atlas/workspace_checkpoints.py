@@ -529,6 +529,41 @@ class WorkspaceCheckpointStore:
             self.prune_old_refs()
         return rec
 
+    def diff_since(self, turn_index: int) -> str | None:
+        """Unified diff from the newest checkpoint at or before `turn_index` to the folder now.
+
+        `None` when there is no such checkpoint or git can't make the diff. Both sides leave
+        out what checkpoints never hold (`.env`, keys, ignored folders). The snapshot of the
+        folder now goes under a temporary ref, deleted before returning.
+        """
+        older = [r for r in self._load_records() if r.turn_index <= turn_index]
+        if not older:
+            return None
+        rec = max(older, key=lambda r: r.turn_index)
+        git_dir = self._shadow_git_dir(init=False)
+        if git_dir is None or not self._commit_exists(git_dir, rec.commit):
+            return None
+        tmp_ref = f"refs/atlas/tmp/{self.session_id}/diff-{os.getpid()}"
+        try:
+            now = _snapshot_commit(
+                workspace=self.workspace,
+                git_dir=git_dir,
+                ref_name=tmp_ref,
+                message="atlas diff (temporary)",
+            )
+            if not now:
+                return None
+            res = _run_git(
+                ["diff", "--no-color", "--no-ext-diff", "--no-textconv", rec.commit, now],
+                env=_clean_git_env(git_dir=git_dir),
+                cwd=self.workspace,
+            )
+        finally:
+            self._delete_ref_if_present(git_dir, tmp_ref)
+        if res.returncode != 0:
+            return None
+        return res.stdout.decode("utf-8", errors="replace")
+
     def restore(self, turn_index: int) -> list[str]:
         """Restore workspace files to checkpoint `turn_index`; return changed relative paths.
 

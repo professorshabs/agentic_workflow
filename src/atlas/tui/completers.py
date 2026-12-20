@@ -22,6 +22,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Switch chat driver (gemma, any Claude Code or AGY model, or openrouter)"),
     ("/supervise", "Supervisors review your last question + answer and write a better one "
                    "(/supervise opus; --whole-session reviews every answer; off stops)"),
+    ("/review", "One cheap reviewer (Haiku, no tools) checks your last question, the answer "
+                "and its diff (/review [MODEL] [FOCUS])"),
     ("/supervisors", "Select active supervisor models (all Claude Code & AGY models)"),
     ("/handoff", "Hand off current task to any Claude Code or AGY model in a scratch copy"),
     ("/qdrant", "Search local Qdrant vector DB (/qdrant --collections or /qdrant <query>)"),
@@ -101,6 +103,7 @@ ARGUMENT_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
         ("--whole-session", "review every answer this session (/supervise off stops)"),
         ("off", "stop session supervision"),
     ),
+    "/review": _SUPERVISOR_MODEL_CHOICES,
     "/supervisors": (
         ("reset", "restore config/harness.yaml default supervisors"),
         *_SUPERVISOR_MODEL_CHOICES,

@@ -124,6 +124,8 @@ chat:
   turn_timeout_minutes: 120
   turn_idle_minutes: 15
   claude_live_session: true
+  gemma_reviews: on_request
+  review_model: haiku
   plan_build_attempts: 3
   plan_check_minutes: 20
   plan_skills: 2

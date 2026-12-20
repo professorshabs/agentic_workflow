@@ -805,6 +805,32 @@ async def test_real_claude_cheap_review_sends_only_its_own_prompt(mock_anthropic
     shutil.which("claude") is None or os.environ.get("ATLAS_CLAUDE_CONTRACT") != "1",
     reason="set ATLAS_CLAUDE_CONTRACT=1 with `claude` on PATH to check the real CLI",
 )
+async def test_real_claude_web_lookup_offers_only_web_search(mock_anthropic, tmp_path):
+    """Gemma's `web_search` call: Claude Code's WebSearch, pre-allowed, nothing that edits."""
+    result = await ClaudeCodeAdapter().run_structured(
+        role="lookup",
+        model="haiku",
+        system="ATLAS-LOOKUP-SYSTEM Search the web.",
+        user="ATLAS-LOOKUP-USER road distance Cape Town to Mbombela",
+        tools=["WebSearch"],
+        replace_system_prompt=True,
+        auth="api",
+        cwd=tmp_path,
+        timeout_seconds=120,
+    )
+    assert result.text == "MOCK_OK"
+    main = [r for r in mock_anthropic.requests if "ATLAS-LOOKUP-USER" in json.dumps(r)]
+    assert main, "the lookup never reached the API"
+    assert "ATLAS-LOOKUP-SYSTEM" in json.dumps(main[0].get("system"))
+    offered = {t.get("name") for t in main[0].get("tools", [])}
+    assert "WebSearch" in offered
+    assert not offered & {"Read", "Grep", "Glob", "Bash", "Edit", "Write", "WebFetch", "Task"}
+
+
+@pytest.mark.skipif(
+    shutil.which("claude") is None or os.environ.get("ATLAS_CLAUDE_CONTRACT") != "1",
+    reason="set ATLAS_CLAUDE_CONTRACT=1 with `claude` on PATH to check the real CLI",
+)
 async def test_real_claude_live_session_against_mock_api(mock_anthropic, tmp_path):
     """One `claude` process across turns, a steer, `--resume` on a config change, approvals."""
     from atlas.harnesses.approval_bridge import ApprovalDecision, ApprovalRequest

@@ -42,6 +42,8 @@ _TOOL_LABELS: dict[str, str] = {
     "run_command": "run command",
     "consult_supervisors": "supervisors",
     "ask_oracle": "ask oracle",
+    "web_search": "web search",
+    "ask_cloud": "ask cloud",
     "switch_llm": "switch model",
     "update_steps": "update steps",
     "update_focus": "update focus",
@@ -70,6 +72,8 @@ _TOOL_BLOCK_TITLES: dict[str, str] = {
     "search_qdrant": "Qdrant",
     "consult_supervisors": "Supervisors",
     "ask_oracle": "Oracle",
+    "web_search": "Web search",
+    "ask_cloud": "Ask cloud",
     "switch_llm": "Switch",
 }
 

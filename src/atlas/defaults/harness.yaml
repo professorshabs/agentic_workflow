@@ -126,6 +126,8 @@ chat:
   claude_live_session: true
   gemma_reviews: on_request
   review_model: haiku
+  lookups: true
+  lookup_model: haiku
   plan_build_attempts: 3
   plan_check_minutes: 20
   plan_skills: 2

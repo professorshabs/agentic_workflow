@@ -43,6 +43,8 @@ from .quota_guard import DEFAULT_QUOTA_GUARD
 CLAUDE_CONVERSATION_NOT_FOUND = "No conversation found with session ID:"
 
 ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
+# `run_structured` may also search the web (Gemma's `web_search`, docs/GEMMA_LOOKUP_DESIGN.md).
+STRUCTURED_WEB_TOOLS = {"WebSearch"}
 ALLOWED_WORKSPACE_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
 # Tools that need the user's live approval (`--permission-prompt-tool`): commands and the web.
 APPROVED_TOOLS = ("Bash", "WebFetch", "WebSearch")
@@ -691,7 +693,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
             )
 
         if tools is not None:
-            disallowed = [t for t in tools if t not in ALLOWED_READONLY_TOOLS]
+            disallowed = [
+                t for t in tools if t not in ALLOWED_READONLY_TOOLS | STRUCTURED_WEB_TOOLS
+            ]
             if disallowed:
                 raise ValueError(
                     f"ClaudeCodeAdapter is strictly read-only; disallowed tools: {disallowed}"
@@ -699,6 +703,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
             tools_arg = ",".join(tools)
         else:
             tools_arg = ""
+        # Web tools change no file; Atlas asked the user before this call, so pre-allow them
+        # (`-p` has no one to ask).
+        web_tools = [t for t in (tools or []) if t in STRUCTURED_WEB_TOOLS]
 
         env = _claude_env(auth)
         auth_mode = _resolved_auth_mode(auth, env)
@@ -729,6 +736,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
             tools_arg,
             "--no-session-persistence",
         ]
+        if web_tools:
+            args.extend(["--allowedTools", ",".join(web_tools)])
         if replace_system_prompt:
             args.extend(["--system-prompt", system.strip()])
         if json_schema is not None:

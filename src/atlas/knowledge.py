@@ -998,12 +998,19 @@ async def build_knowledge_context_block(
 
     if not sections:
         return "", notices
-    block = (
+    return format_knowledge_block(sections), notices
+
+
+def format_knowledge_block(sections: list[str]) -> str:
+    """The `<RETRIEVED_KNOWLEDGE>` block a chat message starts with. It ends by saying it
+    holds only the user's notes: a small model otherwise answers "it isn't in your notes"
+    to a general question (docs/GEMMA_LOOKUP_DESIGN.md)."""
+    return (
         "<RETRIEVED_KNOWLEDGE>\n"
         + wrap_untrusted_knowledge("\n\n".join(sections), max_chars=6200)
+        + "\n(These are only the user's own notes; they may not answer the question.)"
         + "\n</RETRIEVED_KNOWLEDGE>"
     )
-    return block, notices
 
 
 async def playbook_context_block(

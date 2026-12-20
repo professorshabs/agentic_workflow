@@ -154,6 +154,19 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
             "chat.gemma_reviews must be 'on_request' (cloud reviewers only when you type "
             "/review, /supervise or /handoff) or 'auto' (Gemma may consult and hand off)"
         )
+    lookups = chat.get("lookups")
+    if lookups is not None and not isinstance(lookups, bool):
+        raise ValueError(
+            "chat.lookups must be true or false (Gemma's web_search and ask_cloud tools)"
+        )
+    lookup_model = chat.get("lookup_model")
+    if lookup_model is not None and (
+        not isinstance(lookup_model, str) or not lookup_model.strip()
+    ):
+        raise ValueError(
+            "chat.lookup_model must be a Claude Code model name such as haiku "
+            "(the model behind Gemma's web_search and ask_cloud)"
+        )
     review_model = chat.get("review_model")
     if review_model is not None and (
         not isinstance(review_model, str) or not review_model.strip()

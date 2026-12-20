@@ -1815,7 +1815,7 @@ class AtlasInteractiveSession:
                         PickerOption(
                             "web",
                             "Allow web access (session)",
-                            "don't ask again for web pages",
+                            "don't ask again for web pages, searches or cloud questions",
                         )
                     ]
                     if is_web

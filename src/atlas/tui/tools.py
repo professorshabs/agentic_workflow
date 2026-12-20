@@ -258,8 +258,8 @@ WEB_FETCH_TOOL: dict[str, Any] = {
         "name": "web_fetch",
         "description": (
             "Read a public web page by URL (http or https) and return its text. The user "
-            "approves each page (or all pages this session). There is no web search: you need "
-            "the URL."
+            "approves each page (or all pages this session). It doesn't search: you need the "
+            "URL (to find facts, use `web_search` when you have it)."
         ),
         "parameters": {
             "type": "object",
@@ -270,12 +270,57 @@ WEB_FETCH_TOOL: dict[str, Any] = {
 }
 
 
+# Gemma past the user's notes (`tui/lookup.py`, docs/GEMMA_LOOKUP_DESIGN.md).
+WEB_SEARCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Search the web when the user's notes don't answer a factual question: numbers, "
+            "distances, prices, versions, current events, documentation. A cloud model runs "
+            "the search and returns a short answer with source URLs. The user approves the "
+            "first lookup of the session."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to find out, in plain words."}
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+ASK_CLOUD_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "ask_cloud",
+        "description": (
+            "Ask a stronger cloud model one question (no web, no memory) when the user's notes "
+            "don't help and the web won't answer it: reasoning, explanations, trade-offs. "
+            "Include the relevant context. The user approves the first lookup of the session."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "context": {"type": "string", "description": "Short relevant context."},
+            },
+            "required": ["question"],
+        },
+    },
+}
+
+LOOKUP_TOOL_NAMES = frozenset({"web_search", "ask_cloud"})
+
+
 def chat_tool_schemas(
     *,
     allow_shell: bool = True,
     include_consult: bool = True,
     include_undo: bool = False,
     include_web: bool = False,
+    include_lookup: bool = False,
 ) -> list[dict[str, Any]]:
     """OpenAI-compatible tool definitions exposed to DIY chat drivers."""
     tools: list[dict[str, Any]] = [
@@ -395,6 +440,8 @@ def chat_tool_schemas(
         )
     if include_web:
         tools.append(WEB_FETCH_TOOL)
+    if include_lookup:
+        tools.extend([WEB_SEARCH_TOOL, ASK_CLOUD_TOOL])
     if include_consult:
         tools.append(
             {
@@ -560,7 +607,11 @@ class WorkspaceToolkit:
         self._schemas = {
             t["function"]["name"]: t["function"].get("parameters") or {}
             for t in chat_tool_schemas(
-                allow_shell=True, include_consult=True, include_undo=True, include_web=True
+                allow_shell=True,
+                include_consult=True,
+                include_undo=True,
+                include_web=True,
+                include_lookup=True,
             )
         }
         # Set by a successful write/edit to code, cleared by a passing test/lint command.
@@ -574,6 +625,8 @@ class WorkspaceToolkit:
         # Session approval for web pages (`web_fetch`, Claude's WebFetch / WebSearch).
         self.allow_web = allow_web
         self.consult_cb = consult_cb
+        # Gemma's `web_search` / `ask_cloud` (`tui/lookup.py`): set by its driver per message.
+        self.lookup_cb: Callable[[str, str, str], Awaitable[str]] | None = None
         self.knowledge_cfg = knowledge_cfg or KnowledgeConfig.from_dict(None)
         self.tool_error_streak = 0
         self.command_failures: dict[str, int] = {}
@@ -684,6 +737,9 @@ class WorkspaceToolkit:
         return wrap_untrusted_tool_result(clipped, source=source_label)
 
     async def _wait_outside_model(self, awaitable: Awaitable[Any]) -> Any:
+        if self._waiting_since is not None:
+            # Nested (a lookup's approval card inside the lookup): the outer wait counts it.
+            return await awaitable
         started = time.monotonic()
         self._waiting_since = started
         try:
@@ -869,6 +925,8 @@ class WorkspaceToolkit:
             "undo_edit": self._tool_undo_edit,
             "run_command": self._tool_run_command,
             "web_fetch": self._tool_web_fetch,
+            "web_search": self._tool_web_search,
+            "ask_cloud": self._tool_ask_cloud,
             "consult_supervisors": self._tool_consult_supervisors,
             "search_qdrant": self._tool_search_qdrant,
             "search_brain": self._tool_search_brain,
@@ -1050,6 +1108,19 @@ class WorkspaceToolkit:
         return wrap_untrusted_tool_result(
             maybe_truncate(page, max_chars=self.output_max_chars), source="web_fetch"
         )
+
+    async def _tool_web_search(self, args: dict[str, Any]) -> str:
+        if self.lookup_cb is None:
+            return "web_search is not available in this session."
+        query = str(args.get("query") or "")
+        return str(await self._wait_outside_model(self.lookup_cb("web_search", query, "")))
+
+    async def _tool_ask_cloud(self, args: dict[str, Any]) -> str:
+        if self.lookup_cb is None:
+            return "ask_cloud is not available in this session."
+        question = str(args.get("question") or "")
+        context = str(args.get("context") or "")
+        return str(await self._wait_outside_model(self.lookup_cb("ask_cloud", question, context)))
 
     async def _tool_consult_supervisors(self, args: dict[str, Any]) -> str:
         if self.consult_cb is None:

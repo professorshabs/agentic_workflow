@@ -31,6 +31,8 @@ _TITLES = {
     "search_qdrant": "Qdrant",
     "consult_supervisors": "Supervisors",
     "ask_oracle": "Oracle",
+    "web_search": "Web search",
+    "ask_cloud": "Ask cloud",
     "lookup_repo_map": "Repo map",
 }
 

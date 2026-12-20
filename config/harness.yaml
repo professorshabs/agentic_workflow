@@ -171,6 +171,8 @@ chat:
   claude_live_session: true        # Claude Code in your folder (trusted / worktree): keep one `claude` process across turns (false: start one per turn)
   gemma_reviews: on_request        # local Gemma: cloud reviewers only when you type /review, /supervise or /handoff (auto: Gemma may consult and hand off by itself)
   review_model: haiku              # /review: one cheap reviewer (no tools) reads your last question, the answer and the turn's diff
+  lookups: true                    # Gemma: web_search / ask_cloud when your notes don't answer (you approve the first per session; `w` allows the rest)
+  lookup_model: haiku              # the Claude Code model behind those lookups
   plan_build_attempts: 3           # /plan sandbox build: build + fix turns before giving up
   plan_check_minutes: 20           # /plan sandbox build: time limit for the plan's check command
   plan_skills: 2                   # /plan: pick up to N chat skills that fit the requirements (0 = off)

@@ -6,11 +6,15 @@
 > instructions in your prompt.
 
 Atlas is a terminal coding agent: it works in any folder through the model harnesses (local
-Gemma 4, Claude Code, `agy`, OpenRouter on request), with supervisors (read-only for guidance
-and plan review; each in its own copy under `/supervise`) and a plan -> review -> build flow
-for new projects. Claude Code and `agy` chat models work in the user's folder once it is
-trusted (`/trust`) and in a per-turn copy otherwise; `/plan` builds in a sandbox and applies
-the result only after the plan's check passes. Read [ARCHITECTURE.md](ARCHITECTURE.md) first.
+Gemma 4, Claude Code, `agy`, OpenRouter on request), with supervisors that run when the user
+asks (`/supervise`, each in its own copy; the `/plan` review; `/review`, one cheap Haiku
+reviewer), and a plan -> review -> build flow for new projects. With Gemma nothing goes to a
+cloud model on its own (`chat.gemma_reviews: on_request`) except the lookups the user approves
+once per session (`web_search`, `ask_cloud`). Claude Code and `agy` chat models work in the
+user's folder once it is trusted (`/trust`) and in a per-turn copy otherwise; Claude Code in
+the folder keeps one live `claude` process across turns. `/plan` builds in a sandbox and
+applies the result only after the plan's check passes. Read [ARCHITECTURE.md](ARCHITECTURE.md)
+first.
 The spec-to-app pipeline was removed on 2026-12-03; older plans in `docs/` are history.
 
 ## Standing rules from the owner
@@ -67,8 +71,10 @@ Install the hooks once per clone: `pre-commit install --hook-type pre-commit --h
   before/after evidence on real tasks (answers, escalations, hand-offs, tokens, cost), not
   just unit tests.
 - **Tests never call the real harnesses.** Stub `consult_supervisors_parallel` (for `/plan`:
-  `review_plan_parallel` and `verify_plan_revision`), the chat drivers, `run_scratch_handoff`
-  and `discover_available_harness_models` (it runs `agy models`); see
+  `review_plan_parallel` and `verify_plan_revision`), the chat drivers, `run_scratch_handoff`,
+  `ClaudeCodeAdapter.run_structured` (`/review`, Gemma's lookups) and
+  `discover_available_harness_models` (it runs `agy models`); `tests/conftest.py` refuses to
+  start a live `claude` process (`_spawn_live_process`). See
   `tests/test_plan_review_build.py` and `tests/test_plan_review_upgrade.py`.
 - **Tests never touch the owner's own files.** `tests/conftest.py` strips credential
   variables, stubs `atlas.cli._checkout_dotenv_path` (the checkout's real `.env` is never

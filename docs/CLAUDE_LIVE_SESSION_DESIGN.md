@@ -83,7 +83,7 @@ Holds at most one `ClaudeLiveSession`. `run_turn(config, prompt, session_id=…)
 
 ### 4.5 What is not built yet
 
-- **Typing a steer in the TUI.** While a turn runs the prompt isn't reading (the key watcher only catches `Esc` / `Ctrl+C`), so nothing calls `steer()` yet and the `[queued]` badge can't appear. The manager API, the badge and the protocol handling are done and tested against the real CLI; reading text during a turn needs its own small design (key watcher → line editor → `steer()`).
+- **Typing a steer in the TUI:** built on 2026-12-18 ([STEER_INPUT_DESIGN.md](STEER_INPUT_DESIGN.md)). The key watcher keeps what you type as a draft on the working line; Enter sends it with `steer()` during a live Claude turn (`↳ sent to Claude`, `[queued]` until Claude takes it), and keeps it as the next prompt anywhere else.
 - **A live check on the Mac** with the owner's login: a trusted-folder chat (approval cards for `Bash` and edits across several turns), `/model` and `/effort` recycling, `Esc` mid-turn, and the ledger in `atlas tokens`.
 
 ## 5. Risks and safeguards

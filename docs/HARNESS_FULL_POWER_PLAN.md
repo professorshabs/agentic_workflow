@@ -11,6 +11,8 @@
 >
 > **Update (2026-12-17):** the Claude live session is built ([CLAUDE_LIVE_SESSION_DESIGN.md](CLAUDE_LIVE_SESSION_DESIGN.md)); a steer sent during a text-only turn turned out to be answered as a turn of its own, which the design handles with `--replay-user-messages`. Still open: the long-lived `agy acp` driver, Phase 0 and usage limits.
 >
+> **Update (2026-12-18):** typing a steer while a Claude turn runs is built (item 14; [STEER_INPUT_DESIGN.md](STEER_INPUT_DESIGN.md)): the draft shows on the working line and `[queued]` until Claude echoes it.
+>
 > **Status (2026-12-09):** Phases 1–4 of §11 are built, plus Phase 5 below (work in the user's folder: trusted folders, sandbox `/plan` builds, effort levels, activity-based turn limits; commit `27a5ee2`). Still open: the Claude live session and a long-lived `agy acp` driver (§6.7 Phases 4–5), the Phase 0 Mac measurements, and the Mac checks listed in [ROADMAP.md](../ROADMAP.md).
 >
 > **Previous update (2026-12-05):** research checked this plan against current vendor docs and other orchestrators. The plan holds with five amendments; §6 has all the findings, corrects §1–§2 (agy modes, read-only supervisors), refines §4, and replaces the order in §5 (Phase 0 measure, Phase 1 ten quick fixes, then Phases 2–6).

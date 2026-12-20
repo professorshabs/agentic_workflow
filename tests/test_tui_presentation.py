@@ -485,3 +485,31 @@ def test_banner_shows_side_by_side_crest_and_ascii_fallback(monkeypatch, tmp_pat
     )
     plain_out = buf.getvalue()
     assert "LUNGISI" in plain_out and "\x1b[" not in plain_out
+
+
+def test_banner_says_when_the_supervisors_run():
+    from atlas.tui.app import supervisors_banner_label
+    from atlas.tui.session import SessionMetadata
+
+    meta = SessionMetadata(
+        session_id="s",
+        cwd="/w",
+        driver="gemma",
+        permissions="ask",
+        created_at="2026-12-21T00:00:00Z",
+        updated_at="2026-12-21T00:00:00Z",
+    )
+    sups = ["sonnet", "neon-medium"]
+    label = supervisors_banner_label(sups, meta, {})
+    assert label.endswith("· only when you ask (/supervise)")
+    assert "read-only" not in label
+    auto = supervisors_banner_label(sups, meta, {"gemma_reviews": "auto"})
+    assert auto.endswith("· when you ask, or when Gemma is stuck")
+    meta.driver = "sonnet"
+    assert supervisors_banner_label(sups, meta, {"gemma_reviews": "auto"}).endswith(
+        "· only when you ask (/supervise)"
+    )
+    meta.auto_supervise = ["opus"]
+    assert supervisors_banner_label(sups, meta, {}).endswith(
+        "· reviewing every answer: Claude Opus 5.5 (/supervise off stops)"
+    )

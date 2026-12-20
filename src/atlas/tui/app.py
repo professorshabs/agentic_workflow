@@ -194,6 +194,24 @@ from .ui_port import SessionTerminalUI, TerminalUI
 from .usage import QuotaWindow, fetch_agy_usage
 
 
+def supervisors_banner_label(
+    sups: list[str], meta: SessionMetadata, chat_cfg: dict[str, Any] | None
+) -> str:
+    """The banner's `Supervisors:` value: the panel and when it actually runs.
+
+    The panel is who reviews when asked (`/supervise`, the `/plan` review); it isn't
+    watching the chat. Only `/supervise … --whole-session` reviews every answer, and only
+    `chat.gemma_reviews: auto` lets Gemma consult the panel by itself.
+    """
+    label = format_supervisors_label(sups)
+    if meta.auto_supervise:
+        every = format_supervisors_label(list(meta.auto_supervise))
+        return f"{label} · reviewing every answer: {every} (/supervise off stops)"
+    if meta.driver == "gemma" and gemma_reviews_auto(chat_cfg):
+        return f"{label} · when you ask, or when Gemma is stuck"
+    return f"{label} · only when you ask (/supervise)"
+
+
 def _with_role(name: str, role: str = "supervisor") -> str:
     """`Claude Opus 5.5 (supervisor)`; a name that already ends in brackets gets the role
     inside them: `Gemini 4 Neon (medium, supervisor)`."""
@@ -3986,7 +4004,7 @@ def run_tui(
             config_path=str(router.path),
             cwd=ws,
             permissions=meta.permissions,
-            supervisors_label=f"{format_supervisors_label(sups)} (read-only)",
+            supervisors_label=supervisors_banner_label(sups, meta, router.chat_config()),
             session_id=meta.session_id,
             history_enabled=store.history_enabled,
             total_tokens=meta.total_tokens,

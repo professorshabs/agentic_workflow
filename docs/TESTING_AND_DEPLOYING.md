@@ -94,7 +94,7 @@ atlas                    # Gemma by default; `atlas --model sonnet` or `--model 
 
 Things to try:
 - Ask a question about the code.
-- Ask about something in your notes, e.g. "What is JLP?". Before the answer you should see `Searched Qdrant and Obsidian first: …`, and the answer should use your notes.
+- Ask about something in your notes, e.g. "What is JLP?". Before the answer you should see `Searched Qdrant and Obsidian first: …`, and the answer should use your notes. Stop Qdrant and ask again: the line becomes `Searched Obsidian first (Qdrant not reachable): …`, on this message and the next.
 - Ask for a small change and approve or decline the diff.
 - Ask for something that needs a command, e.g. "clone https://github.com/… and copy its skill folder here". Expect a `run_command` approval, not a request to run it yourself.
 - Session approvals: ask for something that runs `ls`, and at the approval choose **Allow `ls` this session** (`s`). A later `ls` of another folder should run without asking. `/permissions` should list it (``Commands allowed this session: `ls` ``), and `/permissions ask` clears it. **Allow all commands (session)** (`a`) stops command prompts, except for high-risk commands (see [Approving edits and commands](#approving-edits-and-commands)).
@@ -491,7 +491,7 @@ atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 
 #### Search first (Qdrant and Obsidian)
 
-Before a chat model answers, Atlas searches Qdrant and your Obsidian brain itself and sends the best matches with your message, for every chat model (Gemma, Claude Code, `agy`, OpenRouter). You see one line such as `Searched Qdrant and Obsidian first: Qdrant: 3 hit(s) (semantic) · Obsidian: 2 note(s)`. Gemma and OpenRouter models can still call `search_qdrant`, `search_brain` and `read_brain_note` for more.
+Before a chat model answers, Atlas searches Qdrant and your Obsidian brain itself and sends the best matches with your message, for every chat model (Gemma, Claude Code, `agy`, OpenRouter). You see one line such as `Searched Qdrant and Obsidian first: Qdrant: 3 hit(s) (semantic) · Obsidian: 2 note(s)`. It names only the sources that were reached, on every message: with Qdrant down it reads `Searched Obsidian first (Qdrant not reachable): …` in yellow (why Qdrant failed is shown once per session), with neither `Couldn't search your notes (Qdrant not reachable, Obsidian couldn't be read)`, and a source that answered with nothing shows `Qdrant: nothing relevant`. Gemma and OpenRouter models can still call `search_qdrant`, `search_brain` and `read_brain_note` for more.
 
 - Filler words are dropped before searching ("What is JLP?" searches for `jlp`). A message with nothing to look up ("thanks") isn't searched.
 - A message that names the sources but nothing else ("it's in my qdrant and obsidian") searches for your previous question again.

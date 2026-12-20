@@ -865,6 +865,61 @@ async def test_a_qdrant_failure_is_shown_once_and_obsidian_still_answers(monkeyp
     assert "John Lewis Partnership" in prompts[0] and "John Lewis Partnership" in prompts[1]
 
 
+async def test_the_search_line_says_on_every_message_that_qdrant_was_not_reached(
+    monkeypatch, tmp_path
+):
+    sess, console = _grounding_session(tmp_path, "always")
+    monkeypatch.setattr("atlas.knowledge.search_qdrant", _fake_qdrant([], fail=True))
+    _capture_gemma(monkeypatch, [])
+    await sess.handle_chat_turn("What is JLP?")
+    await sess.handle_chat_turn("Who runs the JLP data platform?")
+    out = console.export_text()
+    assert out.count("Searched Obsidian first (Qdrant not reachable): Obsidian: 1 note(s)") == 2
+    assert "Searched Qdrant and Obsidian" not in out
+
+
+async def test_the_search_line_names_a_source_that_found_nothing(monkeypatch, tmp_path):
+    from atlas.knowledge import QdrantSearchResult
+
+    async def empty_qdrant(query: str, *_a: Any, **_kw: Any) -> Any:
+        return QdrantSearchResult(query=query, mode="semantic", collections=["kb"], hits=[])
+
+    sess, console = _grounding_session(tmp_path, "always")
+    monkeypatch.setattr("atlas.knowledge.search_qdrant", empty_qdrant)
+    _capture_gemma(monkeypatch, [])
+    await sess.handle_chat_turn("What is JLP?")
+    out = console.export_text()
+    assert (
+        "Searched Qdrant and Obsidian first: Qdrant: nothing relevant · Obsidian: 1 note(s)"
+    ) in out
+
+
+async def test_the_search_line_when_no_source_could_be_searched(monkeypatch, tmp_path):
+    def broken_brain(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("brain folder missing")
+
+    sess, console = _grounding_session(tmp_path, "always")
+    monkeypatch.setattr("atlas.knowledge.search_qdrant", _fake_qdrant([], fail=True))
+    monkeypatch.setattr("atlas.knowledge.search_brain", broken_brain)
+    prompts: list[str] = []
+    _capture_gemma(monkeypatch, prompts)
+    await sess.handle_chat_turn("What is JLP?")
+    out = console.export_text()
+    assert "Couldn't search your notes (Qdrant not reachable, Obsidian couldn't be read)" in out
+    assert "<RETRIEVED_KNOWLEDGE>" not in prompts[0]
+
+
+async def test_the_search_line_names_only_the_source_asked_for(monkeypatch, tmp_path):
+    sess, console = _grounding_session(tmp_path, "keywords")
+    qdrant_calls: list[str] = []
+    monkeypatch.setattr("atlas.knowledge.search_qdrant", _fake_qdrant(qdrant_calls))
+    _capture_gemma(monkeypatch, [])
+    await sess.handle_chat_turn("check my obsidian: what is JLP?")
+    out = console.export_text()
+    assert qdrant_calls == []
+    assert "Searched Obsidian first: Obsidian: 1 note(s)" in out
+
+
 def test_gemma_is_told_to_ground_answers_first():
     from atlas.tui.drivers import _GEMMA_CHAT_SYSTEM
 

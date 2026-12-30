@@ -11,6 +11,7 @@ from typing import Any
 
 from atlas.config_loader import (
     DEFAULT_CONFIG,
+    ChatSettings,
     _user_config_path,
     _validate_chat_config,
     _validate_knowledge_config,
@@ -598,6 +599,10 @@ class ModelRouter:
         """Return parsed `chat` configuration mapping, or empty dict when omitted."""
         chat = self.cfg.get("chat")
         return dict(chat) if isinstance(chat, dict) else {}
+
+    def chat_settings(self) -> ChatSettings:
+        """Return typed `ChatSettings` view computed from the current `chat` block."""
+        return ChatSettings.from_dict(self.chat_config())
 
     def knowledge_config(self) -> dict[str, Any]:
         """Return parsed `knowledge` configuration mapping, or empty dict when omitted."""

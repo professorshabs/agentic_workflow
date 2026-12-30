@@ -297,9 +297,10 @@ class AtlasInteractiveSession:
         self._status_line_cmd: str | None = load_user_status_line_command()
         # Live plan tools (`chat.agent_tools`, on by default): the model's checklist and
         # focus line are printed as they change.
+        start_settings = router.chat_settings()
         self.agent_state: AgentToolState | None = (
             AgentToolState(on_event=self._on_agent_event, stage="chat")
-            if (router.chat_config() or {}).get("agent_tools", True)
+            if start_settings.agent_tools
             else None
         )
         self._last_toolkit: WorkspaceToolkit | None = None
@@ -343,16 +344,14 @@ class AtlasInteractiveSession:
         # and harness approvals would otherwise draw two pickers over each other.
         self._approval_lock = asyncio.Lock()
         self._stream_json_emit: Callable[[dict[str, Any]], None] | None = None
-        self._stream_markdown = bool((router.chat_config() or {}).get("stream_markdown", False))
+        self._stream_markdown = start_settings.stream_markdown
         # ```mermaid fences drawn as text diagrams (docs/MERMAID_DIAGRAMS_DESIGN.md).
-        self.renderer.render_diagrams = bool(
-            (router.chat_config() or {}).get("render_diagrams", True)
-        )
+        self.renderer.render_diagrams = start_settings.render_diagrams
         # `!commands` are the user's own; Seatbelt (workspace-only writes, no credential
         # reads, network allowed) is opt-in because it breaks `git push`, global installs...
-        self._shell_sandbox = bool((router.chat_config() or {}).get("shell_sandbox", False))
-        start_theme = (router.chat_config() or {}).get("theme")
-        if isinstance(start_theme, str) and start_theme.strip():
+        self._shell_sandbox = start_settings.shell_sandbox
+        start_theme = start_settings.theme
+        if start_theme:
             with contextlib.suppress(ValueError):
                 self.renderer.apply_theme(start_theme)
         wt_owner_id = self._worktree_owner_id()
@@ -719,13 +718,10 @@ class AtlasInteractiveSession:
             if not self.bootstrap_result.ready:
                 self.renderer.render_error(self.bootstrap_result.reason)
                 return False
-        if (spec := resolve_harness_model(target)) is None or spec[0] != "claude_code":
+        target_spec = resolve_harness_model(target)
+        if target_spec is None or not target_spec.is_claude:
             await self._close_claude_live()  # no Claude Code turns until switched back
-        if (spec := resolve_harness_model(target)) is None or spec[0] not in (
-            "acp",
-            "agy",
-            "antigravity",
-        ):
+        if target_spec is None or not (target_spec.is_acp or target_spec.is_agy):
             await self._close_acp_live()
         self.meta.driver = target
         if restore_exact_effort:
@@ -771,14 +767,14 @@ class AtlasInteractiveSession:
     def _session_policy(
         self, *, in_build_sandbox: bool = False, use_meta_permissions: bool = False
     ) -> SessionPolicy:
-        extra = (self.router.chat_config() or {}).get("agy_allow_commands") or []
+        extra = self.router.chat_settings().agy_allow_commands
         mode = self.meta.permissions if use_meta_permissions else self.effective_permissions()
         return SessionPolicy(
             permission_mode=mode,  # type: ignore[arg-type]
             allowed_commands=list(self.meta.allowed_commands),
             auto_run_commands=self.meta.auto_run_commands or in_build_sandbox,
             allow_web=self.meta.allow_web,
-            always_allowed_agy_commands=tuple(str(c) for c in extra),
+            always_allowed_agy_commands=extra,
             workspace_root=self.workspace,
         )
 
@@ -844,7 +840,7 @@ class AtlasInteractiveSession:
     # -- effort (tui/effort.py) --------------------------------------------------------------
 
     def _default_effort(self) -> str:
-        level = str((self.router.chat_config() or {}).get("effort") or DEFAULT_EFFORT)
+        level = self.router.chat_settings().effort
         return level if level in EFFORT_LEVELS else DEFAULT_EFFORT
 
     def chat_effort(self) -> str | None:
@@ -950,7 +946,7 @@ class AtlasInteractiveSession:
             sandbox.discard()
 
     def _check_minutes(self) -> float:
-        return float((self.router.chat_config() or {}).get("plan_check_minutes", 20))
+        return self.router.chat_settings().plan_check_minutes
 
     async def run_sandbox_check(
         self, command: str | None, folder: Path, *, place: str
@@ -1972,7 +1968,7 @@ class AtlasInteractiveSession:
         sups = [
             m
             for m in self._active_supervisors()
-            if (spec := resolve_harness_model(m)) is not None and spec[0] == "claude_code"
+            if (spec := resolve_harness_model(m)) is not None and spec.is_claude
         ]
         if not sups:
             return (
@@ -1992,7 +1988,7 @@ class AtlasInteractiveSession:
         merger_spec = resolve_harness_model(default_merger)
         merger = (
             default_merger
-            if merger_spec is not None and merger_spec[0] == "claude_code"
+            if merger_spec is not None and merger_spec.is_claude
             else sups[0]
         )
         reviewed = await review_answer_parallel(
@@ -2477,7 +2473,7 @@ class AtlasInteractiveSession:
         )
 
     def _default_review_merger(self) -> str:
-        return str(self.router.chat_config().get("review_merger") or "sonnet").strip()
+        return self.router.chat_settings().review_merger
 
     def _start_session_supervision(self, sups: list[str], *, focus: str, merger: str) -> None:
         """`/supervise ... --whole-session`: review every later answer (saved in the session)."""
@@ -2557,7 +2553,7 @@ class AtlasInteractiveSession:
         what = "review the last answer" if answer else "answer"
         # Phase 2 (docs/SUPERVISE_SESSION_DESIGN.md): supervisors work in their own copies,
         # with commands and web pages approved live and their changes offered as diffs.
-        access = str(self.router.chat_config().get("supervise_access") or "full").strip().lower()
+        access = self.router.chat_settings().supervise_access
         if self.meta.permissions == "read-only":
             access = "read-only"
         how = (
@@ -3402,7 +3398,7 @@ class AtlasInteractiveSession:
                 pct = float(ev.get("pct") or 0.0)
                 prov_spec = resolve_harness_model(drv)
                 default_prov = (
-                    "claude" if prov_spec is not None and prov_spec[0] == "claude_code" else "agy"
+                    "claude" if prov_spec is not None and prov_spec.is_claude else "agy"
                 )
                 provider = str(ev.get("provider") or default_prov)
                 self._rate_limits[f"{provider}:{win_name}"] = QuotaWindow(
@@ -3588,11 +3584,8 @@ class AtlasInteractiveSession:
                     }
             elif hdrv.provider == "acp" or (
                 hdrv.provider in ("agy", "antigravity")
-                and bool((self.router.chat_config() or {}).get("acp_live_session", True))
-                and str((self.router.chat_config() or {}).get("agy_chat_transport", "cli"))
-                .strip()
-                .lower()
-                == "acp"
+                and self.router.chat_settings().acp_live_session
+                and self.router.chat_settings().agy_chat_transport == "acp"
             ):
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
                 if mcp_srv is not None:
@@ -4031,11 +4024,12 @@ def run_tui(
             renderer=renderer,
             store=store,
         )
-        effective_wt = use_worktree or bool((router.chat_config() or {}).get("worktree", False))
+        settings = router.chat_settings()
+        effective_wt = use_worktree or settings.worktree
         sups = (
             list(meta.supervisors)
             if meta.supervisors is not None
-            else list(router.chat_config().get("supervisors") or ["sonnet", "neon-medium"])
+            else list(settings.supervisors)
         )
         renderer.render_banner(
             driver_label=_driver_display(meta.driver, boot.candidate if boot else None)
@@ -4043,7 +4037,7 @@ def run_tui(
                 f" · {level} effort"
                 if (level := effort_label(
                     meta.driver,
-                    meta.effort or str(router.chat_config().get("effort") or DEFAULT_EFFORT),
+                    meta.effort or settings.effort,
                 ))
                 else ""
             ),
@@ -4119,7 +4113,7 @@ def run_headless_prompt(
             renderer=renderer,
             store=store,
         )
-        effective_wt = use_worktree or bool((router.chat_config() or {}).get("worktree", False))
+        effective_wt = use_worktree or router.chat_settings().worktree
         sess = AtlasInteractiveSession(
             workspace=ws,
             router=router,

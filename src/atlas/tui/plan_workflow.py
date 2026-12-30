@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from atlas.artifacts import ArtifactStore, workspace_artifacts_dir
+from atlas.config_loader import ChatSettings
 from atlas.engine.edit import atomic_write_text
 from atlas.engine.policy import PolicyRailSecurityAnalyzer
 from atlas.harnesses import AntigravityCLIAdapter, ClaudeCodeAdapter
@@ -431,16 +432,22 @@ class PlanWorkflow:
         except ValueError:
             return str(path)
 
+    def _settings(self) -> ChatSettings:
+        r = self.s.router
+        if hasattr(r, "chat_settings"):
+            return r.chat_settings()
+        return ChatSettings.from_dict(r.chat_config())
+
     def _plan_review_enabled(self) -> bool:
-        return bool(self.s.router.chat_config().get("plan_review", True))
+        return self._settings().plan_review
 
     def _plan_verify_enabled(self) -> bool:
-        return bool(self.s.router.chat_config().get("plan_verify", True))
+        return self._settings().plan_verify
 
     async def _use_plan_model(self) -> None:
         self.state.previous_driver = None
         self.state.previous_effort = None
-        wanted = str(self.s.router.chat_config().get("plan_model") or "").strip()
+        wanted = self._settings().plan_model
         current, current_effort = self.s.meta.driver, self.s.meta.effort
         if not wanted or wanted == current:
             return
@@ -461,7 +468,7 @@ class PlanWorkflow:
         )
 
     async def _escalate_plan_model(self) -> None:
-        wanted = str(self.s.router.chat_config().get("plan_escalate_model") or "").strip()
+        wanted = self._settings().plan_escalate_model
         current, current_effort = self.s.meta.driver, self.s.meta.effort
         if not wanted or wanted == current:
             return
@@ -762,8 +769,8 @@ class PlanWorkflow:
         self.state.lenses = self._review_lenses(topic)
 
     async def _pick_plan_skills(self, topic: str) -> list[str]:
-        chat_cfg = self.s.router.chat_config()
-        max_skills = int(chat_cfg.get("plan_skills", DEFAULT_PLAN_SKILLS))
+        settings = self._settings()
+        max_skills = settings.plan_skills
         skills_cfg = self.s.router.skills_config()
         named = skills_named_in_text(topic, skills_cfg)
         if named:
@@ -774,7 +781,7 @@ class PlanWorkflow:
             return named
         if max_skills <= 0:
             return []
-        min_score = float(chat_cfg.get("plan_skill_min_score", DEFAULT_PLAN_SKILL_MIN_SCORE))
+        min_score = settings.plan_skill_min_score
         matches = await rank_skills_for_text(topic, skills_cfg, embed=self._skill_embedder())
         if not matches:
             return []
@@ -929,13 +936,10 @@ class PlanWorkflow:
         return summary
 
     def _supervisor_fallbacks(self) -> dict[str, list[str]]:
-        raw = self.s.router.chat_config().get("supervisor_fallbacks")
-        return dict(raw) if isinstance(raw, dict) else {}
+        return {k: list(v) for k, v in self._settings().supervisor_fallbacks.items()}
 
     def _review_lenses(self, topic: str) -> list[str]:
-        cap = int(
-            self.s.router.chat_config().get("plan_review_lenses", DEFAULT_PLAN_REVIEW_LENSES)
-        )
+        cap = self._settings().plan_review_lenses
         return [lens.name for lens in select_lenses(topic, cap=cap)]
 
     async def _review_plan(
@@ -1114,7 +1118,7 @@ class PlanWorkflow:
         sandbox = self.s.enter_plan_sandbox(check)
         self.s.renderer.render_notice(f"Sandbox: {sandbox.root}", style="cyan")
         gate = f"`{check}`" if check else "its own checks (atlas verify)"
-        attempts = max(1, int(self.s.router.chat_config().get("plan_build_attempts", 3)))
+        attempts = self._settings().plan_build_attempts
         turn_prompt = prompt + sandbox_note(self.s.meta.driver, real=sandbox.real, check=gate)
         outcome = None
         for attempt in range(1, attempts + 1):

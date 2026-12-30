@@ -6,7 +6,7 @@ import difflib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from atlas.harnesses import AntigravityCLIAdapter
 
@@ -212,12 +212,44 @@ def model_completion_choices() -> tuple[tuple[str, str, str], ...]:
 _DISCOVERED_AGY_CACHE: list[HarnessModelSpec] | None = None
 
 
+class ModelIdentity(NamedTuple):
+    """Typed `(provider, model, canonical)` identity returned by model resolvers."""
+
+    provider: str
+    model: str
+    canonical: str
+
+    @property
+    def is_claude(self) -> bool:
+        return self.provider == "claude_code"
+
+    @property
+    def is_agy(self) -> bool:
+        return self.provider in ("agy", "antigravity")
+
+    @property
+    def is_acp(self) -> bool:
+        return self.provider == "acp"
+
+    @property
+    def is_gemma(self) -> bool:
+        return self.provider == "gemma"
+
+    @property
+    def is_openrouter(self) -> bool:
+        return self.provider == "openrouter"
+
+    @property
+    def is_harness(self) -> bool:
+        return self.provider in ("claude_code", "agy", "antigravity", "acp")
+
+
 def resolve_harness_model(
     raw: str,
     *,
     extra_agy_models: Sequence[str] = (),
-) -> tuple[str, str, str] | None:
-    """Resolve a user/config model name to `(provider, model_id, canonical_name)`.
+) -> ModelIdentity | None:
+    """Resolve a user/config model name to `ModelIdentity(provider, model_id, canonical_name)`.
 
     Returns `None` for non-harness IDs (such as `gemma`, `openrouter/...`, or empty strings).
     """
@@ -233,7 +265,7 @@ def resolve_harness_model(
     if low.startswith(("claude:", "claude_code:")):
         _, _, model_id = cleaned.partition(":")
         model_id = model_id.strip()
-        return ("claude_code", model_id, model_id) if model_id else None
+        return ModelIdentity("claude_code", model_id, model_id) if model_id else None
     if low.startswith(("agy:", "antigravity:")):
         _, _, model_id = cleaned.partition(":")
         model_id = model_id.strip()
@@ -244,24 +276,28 @@ def resolve_harness_model(
             for level in ("medium", "high", "low", "xhigh", "max"):
                 candidate = f"{mid_low}-{level}"
                 if candidate in extra_set or candidate in _STATIC_AGY_BY_ID:
-                    return ("agy", candidate, candidate)
-        return ("agy", model_id, model_id)
+                    return ModelIdentity("agy", candidate, candidate)
+        return ModelIdentity("agy", model_id, model_id)
     if low.startswith("acp:"):
         from atlas.harnesses.acp_contracts import ACP_PRESETS
 
         _, _, preset = cleaned.partition(":")
         preset_id = preset.strip().lower()
-        return ("acp", preset_id, f"acp:{preset_id}") if preset_id in ACP_PRESETS else None
+        return (
+            ModelIdentity("acp", preset_id, f"acp:{preset_id}")
+            if preset_id in ACP_PRESETS
+            else None
+        )
 
     if low in _ALIAS_TO_SPEC:
-        return _ALIAS_TO_SPEC[low]
+        return ModelIdentity(*_ALIAS_TO_SPEC[low])
 
     if low in _STATIC_AGY_BY_ID:
         spec = _STATIC_AGY_BY_ID[low]
-        return ("agy", spec.model, spec.id)
+        return ModelIdentity("agy", spec.model, spec.id)
 
     if low in extra_set:
-        return ("agy", low, low)
+        return ModelIdentity("agy", low, low)
 
     # Reject OpenRouter/LiteLLM paths like `anthropic/claude-...`.
     if "/" in cleaned:
@@ -270,16 +306,35 @@ def resolve_harness_model(
     # Other plain `claude-*` names belong to Claude Code (use `agy:claude-*` for AGY). The
     # level ids agy lists for its Claude models (`claude-opus-5-5-high`) matched above.
     if low.startswith("claude-"):
-        return ("claude_code", cleaned, cleaned)
+        return ModelIdentity("claude_code", cleaned, cleaned)
 
     for level in ("medium", "high", "low", "xhigh", "max"):
         candidate = f"{low}-{level}"
         if candidate in extra_set or candidate in _STATIC_AGY_BY_ID:
-            return ("agy", candidate, candidate)
+            return ModelIdentity("agy", candidate, candidate)
     if low.startswith(("gemini-", "gemini_")):
-        return ("agy", low, low)
+        return ModelIdentity("agy", low, low)
 
     return None
+
+
+def resolve_model_identity(
+    raw: str,
+    *,
+    extra_agy_models: Sequence[str] = (),
+) -> ModelIdentity | None:
+    """Resolve any Atlas chat model (`gemma`, `openrouter/...`, or harness model)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low == "gemma":
+        return ModelIdentity("gemma", "gemma", "gemma")
+    if low.startswith(OPENROUTER_PREFIX):
+        if cleaned[len(OPENROUTER_PREFIX) :].strip("/ "):
+            return ModelIdentity("openrouter", cleaned, cleaned)
+        return None
+    return resolve_harness_model(cleaned, extra_agy_models=extra_agy_models)
 
 
 OPENROUTER_PREFIX = "openrouter/"

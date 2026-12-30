@@ -51,7 +51,6 @@ from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.harnesses.acp_live import ACPLiveSessionManager
 from atlas.harnesses.approval_bridge import ApprovalHandler
-from atlas.harnesses.base import HarnessError
 from atlas.harnesses.claude_live import ClaudeLiveSessionManager
 from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
@@ -92,13 +91,11 @@ from .background import (
     signal_process_group,
 )
 from .branding import BrandIdentity, load_branding
+from .chat_turn import ChatDriverFactory, ChatTurnRequest, execute_chat_turn
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
     HARNESS_WORKSPACES_DIR,
     DriverTurnResult,
-    HarnessChatDriver,
-    LocalGemmaDriver,
-    OpenRouterChatDriver,
     gemma_reviews_auto,
     invocation_to_call_dict,
     prune_harness_workspaces,
@@ -125,7 +122,6 @@ from .models import (
     format_model_display,
     format_supervisor_display,
     is_harness_model,
-    provider_uses_effort_flag,
     resolve_harness_model,
     unknown_model_message,
 )
@@ -188,7 +184,7 @@ from .ui_helpers import (
     _guidance_calls as _guidance_calls,
 )
 from .ui_port import SessionTerminalUI, TerminalUI
-from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning, parse_rate_limit_error
+from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning
 from .workspace_state import SessionWorkspaceManager
 
 
@@ -233,8 +229,10 @@ class AtlasInteractiveSession:
         bootstrap_result: BootstrapResult | None = None,
         use_worktree: bool = False,
         ui: TerminalUI | None = None,
+        driver_factory: ChatDriverFactory | None = None,
     ) -> None:
         self.ui: TerminalUI = ui if ui is not None else SessionTerminalUI(self)
+        self._driver_factory: ChatDriverFactory | None = driver_factory
         self.router = router
         self.store = store
         self.meta = meta
@@ -3401,175 +3399,129 @@ class AtlasInteractiveSession:
             if partial:
                 self.renderer.render_assistant_response(partial, label=f"ATLAS (partial, {status})")
 
-        cancelled = False
-        res: DriverTurnResult | None = None
-        if drv == "gemma":
-            if (
-                self.bootstrap_result is None
-                or not self.bootstrap_result.ready
-                or self.bootstrap_result.candidate is None
-            ):
-                if not gemma_reviews_auto(chat_cfg):
-                    why = self.bootstrap_result.reason if self.bootstrap_result else ""
-                    self.renderer.render_notice(
-                        "Local Gemma 4 is unavailable"
-                        + (f" ({why})" if why else "")
-                        + ". Nothing was sent to a cloud model. Start LM Studio and send "
-                        "your message again, or type `/handoff` to let Claude Code or agy do "
-                        "it, or `/model` to switch models.",
-                        style="yellow",
-                    )
-                    return
+        if drv == "gemma" and (
+            self.bootstrap_result is None
+            or not self.bootstrap_result.ready
+            or self.bootstrap_result.candidate is None
+        ):
+            if not gemma_reviews_auto(chat_cfg):
+                why = self.bootstrap_result.reason if self.bootstrap_result else ""
                 self.renderer.render_notice(
-                    "Local Gemma 4 unavailable -> handing off to "
-                    f"{' -> '.join(handoff_default)}."
+                    "Local Gemma 4 is unavailable"
+                    + (f" ({why})" if why else "")
+                    + ". Nothing was sent to a cloud model. Start LM Studio and send "
+                    "your message again, or type `/handoff` to let Claude Code or agy do "
+                    "it, or `/model` to switch models.",
+                    style="yellow",
                 )
-                from .handoff import run_scratch_handoff
-
-                self._working.start("Running scratch hand-off...")
-                try:
-                    hres = await run_scratch_handoff(
-                        prompt_text=turn_prompt,
-                        workspace=self.workspace,
-                        handoff_order=handoff_default,
-                        permission_mode=self.meta.permissions,
-                        approval_cb=self._diff_approval_cb,
-                    )
-                finally:
-                    self._working.stop()
-                self._record_handoff(hres)
-                self.renderer.render_assistant_response(hres.summary)
                 return
-            gemma = LocalGemmaDriver(
-                candidate=self.bootstrap_result.candidate,
-                router=self.router,
-                supervisors=sups,
-                consolidator_mode=chat_settings.consolidator,
-                guidance_max_tokens=chat_settings.guidance_max_tokens,
-                handoff_order=handoff_default,
-                openrouter_fallback=chat_settings.openrouter_fallback,
-                secrets=self.secret_registry,
+            self.renderer.render_notice(
+                "Local Gemma 4 unavailable -> handing off to "
+                f"{' -> '.join(handoff_default)}."
             )
-            self._working.start("Working...")
+            from .handoff import run_scratch_handoff
+
+            self._working.start("Running scratch hand-off...")
             try:
-                res = await gemma.run_turn(
-                    user_text=turn_prompt,
-                    history=self.history,
-                    toolkit=toolkit,
-                    notify=lambda msg: _notify_during_stream(msg, style="cyan"),
-                    on_text_delta=_on_delta,
-                    on_activity=_on_activity,
-                    diff_approval_cb=self._diff_approval_cb,
-                    opt_in_openrouter_cb=self._opt_in_openrouter_cb,
-                    switch_profile_cb=self._switch_profile_cb,
-                    cancel_event=self.cancel_event,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
+                hres = await run_scratch_handoff(
+                    prompt_text=turn_prompt,
+                    workspace=self.workspace,
+                    handoff_order=handoff_default,
+                    permission_mode=self.meta.permissions,
+                    approval_cb=self._diff_approval_cb,
                 )
-            except asyncio.CancelledError:
-                cancelled = True
-                self._working.stop()
-                _render_partial_response("cancelled")
-                raise
-            except Exception:
-                self._working.stop()
-                _render_partial_response("incomplete")
-                raise
             finally:
-                if not cancelled:
-                    self._working.stop()
-            self.pending_knowledge_context.clear()
-        elif is_harness_model(drv):
-            # The harness keeps its own session: a `/supervise` answer since its last reply
-            # isn't in it, so it comes with this message.
-            ctx_parts: list[str] = [review_note] if review_note else []
-            ctx_parts.extend(knowledge_parts)
-            if ctx_parts:
-                turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
+                self._working.stop()
+            self._record_handoff(hres)
+            self.renderer.render_assistant_response(hres.summary)
+            return
+
+        claude_mcp_servers: dict[str, Any] | None = None
+        acp_mcp_servers: list[dict[str, Any]] | None = None
+        direct_harness = False
+        harness_effort: str | None = None
+        agy_settings: dict[str, Any] | None = None
+        approver_factory: Any = None
+        if is_harness_model(drv):
             self._mcp_supervisor_calls_this_turn = 0
-            hdrv = HarnessChatDriver(
-                driver_name=drv,
-                router=self.router,
-                claude_live_manager=self._claude_live,
-                acp_live_manager=self._acp_live,
-            )
-            harness_extra_kw: dict[str, Any] = {"on_event": _on_harness_event}
-            if hdrv.provider == "claude_code":
+            ident = resolve_harness_model(drv)
+            if ident is not None and ident.is_claude:
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=True)
                 if mcp_srv is not None:
-                    harness_extra_kw["claude_mcp_servers"] = {
-                        mcp_srv.server_name: mcp_srv.claude_mcp_entry()
-                    }
-            elif hdrv.provider == "acp" or (
-                hdrv.provider in ("agy", "antigravity")
-                and self.router.chat_settings().acp_live_session
-                and self.router.chat_settings().agy_chat_transport == "acp"
+                    claude_mcp_servers = {mcp_srv.server_name: mcp_srv.claude_mcp_entry()}
+            elif ident is not None and (
+                ident.is_acp
+                or (
+                    ident.is_agy
+                    and chat_settings.acp_live_session
+                    and chat_settings.agy_chat_transport == "acp"
+                )
             ):
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
                 if mcp_srv is not None:
-                    harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
-            harness_extra_kw["direct"] = await self._harness_works_in_folder()
-            if provider_uses_effort_flag(hdrv.provider) and (level := self.chat_effort()):
-                harness_extra_kw["effort"] = level
-            self._working.start(f"Running {drv}...")
-            safe_drv = drv.replace("/", "_").replace(":", "_")
-            try:
-                res = await hdrv.run_turn(
-                    user_text=turn_prompt,
-                    workspace=self.workspace,
-                    permission_mode=self.effective_permissions(),
-                    harness_session_id=self.meta.harness_sessions.get(drv),
-                    session_workspace=(
-                        self.store.session_dir(self.meta.session_id)
-                        / HARNESS_WORKSPACES_DIR
-                        / safe_drv
-                    ),
-                    diff_approval_cb=self._diff_approval_cb,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
-                    approver_factory=self._harness_approver_factory(drv),
-                    extra_dirs=[Path(d) for d in self.meta.extra_dirs],
-                    agy_settings=self._agy_settings(),
-                    on_text_delta=_on_delta,
-                    recent_history=self.history,
-                    **harness_extra_kw,
-                )
-            except HarnessError as exc:
-                prov = "claude" if hdrv.provider == "claude_code" else "agy"
-                win = parse_rate_limit_error(str(exc), provider=prov)
-                if win is not None:
-                    self._rate_limits[f"{win.provider}:{win.label}"] = win
-                raise
-            finally:
-                self._working.stop()
-        else:
-            odrv = OpenRouterChatDriver(
-                router=self.router, model=drv, secrets=self.secret_registry
-            )
-            self._working.start("Working...")
-            try:
-                res = await odrv.run_turn(
-                    user_text=turn_prompt,
-                    history=self.history,
-                    toolkit=toolkit,
-                    notify=lambda msg: _notify_during_stream(msg, style="yellow"),
-                    on_text_delta=_on_delta,
-                    on_activity=_on_activity,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
-                )
-            except asyncio.CancelledError:
-                cancelled = True
-                self._working.stop()
-                _render_partial_response("cancelled")
-                raise
-            except Exception:
-                self._working.stop()
-                _render_partial_response("incomplete")
-                raise
-            finally:
-                if not cancelled:
-                    self._working.stop()
+                    acp_mcp_servers = [mcp_srv.acp_mcp_entry()]
+            direct_harness = await self._harness_works_in_folder()
+            harness_effort = self.chat_effort()
+            agy_settings = self._agy_settings()
+            approver_factory = self._harness_approver_factory(drv)
+
+        safe_drv = drv.replace("/", "_").replace(":", "_")
+        turn_req = ChatTurnRequest(
+            driver_name=drv,
+            turn_prompt=turn_prompt,
+            raw_user_text=user_text,
+            review_note=review_note,
+            knowledge_parts=knowledge_parts,
+            history=self.history,
+            toolkit=toolkit,
+            workspace=self.workspace,
+            permission_mode=self.effective_permissions(),
+            active_skills=list(self.meta.active_skills),
+            extra_dirs=[Path(d) for d in self.meta.extra_dirs],
+            harness_session_id=self.meta.harness_sessions.get(drv),
+            session_workspace=(
+                self.store.session_dir(self.meta.session_id)
+                / HARNESS_WORKSPACES_DIR
+                / safe_drv
+            ),
+            agy_settings=agy_settings,
+            direct=direct_harness,
+            effort=harness_effort,
+            claude_mcp_servers=claude_mcp_servers,
+            acp_mcp_servers=acp_mcp_servers,
+            approver_factory=approver_factory,
+            diff_approval_cb=self._diff_approval_cb,
+            opt_in_openrouter_cb=self._opt_in_openrouter_cb,
+            switch_profile_cb=self._switch_profile_cb,
+            cancel_event=self.cancel_event,
+            on_text_delta=_on_delta,
+            on_activity=_on_activity,
+            on_harness_event=_on_harness_event,
+            notify=lambda msg, style: _notify_during_stream(msg, style=style),
+            on_working_start=self._working.start,
+            on_working_stop=self._working.stop,
+            on_partial_response=_render_partial_response,
+            on_rate_limit=lambda win: self._rate_limits.__setitem__(
+                f"{win.provider}:{win.label}", win
+            ),
+            bootstrap_candidate=(
+                self.bootstrap_result.candidate
+                if self.bootstrap_result is not None
+                else None
+            ),
+            router=self.router,
+            supervisors=sups,
+            consolidator_mode=chat_settings.consolidator,
+            guidance_max_tokens=chat_settings.guidance_max_tokens,
+            handoff_order=handoff_default,
+            openrouter_fallback=chat_settings.openrouter_fallback,
+            secrets=self.secret_registry,
+            claude_live_manager=self._claude_live,
+            acp_live_manager=self._acp_live,
+        )
+        res = await execute_chat_turn(turn_req, driver_factory=self._driver_factory)
+        if drv == "gemma":
+            self.pending_knowledge_context.clear()
 
         assert res is not None
         if res.active_skills != self.meta.active_skills:

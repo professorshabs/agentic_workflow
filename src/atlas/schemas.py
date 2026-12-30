@@ -37,7 +37,7 @@ class WorkspaceBuildResult(StrictModel):
     harness_version: str | None = None
     model: str = Field(min_length=1)
     app_dir: str = Field(min_length=1)
-    stack: Literal["python", "node", "mixed", "other"] = "other"
+    stack: Literal["python", "node", "typescript", "go", "dbt", "mixed", "other"] = "other"
     created_files: list[str] = Field(default_factory=list)
     modified_files: list[str] = Field(default_factory=list)
     deleted_files: list[str] = Field(default_factory=list)

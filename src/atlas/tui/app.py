@@ -235,7 +235,6 @@ class AtlasInteractiveSession:
         self._driver_factory: ChatDriverFactory | None = driver_factory
         self.router = router
         self.store = store
-        self.meta = meta
         self.ws = SessionWorkspaceManager(
             real_workspace=workspace,
             store=store,
@@ -512,6 +511,17 @@ class AtlasInteractiveSession:
 
     def folder_trusted(self) -> bool:
         return self.ws.is_trusted(self.trust)
+
+    @property
+    def meta(self) -> SessionMetadata:
+        return self.ws.meta
+
+    @meta.setter
+    def meta(self, value: SessionMetadata) -> None:
+        prev_id = self.ws.meta.session_id
+        self.ws.rebind_session(value)
+        if value.session_id != prev_id:
+            self.ws.rebuild_checkpoints()
 
     @property
     def _real_workspace(self) -> Path:
@@ -2663,7 +2673,6 @@ class AtlasInteractiveSession:
                 permissions=old_meta.permissions,
                 config_path=str(self.router.path),
             )
-            self.ws.rebind_session(self.meta)
             if carried_wt is not None:
                 old_meta.worktree_active = False
                 old_meta.worktree_base_commit = None
@@ -2931,8 +2940,6 @@ class AtlasInteractiveSession:
                 meta, entries = self.store.load_session(picked.value)
                 _validate_session_workspace(meta, self.workspace)
             self.meta = meta
-            self.ws.rebind_session(meta)
-            self.ws.rebuild_checkpoints()
             self._pending_quick_review = ""  # a review of the other conversation
             self._pending_review_note = None
             self._hydrate_history(entries)

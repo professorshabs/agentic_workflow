@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.resources
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -396,8 +398,147 @@ def _validate_knowledge_config(knowledge: Any) -> None:
         raise ValueError("knowledge.timeout_seconds must be > 0")
 
 
+@dataclass(frozen=True)
+class ChatSettings:
+    """Typed view of the `chat:` YAML block with every default defined in one place."""
+
+    driver: str = "gemma"
+    permissions: str = "ask"
+    effort: str = "medium"
+    supervisors: tuple[str, ...] = ("sonnet", "neon-medium")
+    supervisor_fallbacks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    consolidator: str = "always_neon"
+    review_merger: str = "sonnet"
+    supervise_access: str = "full"
+    guidance_max_tokens: int = 2000
+    handoff: tuple[str, ...] = ("sonnet", "neon-medium")
+    openrouter_fallback: str = "ask"
+    turn_timeout_minutes: float = 120.0
+    turn_idle_minutes: float = 15.0
+    claude_live_session: bool = True
+    acp_live_session: bool = True
+    agy_chat_transport: str = "cli"
+    gemma_reviews: str = "on_request"
+    review_model: str = "haiku"
+    lookups: bool = True
+    lookup_model: str = "haiku"
+    plan_review: bool = True
+    plan_verify: bool = True
+    plan_review_lenses: int = 7
+    plan_model: str = ""
+    plan_escalate_model: str = ""
+    plan_build_attempts: int = 3
+    plan_check_minutes: float = 20.0
+    plan_skills: int = 2
+    plan_skill_min_score: float = 0.6
+    agy_allow_commands: tuple[str, ...] = ()
+    agent_tools: bool = True
+    stream_markdown: bool = False
+    render_diagrams: bool = True
+    shell_sandbox: bool = False
+    theme: str | None = None
+    worktree: bool = False
+    verify_on_stop: bool = True
+    reasoning_effort: str | None = "none"
+    ask_oracle: bool = False
+    switch_llm: bool = False
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> ChatSettings:
+        cfg = raw if isinstance(raw, Mapping) else {}
+
+        def _str(key: str, default: str) -> str:
+            val = cfg.get(key)
+            return str(val).strip() if val is not None and str(val).strip() else default
+
+        def _opt_str(key: str) -> str:
+            val = cfg.get(key)
+            return str(val).strip() if val is not None else ""
+
+        def _str_tuple(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            val = cfg.get(key)
+            if isinstance(val, (list, tuple)):
+                return tuple(str(x).strip() for x in val if str(x).strip()) or default
+            return default
+
+        def _float(key: str, default: float) -> float:
+            val = cfg.get(key)
+            return float(val) if val is not None else default
+
+        def _int(key: str, default: int) -> int:
+            val = cfg.get(key)
+            return int(val) if val is not None else default
+
+        raw_fb = cfg.get("supervisor_fallbacks")
+        sup_fb: dict[str, tuple[str, ...]] = {}
+        if isinstance(raw_fb, Mapping):
+            for k, v in raw_fb.items():
+                if isinstance(v, (list, tuple)):
+                    sup_fb[str(k).strip()] = tuple(str(x).strip() for x in v if str(x).strip())
+
+        if "reasoning_effort" in cfg:
+            raw_re = cfg["reasoning_effort"]
+            reasoning_effort: str | None = str(raw_re) if raw_re is not None else None
+        else:
+            reasoning_effort = "none"
+
+        raw_theme = cfg.get("theme")
+        theme = str(raw_theme).strip() if isinstance(raw_theme, str) and raw_theme.strip() else None
+
+        raw_allow = cfg.get("agy_allow_commands")
+        allow_cmds = (
+            tuple(str(x) for x in raw_allow if str(x).strip())
+            if isinstance(raw_allow, (list, tuple))
+            else ()
+        )
+
+        return cls(
+            driver=_str("driver", "gemma"),
+            permissions=_str("permissions", "ask"),
+            effort=_str("effort", "medium"),
+            supervisors=_str_tuple("supervisors", ("sonnet", "neon-medium")),
+            supervisor_fallbacks=sup_fb,
+            consolidator=_str("consolidator", "always_neon"),
+            review_merger=_str("review_merger", "sonnet"),
+            supervise_access=_str("supervise_access", "full").lower(),
+            guidance_max_tokens=int(cfg.get("guidance_max_tokens") or 2000),
+            handoff=_str_tuple("handoff", ("sonnet", "neon-medium")),
+            openrouter_fallback=_str("openrouter_fallback", "ask"),
+            turn_timeout_minutes=_float("turn_timeout_minutes", 120.0),
+            turn_idle_minutes=_float("turn_idle_minutes", 15.0),
+            claude_live_session=bool(cfg.get("claude_live_session", True)),
+            acp_live_session=bool(cfg.get("acp_live_session", True)),
+            agy_chat_transport=_str("agy_chat_transport", "cli").lower(),
+            gemma_reviews=_str("gemma_reviews", "on_request"),
+            review_model=_str("review_model", "haiku"),
+            lookups=bool(cfg.get("lookups", True)),
+            lookup_model=_str("lookup_model", "haiku"),
+            plan_review=bool(cfg.get("plan_review", True)),
+            plan_verify=bool(cfg.get("plan_verify", True)),
+            plan_review_lenses=_int("plan_review_lenses", 7),
+            plan_model=_opt_str("plan_model"),
+            plan_escalate_model=_opt_str("plan_escalate_model"),
+            plan_build_attempts=max(1, _int("plan_build_attempts", 3)),
+            plan_check_minutes=_float("plan_check_minutes", 20.0),
+            plan_skills=_int("plan_skills", 2),
+            plan_skill_min_score=_float("plan_skill_min_score", 0.6),
+            agy_allow_commands=allow_cmds,
+            agent_tools=bool(cfg.get("agent_tools", True)),
+            stream_markdown=bool(cfg.get("stream_markdown", False)),
+            render_diagrams=bool(cfg.get("render_diagrams", True)),
+            shell_sandbox=bool(cfg.get("shell_sandbox", False)),
+            theme=theme,
+            worktree=bool(cfg.get("worktree", False)),
+            verify_on_stop=bool(cfg.get("verify_on_stop", True)),
+            reasoning_effort=reasoning_effort,
+            ask_oracle=bool(cfg.get("ask_oracle", False)),
+            switch_llm=bool(cfg.get("switch_llm", False)),
+        )
+
+
 __all__ = [
     "DEFAULT_CONFIG",
+    "ChatSettings",
     "_base_default_config_path",
     "_deep_merge_config",
     "_packaged_default_config",

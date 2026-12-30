@@ -428,6 +428,11 @@ class LocalGemmaDriver:
         self.secrets = secrets
         self.caps = resolve_model_capabilities(candidate.name, provider=candidate.provider)
         chat_cfg = router.chat_config() or {}
+        settings = (
+            router.chat_settings()
+            if hasattr(router, "chat_settings")
+            else None
+        )
         # `chat.gemma_reviews`: `on_request` (default) never calls a cloud model on its own;
         # `auto` gives Gemma `consult_supervisors` and consults / hands off when it is stuck.
         self.auto_reviews = (
@@ -439,19 +444,28 @@ class LocalGemmaDriver:
         self.lookup_model = lookup_model_id(chat_cfg)
         # `chat.reasoning_effort` (default "none": stops 12B thinking spirals). Set it to
         # null in config to let the server pick.
-        effort_cfg = chat_cfg.get("reasoning_effort", "none")
-        self.reasoning_effort = (
-            reasoning_effort
-            if reasoning_effort is not None
-            else (str(effort_cfg) if effort_cfg is not None else None)
+        self.reasoning_effort: str | None
+        if reasoning_effort is not None:
+            self.reasoning_effort = reasoning_effort
+        elif settings is not None:
+            self.reasoning_effort = settings.reasoning_effort
+        else:
+            effort_cfg = chat_cfg.get("reasoning_effort", "none")
+            self.reasoning_effort = str(effort_cfg) if effort_cfg is not None else None
+        self.verify_on_stop = (
+            bool(chat_cfg.get("verify_on_stop", verify_on_stop))
+            if "verify_on_stop" in chat_cfg
+            else verify_on_stop
         )
-        self.verify_on_stop = bool(chat_cfg.get("verify_on_stop", verify_on_stop))
         # Opt-in `chat.ask_oracle: true`: a stateless one-question consult to Sonnet on the
         # Claude subscription (no tools, at most 2 per turn).
-        self.ask_oracle = bool(chat_cfg.get("ask_oracle", False))
-        self.switch_llm = (
-            bool(chat_cfg.get("switch_llm", False)) if switch_llm is None else bool(switch_llm)
+        self.ask_oracle = (
+            settings.ask_oracle if settings is not None else bool(chat_cfg.get("ask_oracle", False))
         )
+        default_switch = (
+            settings.switch_llm if settings is not None else bool(chat_cfg.get("switch_llm", False))
+        )
+        self.switch_llm = default_switch if switch_llm is None else bool(switch_llm)
         self.escalation = escalation or EscalationConfig.from_chat_cfg(router.chat_config())
         self.supervisors = (
             list(supervisors) if supervisors is not None else ["sonnet", "neon-medium"]
@@ -1101,9 +1115,15 @@ class HarnessChatDriver:
         isolated: IsolatedWorkspace | None = None
         turn_marker = resolved_session_ws.parent / f".turn-{os.getpid()}"
         # A build can take an hour: stop on silence, not on total time alone.
-        chat_cfg = self.router.chat_config() or {}
-        turn_limit = 60.0 * float(chat_cfg.get("turn_timeout_minutes", DEFAULT_TURN_MINUTES))
-        idle_limit = 60.0 * float(chat_cfg.get("turn_idle_minutes", DEFAULT_TURN_IDLE_MINUTES))
+        from atlas.config_loader import ChatSettings
+
+        settings = (
+            self.router.chat_settings()
+            if hasattr(self.router, "chat_settings")
+            else ChatSettings.from_dict(self.router.chat_config())
+        )
+        turn_limit = 60.0 * settings.turn_timeout_minutes
+        idle_limit = 60.0 * settings.turn_idle_minutes
         turn_policy = SessionPolicy(permission_mode=permission_mode)  # type: ignore[arg-type]
         claude_policy = turn_policy.claude_turn_policy(
             direct=direct, has_approver=approver_factory is not None
@@ -1112,9 +1132,9 @@ class HarnessChatDriver:
         use_agy_acp = (
             direct
             and self.provider in ("agy", "antigravity")
-            and str(chat_cfg.get("agy_chat_transport", "cli")).strip().lower() == "acp"
+            and settings.agy_chat_transport == "acp"
             and self.acp_live is not None
-            and bool(chat_cfg.get("acp_live_session", True))
+            and settings.acp_live_session
         )
         effective_provider = "acp" if use_agy_acp else self.provider
         in_folder = turn_policy.turn_works_in_folder(
@@ -1252,7 +1272,7 @@ class HarnessChatDriver:
                     use_live = (
                         self.claude_live is not None
                         and in_folder
-                        and bool(chat_cfg.get("claude_live_session", True))
+                        and settings.claude_live_session
                     )
                     if use_live and self.claude_live is not None:
                         live_cfg = ClaudeLiveConfig(
@@ -1311,7 +1331,7 @@ class HarnessChatDriver:
                     use_acp_live = (
                         self.acp_live is not None
                         and in_folder
-                        and bool(chat_cfg.get("acp_live_session", True))
+                        and settings.acp_live_session
                     )
                     if use_acp_live and self.acp_live is not None:
                         acp_cmd = tuple(ACP_PRESETS.get(preset) or [preset, "acp"])

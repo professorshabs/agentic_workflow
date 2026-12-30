@@ -36,6 +36,7 @@ from atlas.schemas import StrictModel
 
 from .handoff import copy_folders
 from .models import (
+    ModelIdentity,
     format_supervisor_display,
     provider_needs_readonly_hash_guard,
     resolve_harness_model,
@@ -998,13 +999,13 @@ async def review_answer_parallel(
         notices.append(
             f"Unknown merge model '{merger}'; {format_supervisor_display('sonnet')} merges instead."
         )
-        chosen = ("claude_code", "sonnet", "sonnet")
+        chosen = ModelIdentity("claude_code", "sonnet", "sonnet")
     if not allow_agy_merge_fallback and chosen[0] != "claude_code":
-        chosen = ("claude_code", "sonnet", "sonnet")
+        chosen = ModelIdentity("claude_code", "sonnet", "sonnet")
     backup = (
-        ("agy", "gemini-4-neon-medium", "neon-medium")
+        ModelIdentity("agy", "gemini-4-neon-medium", "neon-medium")
         if chosen[2] == "sonnet"
-        else ("claude_code", "sonnet", "sonnet")
+        else ModelIdentity("claude_code", "sonnet", "sonnet")
     )
     merge_order = (
         [chosen]

@@ -70,6 +70,7 @@ Pointing `shadow-git/objects/info/alternates` at the owning repository's `.git/o
    - `prune_old_shadow_repos(sessions_root, keep_last=20, exclude=[current_session_dir], workspace=self._real_workspace)` runs on session startup (next to `prune_old_worktrees`) to remove the oldest per-session `shadow-git/` directories beyond 20 **per project** (grouped by `session.json`'s `cwd`, so working in one repo never prunes another project's checkpoints) while preserving `session.json` and `transcript.jsonl`.
 6. **`/history off` (ephemeral sessions):**
    - `AtlasInteractiveSession._capture_checkpoint()` returns early when `not self.store.history_enabled`, so `/history off` writes neither `<session_dir>/shadow-git` nor `checkpoints.json` (and `/rewind --files` cannot restore files while history is off).
+7. **`/fork` (2026-12-30):** `WorkspaceCheckpointStore.copy_from()` gives the fork its own copy of the parent's `shadow-git` and `checkpoints.json`, so `/rewind <n> --files` reaches turns from before the fork. A copy, not a shared store: both sessions number turns alike, so sharing would let one overwrite the other's checkpoints. `legacy_repo` checkpoints stay with the parent. If the copy fails, the fork still happens and a yellow notice says so.
 
 ### 4.2 Docs & Test Plan
 **Files to modify:**

@@ -191,3 +191,84 @@ async def test_fork_keeps_workspace_manager_and_checkpoints_in_sync(tmp_path: Pa
     assert sess.meta is sess.ws.meta
     assert sess.ws.meta.session_id == sess.meta.session_id
     assert sess.checkpoints.session_id == sess.meta.session_id
+
+
+def _make_session(tmp_path: Path) -> tuple[Any, SessionStore, Path]:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from atlas.router import ModelRouter
+    from atlas.tui.app import AtlasInteractiveSession
+    from atlas.tui.branding import BrandIdentity
+    from atlas.tui.renderer import TUIRenderer
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n",
+        encoding="utf-8",
+    )
+    store = SessionStore(tmp_path / "sessions")
+    meta = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    sess = AtlasInteractiveSession(
+        workspace=repo,
+        router=ModelRouter(cfg),
+        store=store,
+        meta=meta,
+        brand=BrandIdentity(),
+        renderer=TUIRenderer(BrandIdentity(), Console(file=StringIO(), no_color=True, width=200)),
+    )
+    # One turn: checkpoint, then the model changes a file.
+    sess.checkpoints.capture(0)
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    for role, kind, text in (("user", "user", "q"), ("assistant", "assistant", "a")):
+        sess.history.append({"role": role, "content": text})
+        store.append_event(meta.session_id, kind, text=text)
+    return sess, store, repo
+
+
+async def test_rewind_files_still_works_right_after_a_fork(tmp_path: Path) -> None:
+    sess, _store, repo = _make_session(tmp_path)
+    parent = sess.meta.session_id
+    await sess.dispatch_user_input("/fork")
+    assert sess.meta.session_id != parent
+    assert [r.turn_index for r in sess.checkpoints.list_checkpoints()] == [0]
+    await sess.dispatch_user_input("/rewind 1 --files")
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+async def test_a_fork_never_overwrites_the_parents_checkpoints(tmp_path: Path) -> None:
+    from atlas.workspace_checkpoints import WorkspaceCheckpointStore
+
+    sess, store, repo = _make_session(tmp_path)
+    parent = sess.meta.session_id
+    await sess.dispatch_user_input("/fork")
+    (repo / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    sess.checkpoints.capture(0)  # the fork reaches the same turn number
+
+    parents = WorkspaceCheckpointStore(
+        workspace=repo, session_id=parent, session_dir=store.session_dir(parent)
+    )
+    assert parents.restore(0) == ["app.py"]
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+async def test_fork_says_so_when_checkpoints_cannot_be_copied(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    sess, store, _repo = _make_session(tmp_path)
+
+    def broken(*_a: Any, **_kw: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("atlas.workspace_checkpoints.shutil.copytree", broken)
+    parent = sess.meta.session_id
+    await sess.dispatch_user_input("/fork")
+    assert sess.meta.session_id != parent  # the fork itself still happens
+    out = sess.renderer.console.file.getvalue()
+    assert "disk full" in out and "/rewind --files" in out
+    assert not (store.session_dir(sess.meta.session_id) / "shadow-git").exists()

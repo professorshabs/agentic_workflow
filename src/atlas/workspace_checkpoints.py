@@ -668,6 +668,33 @@ class WorkspaceCheckpointStore:
                 changed.add(path)
         return sorted(changed)
 
+    def copy_from(self, other: WorkspaceCheckpointStore) -> int:
+        """Give this (new) session its own copy of `other`'s checkpoints, for `/fork`.
+
+        A copy, not a shared store: both sessions number turns alike, so sharing would let the
+        fork overwrite the parent's checkpoints. Returns how many were copied. Checkpoints from
+        before shadow repos stay with the parent: their refs live in the user's own `.git`,
+        where pruning the fork would delete them. Raises `OSError` when the copy fails.
+        """
+        records = [r for r in other._load_records() if r.storage == "shadow"]
+        source = other._shadow_git_dir(init=False)
+        target = self.session_dir / "shadow-git"
+        if not records or source is None or target.exists() or target.is_symlink():
+            return 0
+        _ensure_dir_0700(self.session_dir)
+        try:
+            shutil.copytree(
+                source,
+                target,
+                ignore=shutil.ignore_patterns("*.lock"),
+                copy_function=lambda src, dst: clone_file_fast(Path(src), Path(dst)),
+            )
+            self._save_records(records)
+        except OSError:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        return len(records)
+
     def prune_old_refs(self, *, keep_last: int = 20) -> int:
         keep = max(0, keep_last)
         records = self._load_records()

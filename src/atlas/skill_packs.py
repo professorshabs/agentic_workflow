@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from atlas.engine.policy import is_sensitive_relative_path
 from atlas.skills import _read_plugin_meta, discover_skills
 from atlas.state_paths import atlas_home, skills_dir, skills_manifest_path
 
@@ -125,10 +126,17 @@ def _copy_tree_no_escape(
     dst: Path,
     *,
     dereference_internal: bool = False,
+    skip_sensitive: bool = False,
+    skipped_sensitive: list[str] | None = None,
     _root: Path | None = None,
+    _rel_prefix: Path = Path("."),
     _ancestors: frozenset[Path] = frozenset(),
 ) -> None:
-    """Copy `src` to `dst`, ignoring junk and rejecting escaping, broken, or cyclic symlinks."""
+    """Copy `src` to `dst`, ignoring junk and rejecting escaping, broken, or cyclic symlinks.
+
+    When `skip_sensitive=True`, files/directories (and internal symlinks targeting them) that
+    match `is_sensitive_relative_path` are excluded and recorded in `skipped_sensitive`.
+    """
     resolved_src = src.resolve()
     root = _root if _root is not None else resolved_src
     if resolved_src in _ancestors:
@@ -142,6 +150,11 @@ def _copy_tree_no_escape(
         for dname in sorted(dirnames):
             if dname in _IGNORED_NAMES:
                 continue
+            rel_entry = (_rel_prefix / rel_dir / dname).as_posix()
+            if skip_sensitive and is_sensitive_relative_path(rel_entry):
+                if skipped_sensitive is not None:
+                    skipped_sensitive.append(rel_entry)
+                continue
             dpath = current / dname
             if dpath.is_symlink():
                 if not dpath.exists():
@@ -151,12 +164,20 @@ def _copy_tree_no_escape(
                     raise ValueError(f"Refusing escaping symlink in skill pack: {dpath} -> {real}")
                 if real in ancestors:
                     raise ValueError(f"Symlink cycle detected in skill pack: {dpath} -> {real}")
+                real_rel = real.relative_to(root).as_posix()
+                if skip_sensitive and real_rel != "." and is_sensitive_relative_path(real_rel):
+                    if skipped_sensitive is not None:
+                        skipped_sensitive.append(rel_entry)
+                    continue
                 if dereference_internal and real.is_dir():
                     _copy_tree_no_escape(
                         real,
                         dst / rel_dir / dname,
                         dereference_internal=True,
+                        skip_sensitive=skip_sensitive,
+                        skipped_sensitive=skipped_sensitive,
                         _root=root,
+                        _rel_prefix=_rel_prefix / rel_dir / dname,
                         _ancestors=ancestors,
                     )
                 continue
@@ -168,6 +189,11 @@ def _copy_tree_no_escape(
         for fname in sorted(filenames):
             if fname in _IGNORED_NAMES:
                 continue
+            rel_entry = (_rel_prefix / rel_dir / fname).as_posix()
+            if skip_sensitive and is_sensitive_relative_path(rel_entry):
+                if skipped_sensitive is not None:
+                    skipped_sensitive.append(rel_entry)
+                continue
             fpath = current / fname
             if fpath.is_symlink():
                 if not fpath.exists():
@@ -175,6 +201,11 @@ def _copy_tree_no_escape(
                 real = fpath.resolve()
                 if real != root and root not in real.parents:
                     raise ValueError(f"Refusing escaping symlink in skill pack: {fpath} -> {real}")
+                real_rel = real.relative_to(root).as_posix()
+                if skip_sensitive and real_rel != "." and is_sensitive_relative_path(real_rel):
+                    if skipped_sensitive is not None:
+                        skipped_sensitive.append(rel_entry)
+                    continue
                 if dereference_internal and real.is_file():
                     shutil.copy2(real, target_dir / fname)
                 continue
@@ -430,6 +461,7 @@ def export_skill_pack(
     skills_out.mkdir(parents=True, exist_ok=True)
     exported: list[str] = []
     skipped_external: list[str] = []
+    skipped_sensitive: list[str] = []
 
     for entry in sorted(src.iterdir(), key=lambda p: p.name):
         if entry.name.startswith(".") or entry.name in _EXPORT_SKIP_DIRS:
@@ -448,7 +480,15 @@ def export_skill_pack(
             target.unlink()
         elif target.exists():
             shutil.rmtree(target)
-        _copy_tree_no_escape(entry.resolve(), target, dereference_internal=True)
+        skill_skipped: list[str] = []
+        _copy_tree_no_escape(
+            entry.resolve(),
+            target,
+            dereference_internal=True,
+            skip_sensitive=True,
+            skipped_sensitive=skill_skipped,
+        )
+        skipped_sensitive.extend(f"{entry.name}/{rel}" for rel in skill_skipped)
         exported.append(entry.name)
 
     plugin_meta = {
@@ -469,9 +509,10 @@ def export_skill_pack(
         "version": version,
         "exported": exported,
         "skipped_external": skipped_external,
+        "skipped_sensitive": skipped_sensitive,
         "publish_hint": (
             f"cd {out} && git init && git add . && git commit -m 'init {pack_name} v{version}' "
-            f"&& gh repo create {pack_name} --public --source=. --push"
+            f"&& gh repo create {pack_name} --private --source=. --push"
         ),
     }
 

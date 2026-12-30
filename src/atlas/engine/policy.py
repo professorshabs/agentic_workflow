@@ -83,8 +83,13 @@ _INTERPRETERS = frozenset(
 _NETWORK = frozenset({"curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "telnet",
                       "ftp"})
 SENSITIVE_HOME_SUBPATHS: tuple[str, ...] = (
-    ".ssh", ".aws", ".gnupg", ".claude", ".codex", ".atlas", ".config/gcloud", ".kube",
-    ".docker/config.json", ".netrc", "Library/Keychains", "Documents/brain/personal",
+    ".ssh", ".aws", ".gnupg", ".claude", ".claude.json", ".codex", ".atlas",
+    ".config/gcloud", ".config/gh", ".config/op", ".azure", ".kube",
+    ".docker/config.json", ".git-credentials", ".netrc",
+    ".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+    ".gemini/antigravity-cli/credentials.db",
+    ".zsh_history", ".bash_history", ".histfile", ".local/share/fish/fish_history",
+    "Library/Keychains", "Documents/brain/personal",
 )
 SENSITIVE_ABSOLUTE_PATHS: tuple[str, ...] = ("/etc/shadow", "/etc/sudoers", "/etc/master.passwd")
 _SENSITIVE_SUBPATHS = SENSITIVE_HOME_SUBPATHS
@@ -1579,15 +1584,40 @@ def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandl
             read_target = p.resolve() if p.is_absolute() else (toolkit.workspace / p).resolve()
             if is_protected_system_path(read_target, workspace_root=toolkit.workspace):
                 return ApprovalDecision(False, f"Atlas blocks reading protected path `{raw}`.")
-            try:
-                rel = read_target.relative_to(toolkit.workspace.resolve()).as_posix()
-            except (ValueError, OSError):
-                rel = read_target.as_posix().lstrip("/")
-                if rel.startswith(("private/tmp/", "private/var/")):
-                    rel = rel[len("private/") :]
+            roots = [toolkit.workspace.resolve()]
+            for extra in getattr(toolkit, "extra_roots", ()):
+                roots.append(Path(extra).expanduser().resolve())
+            matched_root: Path | None = None
+            for root in roots:
+                try:
+                    read_target.relative_to(root)
+                    matched_root = root
+                    break
+                except (ValueError, OSError):
+                    continue
+            if matched_root is not None:
+                rel = read_target.relative_to(matched_root).as_posix()
+                if rel and is_sensitive_relative_path(rel):
+                    return ApprovalDecision(False, f"Atlas blocks reading sensitive file `{rel}`.")
+                return ApprovalDecision(True)
+            rel = read_target.as_posix().lstrip("/")
+            if rel.startswith(("private/tmp/", "private/var/")):
+                rel = rel[len("private/") :]
             if rel and is_sensitive_relative_path(rel):
                 return ApprovalDecision(False, f"Atlas blocks reading sensitive file `{rel}`.")
-            return ApprovalDecision(True)
+            confirm_read = getattr(toolkit, "confirm_read", None)
+            title = f"{who} wants to read a file outside the workspace"
+            if callable(confirm_read):
+                allowed = bool(await confirm_read(title, str(read_target)))
+            else:
+                allowed = bool(
+                    await toolkit.confirm_action("read_file", title, str(read_target))
+                )
+            if allowed:
+                return ApprovalDecision(True)
+            return ApprovalDecision(
+                False, f"The user declined reading `{raw}` outside the workspace."
+            )
         if tool in HARNESS_EDIT_TOOLS:
             return await _approve_harness_edit(toolkit, who, tool, data)
         if tool == "Bash":

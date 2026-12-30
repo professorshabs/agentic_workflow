@@ -88,8 +88,17 @@ backends:
 
 skills:
   sources:
+    - ~/.atlas/skills
     - ~/Documents/skills
     - .agents/skills
+  # Optional version-pinned portable packs synced via `atlas skills sync`:
+  # packs:
+  #   - name: my-skills
+  #     source: owner/my-skills
+  #     ref: v1.0.0
+  #   - name: obsidian-skills
+  #     source: obsidianmd/obsidian-skills
+  #     ref: main
   discovery_mode: progressive
   allowlist:
     - developing-fullstack-apps

@@ -301,11 +301,20 @@ async def run_doctor(
     skills_cfg = router.skills_config()
     skills_summary: dict[str, Any] = {"configured": bool(skills_cfg), "resolved": []}
     if skills_cfg:
+        from atlas.skill_packs import pack_sync_status
+        from atlas.skills import check_skill_requires
+
         discovered = discover_skills(
             list(skills_cfg.get("sources") or []),
             allowlist=list(skills_cfg["allowlist"]) if "allowlist" in skills_cfg else None,
         )
         skills_summary["resolved"] = sorted(discovered.keys())
+        packs_cfg = skills_cfg.get("packs") or []
+        if packs_cfg:
+            skills_summary["packs_status"] = pack_sync_status(packs_cfg)
+        missing_req = check_skill_requires(discovered)
+        if missing_req:
+            skills_summary["missing_requires"] = missing_req
 
     report: dict[str, Any] = {
         "healthy": all_ok,

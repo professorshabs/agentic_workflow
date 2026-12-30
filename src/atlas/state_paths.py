@@ -151,6 +151,32 @@ def project_copy_backup_path(workspace: Path, *, create_dir: bool = False) -> Pa
     return project_state_dir(workspace, create=create_dir) / "last-copy.txt"
 
 
+def skills_dir(*, create: bool = False) -> Path:
+    """Managed portable skill-packs directory (`<atlas_home>/skills`, `0o700`)."""
+    home = atlas_home()
+    target = home / "skills"
+    if not create:
+        return target
+    if home.is_symlink():
+        raise ValueError(f"Refusing to write skills: {home} is a symlink.")
+    home.mkdir(parents=True, exist_ok=True)
+    real_home = home.resolve()
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write skills: {target} is a symlink.")
+    target.mkdir(mode=0o700, parents=False, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(target, 0o700)
+    real_target = target.resolve()
+    if not real_target.is_relative_to(real_home):
+        raise ValueError(f"Refusing to write skills: {target} resolves outside {home}.")
+    return target
+
+
+def skills_manifest_path() -> Path:
+    """Manifest JSON tracking managed skill packs under `<atlas_home>/skills/`."""
+    return skills_dir() / "manifest.json"
+
+
 __all__ = [
     "atlas_home",
     "default_ledger_path",
@@ -158,6 +184,8 @@ __all__ = [
     "project_copy_backup_path",
     "project_exports_dir",
     "project_lessons_path",
+    "skills_dir",
+    "skills_manifest_path",
     "project_state_dir",
     "project_state_key",
     "safe_existing_project_state_dir",

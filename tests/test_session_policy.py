@@ -985,7 +985,10 @@ def test_agy_sensitive_scan_cache_reuses_scan_within_scope_and_resets_after(
 def test_agy_overflow_collapse_bulk_per_depth_is_fast_and_complete(tmp_path: Path) -> None:
     import time
 
-    from atlas.engine.policy import agy_sensitive_read_deny_rules
+    from atlas.engine.policy import (
+        _collapse_high_priority_overflow,
+        agy_sensitive_read_deny_rules,
+    )
 
     ws = tmp_path / "bulk_overflow"
     ws.mkdir()
@@ -995,13 +998,28 @@ def test_agy_overflow_collapse_bulk_per_depth_is_fast_and_complete(tmp_path: Pat
         (d / ".env").write_text("SECRET=1\n", encoding="utf-8")
         (d / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
 
+    root = ws.resolve()
+
+    # Pure in-memory collapse timing (no filesystem I/O variance): must stay well under 1.0s.
+    collected: dict[Path, tuple[int, int]] = {}
+    seq = 0
+    for i in range(2000):
+        for fname in (".env", ".env.local"):
+            collected[root / f"d{i:04d}" / fname] = (0, seq)
+            seq += 1
+    pure_started = time.monotonic()
+    _collapse_high_priority_overflow(collected, root=root, max_rules=200)
+    pure_elapsed = time.monotonic() - pure_started
+    assert pure_elapsed < 1.0, f"Pure overflow collapse took {pure_elapsed:.2f}s (expected < 1.0s)"
+    assert len(collected) <= 200
+
+    # End-to-end scan + collapse (allows slower shared CI filesystems; was ~176s before).
     warnings: list[str] = []
     started = time.monotonic()
     rules = agy_sensitive_read_deny_rules(ws, max_rules=200, on_warning=warnings.append)
     elapsed = time.monotonic() - started
 
-    root = ws.resolve()
-    assert elapsed < 1.0, f"Bulk overflow collapse took {elapsed:.2f}s (expected < 1.0s)"
+    assert elapsed < 10.0, f"End-to-end overflow collapse took {elapsed:.2f}s (expected < 10.0s)"
     assert len(rules) <= 200
     assert warnings
     # Every `.env` and `.env.local` must be covered (either directly or by a parent rule).

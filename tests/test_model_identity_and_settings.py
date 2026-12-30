@@ -126,6 +126,16 @@ def test_chat_settings_defaults_explicit_null_and_overrides() -> None:
     explicit_null = ChatSettings.from_dict({"reasoning_effort": None})
     assert explicit_null.reasoning_effort is None
 
+    # Empty/null boolean YAML keys preserve their defaults (explicit False turns them off)
+    null_bools = ChatSettings.from_dict(
+        {"lookups": None, "plan_review": None, "verify_on_stop": None, "stream_markdown": None}
+    )
+    assert null_bools.lookups is True
+    assert null_bools.plan_review is True
+    assert null_bools.verify_on_stop is True
+    assert null_bools.stream_markdown is False
+    assert ChatSettings.from_dict({"lookups": False}).lookups is False
+
     # Custom overrides
     custom = ChatSettings.from_dict(
         {

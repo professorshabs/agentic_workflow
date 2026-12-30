@@ -1522,8 +1522,7 @@ class AtlasInteractiveSession:
     def _active_supervisors(self) -> list[str]:
         if self.meta.supervisors is not None:
             return list(self.meta.supervisors)
-        chat_cfg = self.router.chat_config()
-        return list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
+        return list(self.router.chat_settings().supervisors)
 
     async def _harness_model_options(self, *, collapse_effort: bool = True) -> list[PickerOption]:
         specs = await discover_available_harness_models()
@@ -2148,8 +2147,7 @@ class AtlasInteractiveSession:
             review_note,
         )
 
-        chat_cfg = self.router.chat_config() or {}
-        model = str(chat_cfg.get("review_model") or "haiku")
+        model = self.router.chat_settings().review_model
         rest = list(args)
         if rest and resolve_harness_model(rest[0]) is not None:
             model = rest.pop(0)
@@ -2851,8 +2849,7 @@ class AtlasInteractiveSession:
                 return "continue"
             from .handoff import run_scratch_handoff
 
-            chat_cfg = self.router.chat_config()
-            default_handoff = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
+            default_handoff = list(self.router.chat_settings().handoff)
             res = await run_scratch_handoff(
                 prompt_text=task,
                 workspace=self.workspace,
@@ -3249,6 +3246,7 @@ class AtlasInteractiveSession:
                 return
 
         chat_cfg = self.router.chat_config()
+        chat_settings = self.router.chat_settings()
         pending_knowledge = self._take_pending_knowledge_context()
         with contextlib.suppress(Exception):
             await asyncio.to_thread(self._capture_checkpoint)
@@ -3272,7 +3270,7 @@ class AtlasInteractiveSession:
         drv = self.meta.driver
         sups = self._active_supervisors()
         sup_label = format_supervisors_label(sups)
-        handoff_default = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
+        handoff_default = list(chat_settings.handoff)
         streamed_chunks: list[str] = []
         self.renderer.begin_turn()
         use_stream_live = (
@@ -3506,10 +3504,10 @@ class AtlasInteractiveSession:
             ),
             router=self.router,
             supervisors=sups,
-            consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
-            guidance_max_tokens=int(chat_cfg.get("guidance_max_tokens") or 2000),
+            consolidator_mode=chat_settings.consolidator,
+            guidance_max_tokens=chat_settings.guidance_max_tokens,
             handoff_order=handoff_default,
-            openrouter_fallback=str(chat_cfg.get("openrouter_fallback") or "ask"),
+            openrouter_fallback=chat_settings.openrouter_fallback,
             secrets=self.secret_registry,
             claude_live_manager=self._claude_live,
             acp_live_manager=self._acp_live,
@@ -3766,6 +3764,7 @@ async def _prepare_session(
     resolved_cfg = resolve_chat_config(config_path)
     router = ModelRouter(resolved_cfg)
     chat_cfg = router.chat_config()
+    chat_settings = router.chat_settings()
     if driver_override is not None:
         driver_override = driver_override.strip()
         if driver_override.lower() == "gemma":
@@ -3773,7 +3772,7 @@ async def _prepare_session(
         problem = await _model_name_problem(driver_override)
         if problem is not None:
             raise ValueError(f"--model: {problem}")
-    config_driver = str(chat_cfg.get("driver") or "gemma").strip()
+    config_driver = chat_settings.driver
     if config_driver.lower() == "gemma":
         config_driver = "gemma"
 
@@ -3813,7 +3812,7 @@ async def _prepare_session(
         meta = store.create_session(
             cwd=workspace,
             driver=driver_override or config_driver,
-            permissions=str(chat_cfg.get("permissions") or "ask"),
+            permissions=chat_settings.permissions,
             config_path=str(router.path),
         )
 

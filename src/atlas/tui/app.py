@@ -49,7 +49,9 @@ from atlas.engine.sandbox import (
 from atlas.engine.secrets import SecretRegistry, active_secret_registry, set_active_secret_registry
 from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
+from atlas.harnesses.acp_live import ACPLiveSessionManager
 from atlas.harnesses.approval_bridge import ApprovalHandler
+from atlas.harnesses.base import HarnessError
 from atlas.harnesses.claude_live import ClaudeLiveSessionManager
 from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
@@ -191,7 +193,7 @@ from .ui_helpers import (
     _guidance_calls as _guidance_calls,
 )
 from .ui_port import SessionTerminalUI, TerminalUI
-from .usage import QuotaWindow, fetch_agy_usage
+from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning, parse_rate_limit_error
 
 
 def supervisors_banner_label(
@@ -328,6 +330,9 @@ class AtlasInteractiveSession:
         # One live `claude` process for Claude Code turns in the folder itself
         # (docs/CLAUDE_LIVE_SESSION_DESIGN.md); stopped on exit, /clear and /trust changes.
         self._claude_live = ClaudeLiveSessionManager()
+        # One live ACP process for `acp:<preset>` (and opt-in `agy` ACP) turns in the folder
+        # (docs/AGY_ACP_LIVE_SESSION_DESIGN.md).
+        self._acp_live = ACPLiveSessionManager()
         # Trusted folders (docs/FOLDER_TRUST_DESIGN.md): Claude Code and agy work in the
         # folder itself. Asked once per session, the first time a harness turn runs.
         self.trust = TrustStore()
@@ -716,6 +721,12 @@ class AtlasInteractiveSession:
                 return False
         if (spec := resolve_harness_model(target)) is None or spec[0] != "claude_code":
             await self._close_claude_live()  # no Claude Code turns until switched back
+        if (spec := resolve_harness_model(target)) is None or spec[0] not in (
+            "acp",
+            "agy",
+            "antigravity",
+        ):
+            await self._close_acp_live()
         self.meta.driver = target
         if restore_exact_effort:
             self.meta.effort = effort
@@ -1223,7 +1234,10 @@ class AtlasInteractiveSession:
             folder=self._real_workspace.name or str(self._real_workspace),
             trusted=self.folder_trusted(),
             effort=self.chat_effort(),
-            queued_steers=self._claude_live.queued_steer_count,
+            queued_steers=(
+                self._claude_live.queued_steer_count + self._acp_live.queued_steer_count
+            ),
+            quota_warning=high_usage_warning(self._rate_limits),
         )
         # The border under the input line (the divider printed before the prompt is above).
         border = ("─" if self.renderer._use_unicode() else "-") * max(width, 10)
@@ -1241,7 +1255,7 @@ class AtlasInteractiveSession:
         if draft:
             tail = draft if len(draft) <= 60 else "…" + draft[-59:]
             out += f" · › {tail}"
-        queued = self._claude_live.queued_steer_count
+        queued = self._claude_live.queued_steer_count + self._acp_live.queued_steer_count
         if queued:
             out += " [queued]" if queued == 1 else f" [{queued} queued]"
         return out
@@ -1254,17 +1268,21 @@ class AtlasInteractiveSession:
             self.renderer.render_notice(message, style=style)
 
     def _on_steer_submit(self, text: str) -> bool:
-        """Enter while Atlas works: send the draft into a running live Claude turn (True
-        clears it); anywhere else keep it as the next prompt, with a hint the first time."""
-        if self._busy == "turn" and self._claude_live.steer(text):
+        """Enter while Atlas works: send the draft into a running live turn (True clears it);
+        anywhere else keep it as the next prompt, with a hint the first time."""
+        if self._busy == "turn":
             arrow = "↳" if self.renderer._use_unicode() else "->"
-            self._print_while_working(f"{arrow} sent to Claude: {text}", style="dim")
-            return True
+            if self._claude_live.steer(text):
+                self._print_while_working(f"{arrow} sent to Claude: {text}", style="dim")
+                return True
+            if self._acp_live.steer(text):
+                self._print_while_working(f"{arrow} sent to agy: {text}", style="dim")
+                return True
         if not self._steer_hint_shown:
             self._steer_hint_shown = True
             self._print_while_working(
-                "Only a Claude Code turn in your folder takes a message while it works; "
-                "your text stays as the next prompt.",
+                "Only a live Claude Code or agy ACP turn in your folder takes a message while "
+                "it works; your text stays as the next prompt.",
                 style="dim",
             )
         return False
@@ -2025,6 +2043,11 @@ class AtlasInteractiveSession:
         with contextlib.suppress(Exception):
             await self._claude_live.close()
 
+    async def _close_acp_live(self) -> None:
+        """Stop the live ACP process; the next turn resumes the conversation."""
+        with contextlib.suppress(Exception):
+            await self._acp_live.close()
+
     def _harness_approver_factory(self, model: str) -> Callable[[Path], ApprovalHandler]:
         """Live approvals for a harness's commands and web pages, run in its copy `ws`."""
 
@@ -2682,8 +2705,9 @@ class AtlasInteractiveSession:
                 self.renderer.console.print(f"  [bold]{cmd:<14}[/] {desc}")
             return "continue"
         if name == "trust" and args and args[0].lower() in ("on", "yes", "off", "no"):
-            # Claude moves between the folder and a copy: its process belongs to the old place.
+            # Move between the folder and a copy: live processes belong to the old place.
             await self._close_claude_live()
+            await self._close_acp_live()
         if name in ERGONOMIC_COMMANDS:
             return await self.ergonomics.handle(name, args, raw_arg)
         if name == "copy":
@@ -2707,6 +2731,7 @@ class AtlasInteractiveSession:
             return "continue"
         if name == "clear":
             await self._close_claude_live()
+            await self._close_acp_live()
             self._flush_chat_ledger()
             self.history.clear()
             self.pending_knowledge_context.clear()
@@ -3375,8 +3400,13 @@ class AtlasInteractiveSession:
             if etype == "rate_limit":
                 win_name = str(ev.get("window") or "session")
                 pct = float(ev.get("pct") or 0.0)
-                self._rate_limits[f"claude:{win_name}"] = QuotaWindow(
-                    provider="claude",
+                prov_spec = resolve_harness_model(drv)
+                default_prov = (
+                    "claude" if prov_spec is not None and prov_spec[0] == "claude_code" else "agy"
+                )
+                provider = str(ev.get("provider") or default_prov)
+                self._rate_limits[f"{provider}:{win_name}"] = QuotaWindow(
+                    provider=provider,
                     label=win_name,
                     pct=pct,
                     resets_at=str(ev.get("resets_at") or ""),
@@ -3544,7 +3574,10 @@ class AtlasInteractiveSession:
                 turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
             self._mcp_supervisor_calls_this_turn = 0
             hdrv = HarnessChatDriver(
-                driver_name=drv, router=self.router, claude_live_manager=self._claude_live
+                driver_name=drv,
+                router=self.router,
+                claude_live_manager=self._claude_live,
+                acp_live_manager=self._acp_live,
             )
             harness_extra_kw: dict[str, Any] = {"on_event": _on_harness_event}
             if hdrv.provider == "claude_code":
@@ -3553,7 +3586,14 @@ class AtlasInteractiveSession:
                     harness_extra_kw["claude_mcp_servers"] = {
                         mcp_srv.server_name: mcp_srv.claude_mcp_entry()
                     }
-            elif hdrv.provider == "acp":
+            elif hdrv.provider == "acp" or (
+                hdrv.provider in ("agy", "antigravity")
+                and bool((self.router.chat_config() or {}).get("acp_live_session", True))
+                and str((self.router.chat_config() or {}).get("agy_chat_transport", "cli"))
+                .strip()
+                .lower()
+                == "acp"
+            ):
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
                 if mcp_srv is not None:
                     harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
@@ -3583,6 +3623,12 @@ class AtlasInteractiveSession:
                     recent_history=self.history,
                     **harness_extra_kw,
                 )
+            except HarnessError as exc:
+                prov = "claude" if hdrv.provider == "claude_code" else "agy"
+                win = parse_rate_limit_error(str(exc), provider=prov)
+                if win is not None:
+                    self._rate_limits[f"{win.provider}:{win.label}"] = win
+                raise
             finally:
                 self._working.stop()
         else:
@@ -4030,6 +4076,8 @@ def run_tui(
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_claude_live(), timeout=6.0)
             with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_acp_live(), timeout=6.0)
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
         return 0
 
@@ -4107,6 +4155,8 @@ def run_headless_prompt(
                 await asyncio.wait_for(sess.bg_tasks.shutdown_all(), timeout=1.0)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_claude_live(), timeout=6.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sess._close_acp_live(), timeout=6.0)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(sess._close_mcp_server(), timeout=1.0)
             set_active_secret_registry(prev_secrets)

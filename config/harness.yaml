@@ -169,6 +169,8 @@ chat:
   turn_timeout_minutes: 120        # Claude Code / agy chat turn: the most it may take
   turn_idle_minutes: 15            # ...and the longest it may go without any output
   claude_live_session: true        # Claude Code in your folder (trusted / worktree): keep one `claude` process across turns (false: start one per turn)
+  acp_live_session: true           # acp:<preset> in your folder (trusted / worktree): keep one ACP process across turns (false: start one per turn)
+  agy_chat_transport: cli          # cli (agy -p) | acp (live `agy acp` session when working in your folder)
   gemma_reviews: on_request        # local Gemma: cloud reviewers only when you type /review, /supervise or /handoff (auto: Gemma may consult and hand off by itself)
   review_model: haiku              # /review: one cheap reviewer (no tools) reads your last question, the answer and the turn's diff
   lookups: true                    # Gemma: web_search / ask_cloud when your notes don't answer (you approve the first per session; `w` allows the rest)

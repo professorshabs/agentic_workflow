@@ -82,3 +82,17 @@ def _no_real_claude_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(claude_live, "_spawn_live_process", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_acp_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test never starts the real `agy acp` through the live ACP session."""
+    from atlas.harnesses import acp_live
+
+    async def refuse(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError(
+            "A test tried to start the real `agy acp` (live session): stub "
+            "ACPLiveSessionManager.run_turn or pass spawn_fn."
+        )
+
+    monkeypatch.setattr(acp_live, "_spawn_acp_live_process", refuse)

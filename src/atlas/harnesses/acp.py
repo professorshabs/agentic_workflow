@@ -26,11 +26,12 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from atlas.engine.policy import is_protected_system_path, is_sensitive_relative_path
 from atlas.engine.sandbox import (
     _SYSTEM_READ_SUBPATHS,
     SeatbeltConfig,
@@ -51,11 +52,13 @@ from .acp_contracts import (
     initialize_params,
     negotiate,
     parse_line,
-    permission_request_summary,
+    permission_request_for_approval,
     permission_response,
     text_prompt,
+    update_rate_limit,
     update_text,
     update_tool_event,
+    update_usage,
 )
 from .approval_bridge import ApprovalHandler, ApprovalRequest
 from .base import (
@@ -71,6 +74,7 @@ from .base import (
     snapshot_git_status,
 )
 from .process_group import (
+    IdleTimeoutError,
     default_pid_registry_path,
     forget_pid,
     spawn_in_group,
@@ -351,6 +355,7 @@ def _acp_sandbox_config(
     allow_network: bool = False,
     command: list[str] | None = None,
     env: dict[str, str] | None = None,
+    add_dirs: Sequence[Path] = (),
 ) -> SeatbeltConfig:
     if not isinstance(allow_network, bool):
         raise ValueError("ACP sandbox allow_network must be true or false")
@@ -361,11 +366,35 @@ def _acp_sandbox_config(
     read_dirs, read_files = _command_read_allowances(
         command or [], env=subprocess_env, home=home, cwd=cwd
     )
+    write_dirs: list[Path] = []
+    seen_reads = set(read_dirs)
+    seen_writes: set[Path] = set()
+    denied_roots = {_canonical(home / sub) for sub in defaults}
+    system_roots = {_canonical(Path(p)) for p in _SYSTEM_READ_SUBPATHS}
+    for extra in add_dirs:
+        cp = _canonical(extra)
+        if not cp.is_dir():
+            continue
+        if (
+            cp == Path(cp.anchor)
+            or cp == home
+            or cp in home.parents
+            or any(cp == r or r in cp.parents or cp in r.parents for r in denied_roots)
+            or any(cp == r or r in cp.parents or cp in r.parents for r in system_roots)
+        ):
+            continue
+        if cp not in seen_reads:
+            seen_reads.add(cp)
+            read_dirs.append(cp)
+        if allow_writes and cp not in seen_writes:
+            seen_writes.add(cp)
+            write_dirs.append(cp)
     auth_files = _preset_auth_files(preset_name, home=home, env=subprocess_env)
     return SeatbeltConfig(
         workspace_root=cwd,
         extra_read_paths=read_dirs,
         extra_read_files=read_files,
+        extra_write_paths=write_dirs,
         auth_read_files=auth_files,
         allow_workspace_write=allow_writes,
         allow_network=allow_network,
@@ -804,6 +833,11 @@ class ACPClient:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         approver: ApprovalHandler | None = None,
         mcp_servers: list[dict[str, Any]] | None = None,
+        add_dirs: Sequence[Path] = (),
+        in_folder: bool = False,
+        spawn_fn: Callable[..., Awaitable[Any]] | None = None,
+        terminate_fn: Callable[[Any], Awaitable[Any]] | None = None,
+        wrap_sandbox_with_spawn_fn: bool = False,
     ) -> None:
         if not isinstance(allow_network, bool):
             raise ValueError("ACPClient allow_network must be true or false")
@@ -818,6 +852,11 @@ class ACPClient:
         self.on_event = on_event
         self.approver = approver
         self.mcp_servers: list[dict[str, Any]] = list(mcp_servers) if mcp_servers else []
+        self.add_dirs: tuple[Path, ...] = tuple(Path(d).expanduser().resolve() for d in add_dirs)
+        self.in_folder = in_folder
+        self._spawn_fn = spawn_fn
+        self._terminate_fn = terminate_fn
+        self._wrap_sandbox_with_spawn_fn = wrap_sandbox_with_spawn_fn
         self.proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
@@ -830,12 +869,38 @@ class ACPClient:
         self.writes: list[str] = []
         self.permission_requests = 0
         self.waiting_seconds = 0.0
+        self._approval_started_at: float | None = None
+        self._last_activity = time.monotonic()
+        self.turn_usage: dict[str, Any] = {}
         self.last_session_id: str | None = None
         self.capabilities: ACPCapabilities | None = None
         self._write_lock = asyncio.Lock()
         self._approval_lock = asyncio.Lock()
 
+    def paused_seconds(self) -> float:
+        """Total time spent waiting on approvals, including a prompt currently open."""
+        open_wait = (
+            max(0.0, time.monotonic() - self._approval_started_at)
+            if self._approval_started_at is not None
+            else 0.0
+        )
+        return self.waiting_seconds + open_wait
+
     async def __aenter__(self) -> ACPClient:
+        spawn_argv = list(self.command)
+        spawn_env = dict(self.env)
+        if self._spawn_fn is not None and not self._wrap_sandbox_with_spawn_fn:
+            try:
+                self.proc = await self._spawn_fn(spawn_argv, cwd=self.cwd, env=spawn_env)
+            except OSError as exc:
+                raise HarnessUnavailableError(
+                    f"Could not start ACP agent {self.command}: {exc}"
+                ) from exc
+            self._last_activity = time.monotonic()
+            self._reader = asyncio.create_task(self._read_loop())
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
+            return self
+
         exe = self.command[0]
         if (
             shutil.which(exe, path=self.env.get("PATH")) is None
@@ -845,8 +910,6 @@ class ACPClient:
             raise HarnessUnavailableError(
                 f"Could not start ACP agent {self.command}: `{exe}` not found."
             )
-        spawn_argv = list(self.command)
-        spawn_env = dict(self.env)
         if self.sandbox:
             cfg = _acp_sandbox_config(
                 self.cwd,
@@ -855,6 +918,7 @@ class ACPClient:
                 allow_network=self.allow_network,
                 command=self.command,
                 env=self.env,
+                add_dirs=self.add_dirs,
             )
             spawn_argv, spawn_env, temp_dir, sandboxed = wrap_argv_with_sandbox(
                 self.command, cfg=cfg, env=self.env
@@ -870,16 +934,19 @@ class ACPClient:
             self.sandboxed = True
         registry = default_pid_registry_path()
         try:
-            self.proc = await spawn_in_group(
-                *spawn_argv,
-                cwd=self.cwd,
-                env=spawn_env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=16 * 1024 * 1024,
-                registry_path=registry,
-            )
+            if self._spawn_fn is not None:
+                self.proc = await self._spawn_fn(spawn_argv, cwd=self.cwd, env=spawn_env)
+            else:
+                self.proc = await spawn_in_group(
+                    *spawn_argv,
+                    cwd=self.cwd,
+                    env=spawn_env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=16 * 1024 * 1024,
+                    registry_path=registry,
+                )
         except OSError as exc:
             if self._sandbox_temp_dir is not None:
                 cleanup_sandbox_temp(self._sandbox_temp_dir)
@@ -887,6 +954,7 @@ class ACPClient:
             raise HarnessUnavailableError(
                 f"Could not start ACP agent {self.command}: {exc}"
             ) from exc
+        self._last_activity = time.monotonic()
         self._reader = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._drain_stderr())
         return self
@@ -898,7 +966,13 @@ class ACPClient:
         try:
             proc = self.proc
             registry = default_pid_registry_path()
-            if proc is not None and proc.returncode is None:
+            if proc is not None and self._terminate_fn is not None:
+                with contextlib.suppress(Exception):
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                with contextlib.suppress(Exception):
+                    await self._terminate_fn(proc)
+            elif proc is not None and proc.returncode is None:
                 with contextlib.suppress(Exception):
                     if proc.stdin is not None:
                         proc.stdin.close()
@@ -959,6 +1033,47 @@ class ACPClient:
         finally:
             self._pending.pop(rid, None)
 
+    async def request_with_activity(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: float,
+        idle_timeout: float | None = None,
+        poll_interval: float = 1.0,
+    ) -> Any:
+        """Send a request enforcing total and idle limits while excluding approval-card wait."""
+        self._next_id += 1
+        rid = self._next_id
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        started = time.monotonic()
+        paused_start = self.paused_seconds()
+        self._last_activity = started
+        await self._send(encode_request(rid, method, params))
+        try:
+            while not fut.done():
+                now = time.monotonic()
+                active_elapsed = max(0.0, (now - started) - (self.paused_seconds() - paused_start))
+                if active_elapsed >= timeout:
+                    raise TimeoutError(f"ACP {method} exceeded total timeout ({timeout:.0f}s)")
+                if idle_timeout is not None and self._approval_started_at is None:
+                    idle_elapsed = max(0.0, now - self._last_activity)
+                    if idle_elapsed >= idle_timeout:
+                        raise IdleTimeoutError(
+                            f"ACP {method} produced no output for {idle_timeout:.0f}s"
+                        )
+                    step = max(
+                        0.01,
+                        min(poll_interval, timeout - active_elapsed, idle_timeout - idle_elapsed),
+                    )
+                else:
+                    step = max(0.01, min(poll_interval, timeout - active_elapsed))
+                await asyncio.wait({fut}, timeout=step)
+            return fut.result()
+        finally:
+            self._pending.pop(rid, None)
+
     async def notify(self, method: str, params: dict[str, Any]) -> None:
         await self._send(encode_notification(method, params))
 
@@ -970,6 +1085,7 @@ class ACPClient:
             chunk = await proc.stderr.read(4096)
             if not chunk:
                 return
+            self._last_activity = time.monotonic()
             self.stderr_tail = (self.stderr_tail + chunk.decode("utf-8", "replace"))[-4000:]
 
     async def _read_loop(self) -> None:
@@ -979,6 +1095,7 @@ class ACPClient:
             line = await proc.stdout.readline()
             if not line:
                 break
+            self._last_activity = time.monotonic()
             msg = parse_line(line)
             if msg is None:
                 if line.strip():
@@ -1009,6 +1126,12 @@ class ACPClient:
                     self.text_parts.append(text)
                     if self.on_text is not None:
                         self.on_text(text)
+                usage = update_usage(params)
+                if usage is not None:
+                    self.turn_usage = dict(usage)
+                rl = update_rate_limit(params, provider=self.preset_name or "acp")
+                if rl is not None and self.on_event is not None:
+                    self.on_event(rl)
                 if self.on_event is not None:
                     ev = update_tool_event(params)
                     if ev is not None:
@@ -1030,13 +1153,15 @@ class ACPClient:
             await self._send(encode_response(rid, error={"code": -32603, "message": str(exc)}))
 
     async def _handle(self, method: str, params: dict[str, Any]) -> Any:
+        self._last_activity = time.monotonic()
         if method == "session/request_permission":
             self.permission_requests += 1
             if self.approver is not None:
-                tool_name, raw_input = permission_request_summary(params)
+                tool_name, raw_input = permission_request_for_approval(params)
                 req = ApprovalRequest(tool_name=tool_name, input=raw_input)
                 async with self._approval_lock:
                     started = time.monotonic()
+                    self._approval_started_at = started
                     try:
                         decision = await self.approver(req)
                         allowed = bool(decision.allow)
@@ -1045,15 +1170,32 @@ class ACPClient:
                     except Exception:
                         allowed = False
                     finally:
-                        self.waiting_seconds += time.monotonic() - started
+                        self.waiting_seconds += max(0.0, time.monotonic() - started)
+                        self._approval_started_at = None
+                        self._last_activity = time.monotonic()
                 return permission_response(params.get("options"), allow=allowed)
             return permission_response(params.get("options"), allow=self.allow_writes)
         if method == "fs/read_text_file":
             path = Path(str(params.get("path") or ""))
             if not path.is_absolute():
                 path = self.cwd / path
-            if not _inside(self.cwd, path) or not path.is_file():
+            allowed_roots = (self.cwd, *self.add_dirs)
+            matched_root: Path | None = None
+            for root in allowed_roots:
+                if _inside(root, path):
+                    matched_root = root
+                    break
+            if matched_root is None or not path.is_file():
                 raise ACPProtocolError(f"Read outside the workspace refused: {path}", code=-32001)
+            if self.in_folder:
+                if is_protected_system_path(path, workspace_root=self.cwd):
+                    raise ACPProtocolError(f"Sensitive file read refused: {path}", code=-32001)
+                try:
+                    rel = path.resolve().relative_to(matched_root.resolve()).as_posix()
+                except (ValueError, OSError):
+                    rel = ""
+                if rel and is_sensitive_relative_path(rel):
+                    raise ACPProtocolError(f"Sensitive file read refused: {path}", code=-32001)
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
             start = max(1, int(params.get("line") or 1)) - 1
             limit = params.get("limit")
@@ -1079,7 +1221,7 @@ class ACPClient:
             initialize_params(allow_writes=self.allow_writes, preset=self.preset_name),
             timeout=timeout,
         )
-        self.capabilities = negotiate(result)
+        self.capabilities = negotiate(result, preset=self.preset_name)
         return self.capabilities
 
     async def prompt(

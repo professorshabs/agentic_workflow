@@ -148,6 +148,12 @@ def _validate_chat_config(chat: Any, *, allow_status_line_command: bool = False)
     live = chat.get("claude_live_session")
     if live is not None and not isinstance(live, bool):
         raise ValueError("chat.claude_live_session must be true or false")
+    acp_live = chat.get("acp_live_session")
+    if acp_live is not None and not isinstance(acp_live, bool):
+        raise ValueError("chat.acp_live_session must be true or false")
+    agy_transport = chat.get("agy_chat_transport")
+    if agy_transport is not None and agy_transport not in ("cli", "acp"):
+        raise ValueError("chat.agy_chat_transport must be 'cli' or 'acp'")
     gemma_reviews = chat.get("gemma_reviews")
     if gemma_reviews is not None and gemma_reviews not in ("on_request", "auto"):
         raise ValueError(

@@ -115,7 +115,7 @@ flowchart TD
 - **`process_group.py`**: `CLIRunner` port (`SubprocessCLIRunner` in production, `MockCLIRunner` in tests), `run_streaming_or_raise` (shared by `_run_cli`, `_run_agy`, and streaming turns), `write_temp_json_settings`, process groups, PID registry, version cache and floors.
 - **`approval_bridge.py`** and **`approval_mcp.py`**: live approvals for `claude -p`. The bridge opens a unix socket in a private temp folder with a per-run token and writes the `--mcp-config`; Claude starts `approval_mcp.py` (standard library only, `python -I`), whose `approve` tool forwards each request to the chat's approval card. Requests are answered one at a time; if Atlas can't be reached, the request is denied.
 - **`local_openai.py`**: `run_openai_tool_loop`, the streaming tool loop shared by Gemma chat. It has guards for repetition, broken tool JSON and idle time.
-- **`acp.py`**: Agent Client Protocol client, with Seatbelt sandboxing on macOS.
+- **`acp.py`**, **`acp_contracts.py`**, and **`acp_live.py`**: Agent Client Protocol client with Seatbelt sandboxing on macOS, plus `ACPLiveSessionManager` (`chat.acp_live_session`, `chat.agy_chat_transport`) for long-lived in-folder ACP chat sessions with in-place `session/set_model`, ACP tool-kind approval mapping, `paused_seconds()` activity timeouts, `fs/read_text_file` sensitive-path denial, version-gated mid-turn steering, and usage/rate-limit parsing ([design](docs/AGY_ACP_LIVE_SESSION_DESIGN.md)).
 - **`__init__.py`**: `run_doctor`. `conformance.py` holds the five live probes behind `atlas doctor --conformance`.
 
 ## 4. Inner engine (`src/atlas/engine/`)

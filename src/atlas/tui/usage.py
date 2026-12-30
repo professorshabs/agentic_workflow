@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -136,4 +138,57 @@ async def fetch_agy_usage(*, timeout: float = 5.0) -> list[QuotaWindow]:
     return parse_agy_usage_json(stdout_b.decode("utf-8", errors="replace"))
 
 
-__all__ = ["QuotaWindow", "fetch_agy_usage", "format_usage_bar", "parse_agy_usage_json"]
+_RATE_LIMIT_RE = re.compile(
+    r"(?:\b429\b|rate[ _-]?limit|quota\s+exceeded|too\s+many\s+requests|resource_exhausted)",
+    re.IGNORECASE,
+)
+_RESET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(resets?\s+(?:at|in)\s+[^\n,.;]+)", re.IGNORECASE),
+    re.compile(r"(try\s+again\s+in\s+[^\n,.;]+)", re.IGNORECASE),
+    re.compile(r"(retry[- ]after[:\s]+[^\n,.;]+)", re.IGNORECASE),
+    re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)"),
+)
+
+
+def parse_rate_limit_error(text: str, *, provider: str = "claude") -> QuotaWindow | None:
+    """Parse a 429 / rate-limit error message into a `QuotaWindow`, or None."""
+    msg = (text or "").strip()
+    if not msg or not _RATE_LIMIT_RE.search(msg):
+        return None
+    reset_hint = ""
+    for pat in _RESET_PATTERNS:
+        match = pat.search(msg)
+        if match:
+            reset_hint = match.group(1).strip()
+            break
+    return QuotaWindow(
+        provider=provider,
+        label="rate_limit",
+        pct=100.0,
+        resets_at=reset_hint,
+        detail="429",
+    )
+
+
+def high_usage_warning(
+    windows: Mapping[str, QuotaWindow] | Sequence[QuotaWindow],
+    *,
+    threshold: float = 80.0,
+) -> str | None:
+    """Return a compact toolbar warning when any known window reaches `threshold`."""
+    items = list(windows.values()) if isinstance(windows, Mapping) else list(windows)
+    hot = [w for w in items if w.pct >= threshold]
+    if not hot:
+        return None
+    top = max(hot, key=lambda w: w.pct)
+    return f"quota {int(round(min(100.0, top.pct)))}%"
+
+
+__all__ = [
+    "QuotaWindow",
+    "fetch_agy_usage",
+    "format_usage_bar",
+    "high_usage_warning",
+    "parse_agy_usage_json",
+    "parse_rate_limit_error",
+]

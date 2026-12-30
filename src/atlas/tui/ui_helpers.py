@@ -109,6 +109,7 @@ def format_bottom_toolbar(
     trusted: bool = False,
     effort: str | None = None,
     queued_steers: int = 0,
+    quota_warning: str | None = None,
 ) -> str:
     """Render the single-line composer toolbar fitting `width`.
 
@@ -142,6 +143,7 @@ def format_bottom_toolbar(
     )
     full = [
         queued_lbl,
+        quota_warning,
         folder_lbl,
         "worktree" if worktree else None,
         "sandbox" if sandbox else None,
@@ -154,6 +156,7 @@ def format_bottom_toolbar(
     ]
     compact = [
         queued_lbl,
+        quota_warning,
         "wt" if worktree else None,
         "sandbox" if sandbox else None,
         "Stashed" if stashed else None,

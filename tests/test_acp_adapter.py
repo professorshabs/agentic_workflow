@@ -772,3 +772,29 @@ async def test_read_only_guard_runs_and_rolls_back_on_timeout(agent, tmp_path):
     assert "timed out" in msg and "read-only" in msg
     assert not (work / "sneaky_timeout.txt").exists()
     assert (work / "clean.txt").read_text(encoding="utf-8") == "stay\n"
+
+
+@pytest.mark.skipif(
+    os.getenv("ATLAS_ACP_CONTRACT") != "1" or shutil.which("agy") is None,
+    reason="Set ATLAS_ACP_CONTRACT=1 with `agy` installed to run the live ACP session check.",
+)
+async def test_live_acp_agy_multi_turn_session(tmp_path):
+    """Opt-in live contract check for `ACPLiveSessionManager` against `agy acp`."""
+    from atlas.harnesses.acp_live import ACPLiveConfig, ACPLiveSessionManager
+
+    mgr = ACPLiveSessionManager()
+    try:
+        cfg = ACPLiveConfig(
+            preset="agy",
+            command=("agy", "acp"),
+            cwd=tmp_path,
+            owner="live-contract",
+        )
+        t1, sid1, _ = await mgr.run_turn(cfg, "Remember the word ZEBRA. Reply only OK.")
+        t2, sid2, _ = await mgr.run_turn(
+            cfg, "What word did I ask you to remember? Reply with just that word."
+        )
+        assert sid1 and sid1 == sid2
+        assert t1 and "ZEBRA" in t2.upper()
+    finally:
+        await mgr.close()

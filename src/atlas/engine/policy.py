@@ -1461,6 +1461,8 @@ class SessionPolicy:
         if provider in ("agy", "antigravity"):
             in_folder, _ = self.agy_turn_policy(direct=direct)
             return in_folder
+        if provider == "acp":
+            return direct and (has_approver or self.permission_mode != "ask")
         return False
 
     def agy_settings(
@@ -1569,6 +1571,23 @@ def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandl
     async def approve(request: ApprovalRequest) -> ApprovalDecision:
         tool = request.tool_name
         data = request.input
+        if tool == "Read":
+            raw = str(data.get("file_path") or "").strip()
+            if not raw:
+                return ApprovalDecision(True)
+            p = Path(raw).expanduser()
+            read_target = p.resolve() if p.is_absolute() else (toolkit.workspace / p).resolve()
+            if is_protected_system_path(read_target, workspace_root=toolkit.workspace):
+                return ApprovalDecision(False, f"Atlas blocks reading protected path `{raw}`.")
+            try:
+                rel = read_target.relative_to(toolkit.workspace.resolve()).as_posix()
+            except (ValueError, OSError):
+                rel = read_target.as_posix().lstrip("/")
+                if rel.startswith(("private/tmp/", "private/var/")):
+                    rel = rel[len("private/") :]
+            if rel and is_sensitive_relative_path(rel):
+                return ApprovalDecision(False, f"Atlas blocks reading sensitive file `{rel}`.")
+            return ApprovalDecision(True)
         if tool in HARNESS_EDIT_TOOLS:
             return await _approve_harness_edit(toolkit, who, tool, data)
         if tool == "Bash":

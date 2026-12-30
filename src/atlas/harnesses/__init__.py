@@ -314,6 +314,26 @@ async def run_doctor(
         "whoami": credential_whoami(),
         "terminal": detect_terminal_diagnostics(),
     }
+    try:
+        import contextlib
+
+        from atlas.tui.usage import fetch_agy_usage
+
+        with contextlib.suppress(Exception):
+            agy_windows = await fetch_agy_usage(timeout=2.0)
+            if agy_windows:
+                report["usage_windows"] = [
+                    {
+                        "provider": w.provider,
+                        "label": w.label,
+                        "pct": w.pct,
+                        "resets_at": w.resets_at,
+                        "detail": w.detail,
+                    }
+                    for w in agy_windows
+                ]
+    except Exception:
+        pass
     if conformance:
         report["conformance"] = await _run_conformance(harness_models, acp_backends)
         if any(

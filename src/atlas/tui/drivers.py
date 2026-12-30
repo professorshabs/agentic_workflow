@@ -58,6 +58,8 @@ from atlas.harnesses import (
     HarnessError,
     HarnessInvocationResult,
 )
+from atlas.harnesses.acp_contracts import ACP_PRESETS
+from atlas.harnesses.acp_live import ACPLiveConfig, ACPLiveSessionManager
 from atlas.harnesses.approval_bridge import ApprovalHandler
 from atlas.harnesses.claude_live import ClaudeLiveConfig, ClaudeLiveSessionManager
 from atlas.harnesses.local_openai import make_local_summarizer, run_openai_tool_loop
@@ -1001,6 +1003,7 @@ class HarnessChatDriver:
         claude_adapter: ClaudeCodeAdapter | None = None,
         agy_adapter: AntigravityCLIAdapter | None = None,
         claude_live_manager: ClaudeLiveSessionManager | None = None,
+        acp_live_manager: ACPLiveSessionManager | None = None,
     ) -> None:
         resolved = resolve_harness_model(driver_name)
         if resolved is None:
@@ -1013,6 +1016,8 @@ class HarnessChatDriver:
         # The session's live Claude Code process (docs/CLAUDE_LIVE_SESSION_DESIGN.md): used
         # when Claude works in the folder itself and `chat.claude_live_session` is on.
         self.claude_live = claude_live_manager
+        # The session's live ACP process (docs/AGY_ACP_LIVE_SESSION_DESIGN.md).
+        self.acp_live = acp_live_manager
 
     async def run_turn(
         self,
@@ -1104,8 +1109,16 @@ class HarnessChatDriver:
             direct=direct, has_approver=approver_factory is not None
         )
         _agy_in_folder, agy_mode = turn_policy.agy_turn_policy(direct=direct)
+        use_agy_acp = (
+            direct
+            and self.provider in ("agy", "antigravity")
+            and str(chat_cfg.get("agy_chat_transport", "cli")).strip().lower() == "acp"
+            and self.acp_live is not None
+            and bool(chat_cfg.get("acp_live_session", True))
+        )
+        effective_provider = "acp" if use_agy_acp else self.provider
         in_folder = turn_policy.turn_works_in_folder(
-            self.provider, direct=direct, has_approver=approver_factory is not None
+            effective_provider, direct=direct, has_approver=approver_factory is not None
         )
         # Where the harness runs: the folder itself (trusted) or this turn's copy.
         work_ws = resolved_ws if in_folder else resolved_session_ws
@@ -1290,34 +1303,81 @@ class HarnessChatDriver:
                             **extra_mcp_kw,
                             **extra_dir_kw,
                         )
-                elif self.provider == "acp":
-                    # The agent calls its own model API, so the sandbox lets it reach the
-                    # network; `self.model` is the preset ("agy"), not a model id.
-                    acp_adapter = ACPAdapter.from_config(
-                        {"preset": self.model, "allow_network": True}
+                elif effective_provider == "acp":
+                    is_agy_model = self.provider in ("agy", "antigravity")
+                    preset = "agy" if is_agy_model else self.model
+                    select_model = is_agy_model
+                    model_arg: str | None = self.model if is_agy_model else None
+                    use_acp_live = (
+                        self.acp_live is not None
+                        and in_folder
+                        and bool(chat_cfg.get("acp_live_session", True))
                     )
-                    acp_kw: dict[str, Any] = {}
-                    if approver_factory is not None:
-                        acp_kw["approver"] = approver_factory(resolved_session_ws)
-                    if on_text_delta is not None:
-                        acp_kw["on_text"] = on_text_delta
-                    if on_event is not None:
-                        acp_kw["on_event"] = on_event
-                    if acp_mcp_servers:
-                        acp_kw["mcp_servers"] = acp_mcp_servers
-                    if harness_session_id:
-                        acp_kw["session_id"] = harness_session_id
-                    _build_res, inv = await acp_adapter.run_workspace_task(
-                        role="builder",
-                        model=self.model,
-                        prompt_text=effective_prompt,
-                        app_dir=resolved_session_ws,
-                        sandbox=True,
-                        select_model=False,
-                        **acp_kw,
-                    )
-                    text = inv.text
-                    next_sid = getattr(acp_adapter, "last_session_id", None) or harness_session_id
+                    if use_acp_live and self.acp_live is not None:
+                        acp_cmd = tuple(ACP_PRESETS.get(preset) or [preset, "acp"])
+                        acp_cfg = ACPLiveConfig(
+                            preset=preset,
+                            command=acp_cmd,
+                            cwd=work_ws,
+                            allow_writes=(permission_mode != "read-only"),
+                            sandbox=True,
+                            allow_network=True,
+                            add_dirs=tuple(extra_dir_kw.get("add_dirs") or ()),
+                            auth="subscription",
+                            mcp_servers_json=ACPLiveConfig.mcp_json(acp_mcp_servers),
+                            owner=str(resolved_session_ws),
+                        )
+                        approver = (
+                            approver_factory(work_ws) if approver_factory is not None else None
+                        )
+                        fallback_ctx = (
+                            _format_recent_transcript_summary(recent_history)
+                            if harness_session_id
+                            else None
+                        )
+                        text, next_sid, inv = await self.acp_live.run_turn(
+                            acp_cfg,
+                            effective_prompt,
+                            model=model_arg,
+                            select_model=select_model,
+                            session_id=harness_session_id,
+                            approver=approver,
+                            on_text_delta=on_text_delta,
+                            on_event=on_event,
+                            fallback_context=fallback_ctx,
+                            timeout_seconds=turn_limit,
+                            idle_timeout_seconds=idle_limit,
+                        )
+                    else:
+                        # The agent calls its own model API, so the sandbox lets it reach the
+                        # network; `self.model` is the preset ("agy"), not a model id.
+                        acp_adapter = ACPAdapter.from_config(
+                            {"preset": preset, "allow_network": True}
+                        )
+                        acp_kw: dict[str, Any] = {}
+                        if approver_factory is not None:
+                            acp_kw["approver"] = approver_factory(resolved_session_ws)
+                        if on_text_delta is not None:
+                            acp_kw["on_text"] = on_text_delta
+                        if on_event is not None:
+                            acp_kw["on_event"] = on_event
+                        if acp_mcp_servers:
+                            acp_kw["mcp_servers"] = acp_mcp_servers
+                        if harness_session_id:
+                            acp_kw["session_id"] = harness_session_id
+                        _build_res, inv = await acp_adapter.run_workspace_task(
+                            role="builder",
+                            model=self.model,
+                            prompt_text=effective_prompt,
+                            app_dir=resolved_session_ws,
+                            sandbox=True,
+                            select_model=select_model,
+                            **acp_kw,
+                        )
+                        text = inv.text
+                        next_sid = (
+                            getattr(acp_adapter, "last_session_id", None) or harness_session_id
+                        )
                 else:
                     mode = agy_mode
                     agy_event_kw: dict[str, Any] = (
@@ -1399,7 +1459,8 @@ class HarnessChatDriver:
 
             status_text = text.strip()
             if getattr(inv, "resumed_fresh", False):
-                notice = "Claude couldn't find the previous conversation; started a fresh one."
+                who = "Claude" if self.provider == "claude_code" else self.driver_name
+                notice = f"{who} couldn't find the previous conversation; started a fresh one."
                 status_text = f"{notice}\n\n{status_text}" if status_text else notice
             diff_text = ""
             if agy_skipped:

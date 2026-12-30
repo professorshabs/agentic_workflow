@@ -715,6 +715,12 @@ def main() -> None:
                     )
                     for hint in term.get("hints") or []:
                         print(f"  hint: {hint}")
+                usage_windows = report.get("usage_windows") or []
+                if usage_windows:
+                    print("Usage windows:")
+                    for win in usage_windows:
+                        reset = f" (resets {win['resets_at']})" if win.get("resets_at") else ""
+                        print(f"  {win['provider']}:{win['label']} {win['pct']:.1f}%{reset}")
             if not report["healthy"]:
                 sys.exit(1)
         elif args.cmd == "detect-local":

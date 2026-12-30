@@ -294,7 +294,10 @@ def test_turn_works_in_folder_and_provider_capability_predicates() -> None:
     assert auto.turn_works_in_folder("agy", direct=True, has_approver=True) is True
     assert ask.turn_works_in_folder("agy", direct=True, has_approver=True) is False
     assert ro.turn_works_in_folder("agy", direct=True, has_approver=True) is False
-    assert auto.turn_works_in_folder("acp", direct=True, has_approver=True) is False
+    assert auto.turn_works_in_folder("acp", direct=True, has_approver=True) is True
+    assert ask.turn_works_in_folder("acp", direct=True, has_approver=True) is True
+    assert ask.turn_works_in_folder("acp", direct=True, has_approver=False) is False
+    assert auto.turn_works_in_folder("acp", direct=False, has_approver=True) is False
 
     assert provider_uses_effort_flag("claude_code") is True
     assert provider_uses_effort_flag("agy") is False

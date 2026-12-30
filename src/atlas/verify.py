@@ -17,7 +17,7 @@ import time
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, cast
 
 from atlas.schemas import CheckResult
 
@@ -34,6 +34,7 @@ _IGNORED_DIRS = {
     ".ruff_cache",
     "dist",
     "build",
+    "dbt_packages",
 }
 _MAX_OUTPUT_CHARS = 8000
 _SENSITIVE_ENV_MARKERS = (
@@ -122,25 +123,48 @@ def _iter_source_files(app_dir: Path) -> list[Path]:
     return files
 
 
-def detect_stack(app_dir: Path) -> Literal["python", "node", "mixed", "other"]:
-    """Detect whether `app_dir` is a Python, Node.js, mixed, or other project."""
+StackLabel = Literal["python", "node", "typescript", "go", "dbt", "mixed", "other"]
+_TS_EXTS = {".ts", ".tsx", ".mts", ".cts"}
+_JS_ONLY_EXTS = {".js", ".mjs", ".cjs", ".jsx"}
+
+
+def detect_stacks(app_dir: Path) -> tuple[str, ...]:
+    """Return every detected stack in canonical order: python, node, typescript, go, dbt."""
     files = _iter_source_files(app_dir)
     names = {f.name for f in files}
-    has_python = (
-        "pyproject.toml" in names
-        or "requirements.txt" in names
-        or any(f.suffix == ".py" for f in files)
-    )
-    has_node = "package.json" in names or any(
-        f.suffix in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"} for f in files
-    )
-    if has_python and has_node:
+    suffixes = {f.suffix.lower() for f in files}
+    found: list[str] = []
+    if "pyproject.toml" in names or "requirements.txt" in names or ".py" in suffixes:
+        found.append("python")
+    if "package.json" in names or bool(suffixes & _JS_ONLY_EXTS) or bool(
+        (suffixes & _TS_EXTS) and "tsconfig.json" not in names
+    ):
+        found.append("node")
+    if "tsconfig.json" in names or bool(suffixes & _TS_EXTS):
+        found.append("typescript")
+    if "go.mod" in names or ".go" in suffixes:
+        found.append("go")
+    if "dbt_project.yml" in names or "dbt_project.yaml" in names:
+        found.append("dbt")
+    return tuple(found)
+
+
+def detect_stack(app_dir: Path) -> StackLabel:
+    """Detect whether `app_dir` is python, node, typescript, go, dbt, mixed, or other."""
+    stacks = set(detect_stacks(app_dir))
+    if not stacks:
+        return "other"
+    core = stacks - {"typescript"}
+    if len(core) >= 2 or ("typescript" in stacks and bool(core - {"node"})):
         return "mixed"
-    if has_python:
-        return "python"
-    if has_node:
-        return "node"
-    return "other"
+    if stacks == {"node", "typescript"}:
+        has_tsconfig = (app_dir / "tsconfig.json").is_file() or any(
+            f.name == "tsconfig.json" for f in _iter_source_files(app_dir)
+        )
+        return "typescript" if has_tsconfig else "node"
+    if stacks == {"typescript"}:
+        return "typescript"
+    return cast(StackLabel, next(iter(core)))
 
 
 async def _run_subprocess(
@@ -852,6 +876,195 @@ def normalize_rel_path(path: str) -> str:
     return PurePosixPath(path.replace("\\", "/")).as_posix()
 
 
+async def _verify_go(app_dir: Path, timeout: float) -> list[CheckResult]:
+    go_exe = shutil.which("go")
+    if not go_exe:
+        return [
+            CheckResult(
+                name="go-binary",
+                command="go version",
+                passed=False,
+                exit_code=127,
+                stderr="go executable not found on PATH.",
+            )
+        ]
+
+    env = _verification_env()
+    files = _iter_source_files(app_dir)
+    root = app_dir.resolve()
+    mod_dirs = sorted({f.parent for f in files if f.name == "go.mod"})
+    targets = mod_dirs if mod_dirs else [root]
+    checks: list[CheckResult] = []
+    for mod_dir in targets:
+        suffix = f":{mod_dir.relative_to(root).as_posix()}" if len(targets) > 1 else ""
+        checks.append(
+            await _run_subprocess(
+                f"go-vet{suffix}", [go_exe, "vet", "./..."], mod_dir, timeout, env=env
+            )
+        )
+        if mod_dirs:
+            checks.append(
+                await _run_subprocess(
+                    f"go-build{suffix}", [go_exe, "build", "./..."], mod_dir, timeout, env=env
+                )
+            )
+        test_res = await _run_subprocess(
+            f"go-test{suffix}", [go_exe, "test", "./..."], mod_dir, timeout, env=env
+        )
+        has_go_tests = any(
+            f.name.endswith("_test.go") and (mod_dir == f.parent or mod_dir in f.parents)
+            for f in files
+        )
+        if test_res.passed and not has_go_tests and "[no test files]" not in test_res.stdout:
+            note = "[no test files]"
+            test_res.stdout = f"{test_res.stdout}\n{note}".strip() if test_res.stdout else note
+        checks.append(test_res)
+    return checks
+
+
+async def _verify_typescript(app_dir: Path, timeout: float) -> list[CheckResult]:
+    pkg_path = app_dir / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pkg = {}
+        scripts = pkg.get("scripts", {}) if isinstance(pkg, dict) else {}
+        if (
+            isinstance(scripts, dict)
+            and isinstance(scripts.get("typecheck"), str)
+            and scripts["typecheck"].strip()
+        ):
+            return []
+
+    local_bin = app_dir / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
+    tsc_exe = (
+        str(local_bin)
+        if local_bin.is_file() and os.access(local_bin, os.X_OK)
+        else shutil.which("tsc")
+    )
+    if not tsc_exe:
+        return [
+            CheckResult(
+                name="ts-typecheck",
+                command="tsc --noEmit",
+                passed=False,
+                exit_code=127,
+                stderr="tsc executable not found (install typescript or add scripts.typecheck).",
+            )
+        ]
+
+    root = app_dir.resolve()
+    files = _iter_source_files(app_dir)
+    if (root / "tsconfig.json").is_file():
+        return [
+            await _run_subprocess(
+                "ts-typecheck",
+                [tsc_exe, "--noEmit", "-p", "tsconfig.json"],
+                app_dir,
+                timeout,
+                env=_verification_env(),
+            )
+        ]
+
+    tsconfigs = sorted(f for f in files if f.name == "tsconfig.json")
+    if tsconfigs:
+        checks: list[CheckResult] = []
+        for cfg in tsconfigs:
+            rel_cfg = cfg.relative_to(root).as_posix()
+            rel_dir = cfg.parent.relative_to(root).as_posix()
+            name = "ts-typecheck" if len(tsconfigs) == 1 else f"ts-typecheck:{rel_dir}"
+            checks.append(
+                await _run_subprocess(
+                    name,
+                    [tsc_exe, "--noEmit", "-p", rel_cfg],
+                    app_dir,
+                    timeout,
+                    env=_verification_env(),
+                )
+            )
+        return checks
+
+    rel_ts = [
+        f.relative_to(root).as_posix()
+        for f in files
+        if f.suffix.lower() in _TS_EXTS
+    ]
+    if not rel_ts:
+        return []
+    return [
+        await _run_subprocess(
+            "ts-typecheck",
+            [tsc_exe, "--noEmit", *rel_ts],
+            app_dir,
+            timeout,
+            env=_verification_env(),
+        )
+    ]
+
+
+def _discover_dbt(app_dir: Path) -> str | None:
+    rel = Path("Scripts/dbt.exe") if os.name == "nt" else Path("bin/dbt")
+    proj_dbt = app_dir / ".venv" / rel
+    if proj_dbt.is_file() and os.access(proj_dbt, os.X_OK):
+        return str(proj_dbt)
+    target_py = Path(_discover_target_python(app_dir))
+    sibling = target_py.parent / ("dbt.exe" if os.name == "nt" else "dbt")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return _find_tool("dbt")
+
+
+async def _verify_dbt(app_dir: Path, timeout: float) -> list[CheckResult]:
+    dbt_exe = _discover_dbt(app_dir)
+    if not dbt_exe:
+        return [
+            CheckResult(
+                name="dbt-binary",
+                command="dbt --version",
+                passed=False,
+                exit_code=127,
+                stderr="dbt executable not found (install dbt-core in .venv or on PATH).",
+            )
+        ]
+
+    env = _verification_env()
+    env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "false"
+    root = app_dir.resolve()
+    files = _iter_source_files(app_dir)
+    proj_dirs = sorted(
+        {f.parent for f in files if f.name in ("dbt_project.yml", "dbt_project.yaml")}
+    )
+    targets = proj_dirs if proj_dirs else [root]
+    checks: list[CheckResult] = []
+    for proj_dir in targets:
+        suffix = f":{proj_dir.relative_to(root).as_posix()}" if len(targets) > 1 else ""
+        check_name = f"dbt-parse{suffix}"
+        proj_args = ["--project-dir", str(proj_dir)] if proj_dir != root else []
+        if (proj_dir / "profiles.yml").is_file():
+            argv = [
+                dbt_exe,
+                "parse",
+                "--no-use-colors",
+                *proj_args,
+                "--profiles-dir",
+                str(proj_dir),
+            ]
+            checks.append(await _run_subprocess(check_name, argv, proj_dir, timeout, env=env))
+            continue
+        with tempfile.TemporaryDirectory(prefix="atlas-dbt-profiles-") as tmpdir:
+            argv = [dbt_exe, "parse", "--no-use-colors", *proj_args, "--profiles-dir", tmpdir]
+            res = await _run_subprocess(check_name, argv, proj_dir, timeout, env=env)
+        if not res.passed:
+            note = (
+                "Note: offline dbt parse is isolated from ~/.dbt/profiles.yml; "
+                "add a local mock profiles.yml to verify offline."
+            )
+            res.stderr = f"{res.stderr}\n{note}".strip() if res.stderr else note
+        checks.append(res)
+    return checks
+
+
 async def verify_app(
     app_dir: Path,
     *,
@@ -875,15 +1088,22 @@ async def verify_app(
             ],
         )
 
+    stacks = detect_stacks(app_dir)
     stack = detect_stack(app_dir)
     checks: list[CheckResult] = []
 
-    if stack in ("python", "mixed"):
+    if "python" in stacks:
         checks.extend(await _verify_python(app_dir, timeout_seconds, lint_exclude))
-    if stack in ("node", "mixed"):
+    if "node" in stacks:
         checks.extend(await _verify_node(app_dir, timeout_seconds))
+    if "typescript" in stacks:
+        checks.extend(await _verify_typescript(app_dir, timeout_seconds))
+    if "go" in stacks:
+        checks.extend(await _verify_go(app_dir, timeout_seconds))
+    if "dbt" in stacks:
+        checks.extend(await _verify_dbt(app_dir, timeout_seconds))
 
-    if stack == "other":
+    if not stacks:
         if allow_custom_commands and extra_commands:
             for idx, cmd in enumerate(extra_commands, 1):
                 argv = shlex.split(cmd)
@@ -898,7 +1118,10 @@ async def verify_app(
                     command="detect_stack",
                     passed=False,
                     exit_code=1,
-                    stderr="No supported Python or Node.js project files found in app directory.",
+                    stderr=(
+                        "No supported Python, Node.js, TypeScript, Go, or dbt project files "
+                        "found in app directory."
+                    ),
                 )
             )
 

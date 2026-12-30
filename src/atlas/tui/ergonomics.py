@@ -615,7 +615,16 @@ class SessionErgonomics:
         del args
         old = self.s.meta
         child = self.s.store.fork_session(old, self._branch(), title=raw_arg.strip())
-        self.s.meta = child
+        parent_checkpoints = self.s.checkpoints
+        self.s.meta = child  # rebinds the workspace manager and its checkpoint store
+        try:
+            await asyncio.to_thread(self.s.checkpoints.copy_from, parent_checkpoints)
+        except OSError as exc:
+            self.s.renderer.render_notice(
+                f"Couldn't copy the file checkpoints ({exc}): `/rewind --files` can't go back "
+                f"past the fork here; resume {old.session_id[:8]} for that.",
+                style="yellow",
+            )
         self.s.renderer.render_notice(
             f"Forked {old.session_id[:8]} -> {child.session_id[:8]} ({child.title}); "
             "you are now in the fork.",

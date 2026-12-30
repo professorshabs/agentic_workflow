@@ -367,6 +367,38 @@ async def test_killing_a_job_stops_its_children(tmp_path):
     assert not _alive(child)
 
 
+async def test_killing_a_job_stops_children_that_ignore_sigterm(tmp_path):
+    marker = tmp_path / "child.pid"
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/sh",
+        "-c",
+        f"sh -c 'trap \"\" TERM; exec sleep 30' & echo $! > {marker}; wait",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        process_group=0,
+    )
+    mgr = BackgroundTaskManager()
+    job = mgr.adopt(proc, "stubborn")
+    child: int | None = None
+    try:
+        for _ in range(50):
+            if marker.exists() and marker.read_text().strip():
+                child = int(marker.read_text().strip())
+                break
+            await asyncio.sleep(0.05)
+        assert child is not None
+        await mgr.kill(job.job_id, timeout=1.0)
+        for _ in range(40):
+            if not _alive(child):
+                break
+            await asyncio.sleep(0.05)
+        assert not _alive(child)
+    finally:
+        if child is not None:
+            with contextlib.suppress(OSError):
+                os.kill(child, signal.SIGKILL)
+
+
 async def test_finished_jobs_are_pruned_and_cleanup_runs(tmp_path):
     mgr = BackgroundTaskManager()
     cleaned: list[int] = []

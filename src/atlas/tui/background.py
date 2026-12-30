@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,17 +23,50 @@ from atlas.verify import credential_free_env
 MAX_FINISHED_JOBS = 20
 
 
-def signal_process_group(process: asyncio.subprocess.Process, sig: int) -> None:
+def _own_process_group(process: asyncio.subprocess.Process) -> int | None:
+    """Return `process`'s PGID when it leads its own group distinct from ours."""
+    if process.returncode is not None:
+        return None
+    try:
+        pgid = os.getpgid(process.pid)
+        if pgid == process.pid and pgid > 0 and pgid != os.getpgrp():
+            return pgid
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+    return None
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    """Return True if any process in `pgid` is still alive (never probes our own group)."""
+    if pgid <= 0 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+def signal_process_group(
+    process: asyncio.subprocess.Process, sig: int, *, pgid: int | None = None
+) -> None:
     """Send `sig` to the job's whole process group (its shell and everything it started).
 
     `!commands` start in their own process group (`process_group=0`), so killing the group
-    also stops the dev server or watcher a shell script launched. Falls back to the single
-    process when the group is gone or not ours.
+    also stops the dev server or watcher a shell script launched. When `pgid` is supplied,
+    signals the group even after the leader has exited (POSIX keeps a PGID reserved while any
+    member survives). Falls back to the single process when the group is gone or not ours.
     """
+    if pgid is not None and pgid > 0 and pgid != os.getpgrp():
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, sig)
+        return
     if process.returncode is not None:
         return
     try:
-        if os.getpgid(process.pid) == process.pid:
+        if os.getpgid(process.pid) == process.pid and process.pid != os.getpgrp():
             os.killpg(process.pid, sig)
             return
     except (ProcessLookupError, PermissionError, OSError):
@@ -65,6 +99,7 @@ class BackgroundJob:
     output_lines: deque[str] = field(default_factory=lambda: deque(maxlen=512))
     # Runs once when the job ends (e.g. removes a sandbox temp folder).
     cleanup: Callable[[], None] | None = None
+    pgid: int | None = None
     _task: asyncio.Task[None] | None = None
     _done_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -118,6 +153,7 @@ class BackgroundTaskManager:
             max_lines=self.max_lines,
             max_chars=self.max_chars,
             cleanup=cleanup,
+            pgid=_own_process_group(process),
         )
         if initial_bytes:
             job.append_chunk(initial_bytes.decode("utf-8", errors="replace"), mask_fn)
@@ -182,21 +218,43 @@ class BackgroundTaskManager:
     def get(self, job_id: int) -> BackgroundJob | None:
         return self._jobs.get(job_id)
 
+    async def _reap_surviving_group(self, pgid: int, *, grace_seconds: float) -> None:
+        """Wait briefly for `pgid` to exit after SIGTERM; escalate to SIGKILL if any survive."""
+        deadline = time.monotonic() + grace_seconds
+        while _pgrp_alive(pgid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.025)
+        if _pgrp_alive(pgid):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 0.2
+            while _pgrp_alive(pgid) and time.monotonic() < kill_deadline:
+                await asyncio.sleep(0.025)
+
     async def kill(self, job_id: int, *, timeout: float = 2.0) -> bool:
         job = self._jobs.get(job_id)
         if job is None:
             return False
+        pgid = job.pgid if job.pgid is not None else _own_process_group(job.process)
         if job.status != "running" or job.process.returncode is not None:
+            if pgid is not None and _pgrp_alive(pgid):
+                signal_process_group(job.process, signal.SIGTERM, pgid=pgid)
+                await self._reap_surviving_group(
+                    pgid, grace_seconds=min(max(timeout * 0.25, 0.2), 0.5)
+                )
             job.status = "killed" if job.status == "running" else job.status
             return True
         job.status = "killed"
-        signal_process_group(job.process, signal.SIGTERM)
+        signal_process_group(job.process, signal.SIGTERM, pgid=pgid)
         try:
             await asyncio.wait_for(job.process.wait(), timeout=timeout)
         except TimeoutError:
-            signal_process_group(job.process, signal.SIGKILL)
+            signal_process_group(job.process, signal.SIGKILL, pgid=pgid)
             with contextlib.suppress(Exception):
                 await job.process.wait()
+        if pgid is not None and _pgrp_alive(pgid):
+            await self._reap_surviving_group(
+                pgid, grace_seconds=min(max(timeout * 0.25, 0.2), 0.5)
+            )
         job.exit_code = job.process.returncode
         if job._task is not None:
             job._task.cancel()
@@ -216,7 +274,7 @@ class BackgroundTaskManager:
         for job in self._jobs.values():
             if job.status == "running":
                 job.status = "killed"
-                signal_process_group(job.process, signal.SIGTERM)
+                signal_process_group(job.process, signal.SIGTERM, pgid=job.pgid)
 
 
 def load_user_status_line_command(home: Path | None = None) -> str | None:

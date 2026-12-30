@@ -879,49 +879,65 @@ def _collapse_high_priority_overflow(
 ) -> list[Path]:
     """Fold excess priority-0 paths into nearest common parent folders until `<= max_rules`.
 
-    Never drops a priority-0 secret: repeatedly collapses the deepest non-root ancestor covering
-    at least 2 priority-0 paths (breaking ties by largest count covered, then path order) and
-    stops as soon as `<= max_rules`, avoiding unnecessary collapse of large top-level source
-    trees like `src/`. If more than `max_rules` disjoint top-level priority-0 paths still
-    remain, collapses fail-closed to `root` so zero secrets are left readable.
+    Never drops a priority-0 secret: sweeps bottom-up one folder depth at a time (breaking
+    ties by largest count covered, then path order), recounting once per depth and stopping
+    as soon as `<= max_rules`, avoiding unnecessary collapse of large top-level source trees
+    like `src/`. If more than `max_rules` disjoint top-level priority-0 paths still remain,
+    collapses fail-closed to `root` so zero secrets are left readable.
     """
     high = {p: seq for p, (prio, seq) in collected.items() if prio == 0}
     if len(high) <= max_rules:
         return []
 
-    collapsed_parents: list[Path] = []
-    while len(high) > max_rules:
-        counts: dict[Path, list[Path]] = {}
-        for path in high:
-            cur = path.parent
-            while cur != root and cur.is_relative_to(root):
-                counts.setdefault(cur, []).append(path)
-                cur = cur.parent
-        candidates = [(anc, members) for anc, members in counts.items() if len(members) >= 2]
-        if not candidates:
-            collected.clear()
-            collected[root] = (0, 0)
-            return [root]
+    max_depth = max(len(p.relative_to(root).parts) for p in high)
+    collapsed_set: set[Path] = set()
+    collapsed_order: list[Path] = []
 
-        best_anc, members = min(
-            candidates,
-            key=lambda item: (
-                -len(item[0].relative_to(root).parts),
-                -len(item[1]),
-                item[0].as_posix(),
-            ),
-        )
-        min_seq = min(high[m] for m in members)
-        for m in members:
-            high.pop(m, None)
-        for existing in list(collected):
-            if existing == best_anc or existing.is_relative_to(best_anc):
-                del collected[existing]
-        high[best_anc] = min_seq
-        collected[best_anc] = (0, min_seq)
-        collapsed_parents = [p for p in collapsed_parents if not p.is_relative_to(best_anc)]
-        collapsed_parents.append(best_anc)
-    return collapsed_parents
+    for depth in range(max_depth - 1, 0, -1):
+        if len(high) <= max_rules:
+            break
+        buckets: dict[Path, list[Path]] = {}
+        for path in high:
+            rel_parts = path.relative_to(root).parts
+            if len(rel_parts) >= depth:
+                anc = root.joinpath(*rel_parts[:depth])
+                buckets.setdefault(anc, []).append(path)
+        candidates = [(anc, members) for anc, members in buckets.items() if len(members) >= 2]
+        candidates.sort(key=lambda item: (-len(item[1]), item[0].as_posix()))
+        for anc, members in candidates:
+            if len(high) <= max_rules:
+                break
+            min_seq = min(high[m] for m in members)
+            for m in members:
+                high.pop(m, None)
+            high[anc] = min_seq
+            if anc not in collapsed_set:
+                collapsed_set.add(anc)
+                collapsed_order.append(anc)
+
+    if len(high) > max_rules:
+        collected.clear()
+        collected[root] = (0, 0)
+        return [root]
+
+    def _has_collapsed_ancestor(path: Path, *, include_self: bool) -> bool:
+        cur = path if include_self else path.parent
+        while cur != root and cur.is_relative_to(root):
+            if cur in collapsed_set:
+                return True
+            cur = cur.parent
+        return False
+
+    for existing in list(collected):
+        if _has_collapsed_ancestor(existing, include_self=True):
+            del collected[existing]
+
+    surviving = [
+        anc for anc in collapsed_order if not _has_collapsed_ancestor(anc, include_self=False)
+    ]
+    for anc in surviving:
+        collected[anc] = (0, high[anc])
+    return surviving
 
 
 def agy_sensitive_read_deny_rules(

@@ -980,3 +980,84 @@ def test_agy_sensitive_scan_cache_reuses_scan_within_scope_and_resets_after(
     (ws / "fresh.key").write_text("K\n", encoding="utf-8")
     r3 = agy_sensitive_read_deny_rules(ws, max_rules=200, deny_vendor_dirs=True)
     assert f"read_file({ws.resolve() / 'fresh.key'})" in r3
+
+
+def test_agy_overflow_collapse_bulk_per_depth_is_fast_and_complete(tmp_path: Path) -> None:
+    import time
+
+    from atlas.engine.policy import (
+        _collapse_high_priority_overflow,
+        agy_sensitive_read_deny_rules,
+    )
+
+    ws = tmp_path / "bulk_overflow"
+    ws.mkdir()
+    for i in range(2000):
+        d = ws / f"d{i:04d}"
+        d.mkdir()
+        (d / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (d / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+
+    root = ws.resolve()
+
+    # Pure in-memory collapse timing (no filesystem I/O variance): must stay well under 1.0s.
+    collected: dict[Path, tuple[int, int]] = {}
+    seq = 0
+    for i in range(2000):
+        for fname in (".env", ".env.local"):
+            collected[root / f"d{i:04d}" / fname] = (0, seq)
+            seq += 1
+    pure_started = time.monotonic()
+    _collapse_high_priority_overflow(collected, root=root, max_rules=200)
+    pure_elapsed = time.monotonic() - pure_started
+    assert pure_elapsed < 1.0, f"Pure overflow collapse took {pure_elapsed:.2f}s (expected < 1.0s)"
+    assert len(collected) <= 200
+
+    # End-to-end scan + collapse (allows slower shared CI filesystems; was ~176s before).
+    warnings: list[str] = []
+    started = time.monotonic()
+    rules = agy_sensitive_read_deny_rules(ws, max_rules=200, on_warning=warnings.append)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 10.0, f"End-to-end overflow collapse took {elapsed:.2f}s (expected < 10.0s)"
+    assert len(rules) <= 200
+    assert warnings
+    # Every `.env` and `.env.local` must be covered (either directly or by a parent rule).
+    covered_prefixes = tuple(r[len("read_file(") : -1] for r in rules)
+    for idx in (0, 999, 1999):
+        for fname in (".env", ".env.local"):
+            target = (root / f"d{idx:04d}" / fname).as_posix()
+            assert any(
+                target == pref or target.startswith(pref.rstrip("/") + "/")
+                for pref in covered_prefixes
+            ), f"{target} left readable"
+
+
+def test_collapse_high_priority_overflow_handles_ancestor_already_in_high(tmp_path: Path) -> None:
+    from atlas.engine.policy import _collapse_high_priority_overflow
+
+    root = tmp_path.resolve()
+    anc = root / "pkg"
+    collected: dict[Path, tuple[int, int]] = {
+        anc: (0, 1),
+        anc / "a" / ".env": (0, 2),
+        anc / "a" / ".env.local": (0, 3),
+        anc / "b" / ".env": (0, 4),
+        anc / "b" / ".env.local": (0, 5),
+        root / "other" / ".env": (0, 6),
+        root / "cert.crt": (2, 7),
+    }
+    collapsed = _collapse_high_priority_overflow(collected, root=root, max_rules=2)
+    assert len([p for p, (prio, _) in collected.items() if prio == 0]) <= 2
+    assert len(collapsed) == len(set(collapsed))
+    # Every original priority-0 path must be equal to or under some remaining priority-0 entry.
+    high_entries = [p for p, (prio, _) in collected.items() if prio == 0]
+    for orig in (
+        anc,
+        anc / "a" / ".env",
+        anc / "a" / ".env.local",
+        anc / "b" / ".env",
+        anc / "b" / ".env.local",
+        root / "other" / ".env",
+    ):
+        assert any(orig == h or orig.is_relative_to(h) for h in high_entries), orig

@@ -43,3 +43,6 @@ Three concrete gaps existed:
 3. **Defense-in-depth & live probe:**
    - Keep `provider_needs_readonly_hash_guard` before/after workspace SHA-256 checks in `supervisors.py`.
    - Add an opt-in live `agy` contract test (`ATLAS_LIVE_HARNESS_TESTS=1`) verifying zero `--mode plan` warning, normal file read works, file write is blocked, and `.env` read is blocked.
+4. **`max_rules=200` limit note:**
+   - `agy_sensitive_read_deny_rules` keeps `max_rules=200` as a conservative default to avoid hitting undocumented `agy --settings` rule-count limits. Raising it (e.g., to `1000`–`2000`, which would reduce parent-folder collapsing in multi-app repos) requires an owner-approved live `agy` probe first.
+   - `_collapse_high_priority_overflow` sweeps bottom-up one depth at a time in bulk (recounting once per depth rather than once per collapsed directory) so extreme repos (e.g., 2,000 subdirs × 2 `.env` files) collapse well under 1 second instead of ~176 seconds.

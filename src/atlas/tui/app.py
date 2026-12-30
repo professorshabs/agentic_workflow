@@ -51,7 +51,6 @@ from atlas.engine.view import ContextView
 from atlas.harnesses import run_doctor
 from atlas.harnesses.acp_live import ACPLiveSessionManager
 from atlas.harnesses.approval_bridge import ApprovalHandler
-from atlas.harnesses.base import HarnessError
 from atlas.harnesses.claude_live import ClaudeLiveSessionManager
 from atlas.harnesses.mcp_http import AtlasHTTPMCPServer, build_atlas_mcp_server
 from atlas.knowledge import (
@@ -79,14 +78,9 @@ from atlas.trust import TrustStore
 from atlas.verify import credential_free_env, verify_app
 from atlas.workspace_checkpoints import (
     WorkspaceCheckpointStore,
-    advance_session_worktree_base,
-    apply_session_worktree,
-    create_session_worktree,
-    diff_session_worktree,
     load_session_worktree,
     prune_old_shadow_repos,
     prune_old_worktrees,
-    remove_session_worktree,
 )
 
 from .background import (
@@ -97,13 +91,11 @@ from .background import (
     signal_process_group,
 )
 from .branding import BrandIdentity, load_branding
+from .chat_turn import ChatDriverFactory, ChatTurnRequest, execute_chat_turn
 from .completers import SLASH_COMMANDS, AtlasCompleter
 from .drivers import (
     HARNESS_WORKSPACES_DIR,
     DriverTurnResult,
-    HarnessChatDriver,
-    LocalGemmaDriver,
-    OpenRouterChatDriver,
     gemma_reviews_auto,
     invocation_to_call_dict,
     prune_harness_workspaces,
@@ -130,7 +122,6 @@ from .models import (
     format_model_display,
     format_supervisor_display,
     is_harness_model,
-    provider_uses_effort_flag,
     resolve_harness_model,
     unknown_model_message,
 )
@@ -193,7 +184,8 @@ from .ui_helpers import (
     _guidance_calls as _guidance_calls,
 )
 from .ui_port import SessionTerminalUI, TerminalUI
-from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning, parse_rate_limit_error
+from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning
+from .workspace_state import SessionWorkspaceManager
 
 
 def supervisors_banner_label(
@@ -237,19 +229,17 @@ class AtlasInteractiveSession:
         bootstrap_result: BootstrapResult | None = None,
         use_worktree: bool = False,
         ui: TerminalUI | None = None,
+        driver_factory: ChatDriverFactory | None = None,
     ) -> None:
         self.ui: TerminalUI = ui if ui is not None else SessionTerminalUI(self)
-        self._real_workspace = workspace.resolve()
-        self.workspace = self._real_workspace
-        self._worktree_dir: Path | None = None
-        self._worktree_base_commit: str | None = None
+        self._driver_factory: ChatDriverFactory | None = driver_factory
         self.router = router
         self.store = store
         self.meta = meta
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
+        self.ws = SessionWorkspaceManager(
+            real_workspace=workspace,
+            store=store,
+            meta=meta,
         )
         self.brand = brand
         self.renderer = renderer
@@ -446,7 +436,6 @@ class AtlasInteractiveSession:
                         f"Worktree skipped ({exc}); using {self.workspace}", style="yellow"
                     )
         # A `/plan` sandbox build (docs/PLAN_SANDBOX_DESIGN.md), reattached on resume.
-        self._sandbox: PlanSandbox | None = None
         if self._worktree_dir is None:
             waiting = PlanSandbox.load(self.store.session_dir(self.meta.session_id))
             if waiting is not None and waiting.real == self._real_workspace:
@@ -479,10 +468,10 @@ class AtlasInteractiveSession:
 
     def _worktree_owner_id(self) -> str:
         """Session ID whose `<id>/worktree` directory and base ref back the active worktree."""
-        return self.meta.worktree_owner_session_id or self.meta.session_id
+        return self.ws.worktree_owner_id()
 
     def _worktree_target_dir(self) -> Path:
-        return self.store.session_dir(self._worktree_owner_id()) / "worktree"
+        return self.ws.worktree_target_dir()
 
     def _attach_worktree(
         self,
@@ -492,138 +481,83 @@ class AtlasInteractiveSession:
         owner_session_id: str | None = None,
     ) -> Path:
         """Bind session state, checkpoints, and persisted metadata to an active worktree."""
-        self._worktree_dir = wt_path
-        self._worktree_base_commit = base_commit
-        self.workspace = wt_path
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
+        return self.ws.attach_worktree(
+            wt_path,
+            base_commit,
+            owner_session_id=owner_session_id,
         )
-        effective_owner = (
-            owner_session_id
-            if owner_session_id and owner_session_id != self.meta.session_id
-            else None
-        )
-        if (
-            not self.meta.worktree_active
-            or self.meta.worktree_base_commit != base_commit
-            or self.meta.worktree_owner_session_id != effective_owner
-        ):
-            self.meta.worktree_active = True
-            self.meta.worktree_base_commit = base_commit
-            self.meta.worktree_owner_session_id = effective_owner
-            self.store.save_metadata(self.meta)
-        return wt_path
 
     def enable_worktree(self) -> Path:
         """Create (or reattach) and switch the session into an isolated git worktree."""
-        if self._worktree_dir is not None and self._worktree_dir.is_dir():
-            return self._worktree_dir
-        wt_owner_id = self._worktree_owner_id()
-        wt_target = self._worktree_target_dir()
-        if self.meta.worktree_transferred_to:
-            if wt_target.exists():
-                raise RuntimeError(
-                    f"This session's worktree was transferred to session "
-                    f"{self.meta.worktree_transferred_to} via /clear; resume that session instead."
-                )
-            self.meta.worktree_transferred_to = None
-            self.meta.worktree_owner_session_id = None
-            self.store.save_metadata(self.meta)
-            wt_owner_id = self._worktree_owner_id()
-            wt_target = self._worktree_target_dir()
-        existing = load_session_worktree(
-            self._real_workspace,
-            wt_target,
-            session_id=wt_owner_id,
-            expected_base_commit=self.meta.worktree_base_commit,
-        )
-        if (
-            existing.status == "attached"
-            and existing.worktree_dir is not None
-            and existing.base_commit is not None
-        ):
-            return self._attach_worktree(
-                existing.worktree_dir,
-                existing.base_commit,
-                owner_session_id=self.meta.worktree_owner_session_id,
-            )
-        if existing.status in ("wrong_repo", "broken"):
-            raise RuntimeError(
-                existing.reason or f"Existing worktree at {wt_target} cannot be attached"
-            )
-        wt_path, base_commit = create_session_worktree(
-            self._real_workspace,
-            wt_target,
-            session_id=wt_owner_id,
-        )
-        return self._attach_worktree(
-            wt_path,
-            base_commit,
-            owner_session_id=self.meta.worktree_owner_session_id,
-        )
+        return self.ws.enable_worktree()
 
     def worktree_diff(self) -> str:
         """Return unified diff of changes inside the active worktree against its base."""
-        if self._worktree_dir is None or not self._worktree_base_commit:
-            return ""
-        return diff_session_worktree(self._worktree_dir, self._worktree_base_commit)
+        return self.ws.worktree_diff()
 
     def apply_worktree(self) -> tuple[bool, str]:
         """Apply uncommitted changes from the session worktree back to `_real_workspace`."""
-        if self._worktree_dir is None or not self._worktree_base_commit:
-            return False, "No active worktree."
-        ok, msg = apply_session_worktree(
-            self._real_workspace,
-            self._worktree_dir,
-            self._worktree_base_commit,
-        )
-        if ok:
-            new_base = advance_session_worktree_base(
-                self._worktree_dir,
-                self._worktree_owner_id(),
-                parent_commit=self._worktree_base_commit,
-            )
-            if new_base:
-                self._worktree_base_commit = new_base
-                self.meta.worktree_base_commit = new_base
-                self.store.save_metadata(self.meta)
-        return ok, msg
+        return self.ws.apply_worktree()
 
     def disable_worktree(self, *, remove: bool = True) -> None:
         """Switch session back to `_real_workspace` and optionally remove the worktree."""
-        wt = self._worktree_dir
-        owner_id = self._worktree_owner_id()
-        self._worktree_dir = None
-        self._worktree_base_commit = None
-        self.workspace = self._real_workspace
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
-        clear_owner = not (wt is None and self.meta.worktree_transferred_to)
-        if (
-            self.meta.worktree_active
-            or self.meta.worktree_base_commit is not None
-            or (clear_owner and self.meta.worktree_owner_session_id is not None)
-        ):
-            self.meta.worktree_active = False
-            self.meta.worktree_base_commit = None
-            if clear_owner:
-                self.meta.worktree_owner_session_id = None
-            self.store.save_metadata(self.meta)
-        if remove and wt is not None:
-            remove_session_worktree(self._real_workspace, wt, session_id=owner_id)
+        self.ws.disable_worktree(remove=remove)
 
     def folder_trusted(self) -> bool:
-        return self.trust.is_trusted(self._real_workspace)
+        return self.ws.is_trusted(self.trust)
+
+    @property
+    def _real_workspace(self) -> Path:
+        return self.ws.real_workspace
+
+    @_real_workspace.setter
+    def _real_workspace(self, value: Path) -> None:
+        self.ws.real_workspace = value
+
+    @property
+    def workspace(self) -> Path:
+        return self.ws.workspace
+
+    @workspace.setter
+    def workspace(self, value: Path) -> None:
+        self.ws.workspace = value
+
+    @property
+    def checkpoints(self) -> WorkspaceCheckpointStore:
+        return self.ws.checkpoints
+
+    @checkpoints.setter
+    def checkpoints(self, value: WorkspaceCheckpointStore) -> None:
+        self.ws.checkpoints = value
+
+    @property
+    def _worktree_dir(self) -> Path | None:
+        return self.ws.worktree_dir
+
+    @_worktree_dir.setter
+    def _worktree_dir(self, value: Path | None) -> None:
+        self.ws.worktree_dir = value
+
+    @property
+    def _worktree_base_commit(self) -> str | None:
+        return self.ws.worktree_base_commit
+
+    @_worktree_base_commit.setter
+    def _worktree_base_commit(self, value: str | None) -> None:
+        self.ws.worktree_base_commit = value
+
+    @property
+    def _sandbox(self) -> PlanSandbox | None:
+        return self.ws.sandbox
+
+    @_sandbox.setter
+    def _sandbox(self, value: PlanSandbox | None) -> None:
+        self.ws.sandbox = value
 
     @property
     def real_workspace(self) -> Path:
         """Original folder Atlas was started in (even inside a worktree or sandbox)."""
-        return self._real_workspace
+        return self.ws.real_workspace
 
     @property
     def sandbox(self) -> PlanSandbox | None:
@@ -918,32 +852,13 @@ class AtlasInteractiveSession:
         return self.meta.permissions
 
     def _use_sandbox(self, sandbox: PlanSandbox) -> None:
-        self._sandbox = sandbox
-        self.workspace = sandbox.root
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
+        self.ws.use_sandbox(sandbox)
 
     def enter_plan_sandbox(self, check: str | None) -> PlanSandbox:
-        sandbox = PlanSandbox.create(
-            self.store.session_dir(self.meta.session_id), self._real_workspace, check
-        )
-        self._use_sandbox(sandbox)
-        return sandbox
+        return self.ws.enter_plan_sandbox(check)
 
     def leave_plan_sandbox(self, *, discard: bool) -> None:
-        sandbox = self._sandbox
-        self._sandbox = None
-        self.workspace = self._real_workspace
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
-        if discard and sandbox is not None:
-            sandbox.discard()
+        self.ws.leave_plan_sandbox(discard=discard)
 
     def _check_minutes(self) -> float:
         return self.router.chat_settings().plan_check_minutes
@@ -2743,6 +2658,7 @@ class AtlasInteractiveSession:
                 permissions=old_meta.permissions,
                 config_path=str(self.router.path),
             )
+            self.ws.rebind_session(self.meta)
             if carried_wt is not None:
                 old_meta.worktree_active = False
                 old_meta.worktree_base_commit = None
@@ -2758,11 +2674,7 @@ class AtlasInteractiveSession:
                     owner_session_id=carried_owner,
                 )
             else:
-                self.checkpoints = WorkspaceCheckpointStore(
-                    workspace=self.workspace,
-                    session_id=self.meta.session_id,
-                    session_dir=self.store.session_dir(self.meta.session_id),
-                )
+                self.ws.rebuild_checkpoints()
             self.renderer.render_notice(f"Started new session {self.meta.session_id}", style="cyan")
             self.renderer.render_resume_hint(self.meta.session_id)
             return "continue"
@@ -3015,6 +2927,8 @@ class AtlasInteractiveSession:
                 meta, entries = self.store.load_session(picked.value)
                 _validate_session_workspace(meta, self.workspace)
             self.meta = meta
+            self.ws.rebind_session(meta)
+            self.ws.rebuild_checkpoints()
             self._pending_quick_review = ""  # a review of the other conversation
             self._pending_review_note = None
             self._hydrate_history(entries)
@@ -3311,10 +3225,7 @@ class AtlasInteractiveSession:
 
     def _workspace_is_empty(self) -> bool:
         """No visible files or folders (dot entries such as `.git` or `.atlas` don't count)."""
-        try:
-            return not any(not e.name.startswith(".") for e in self.workspace.iterdir())
-        except OSError:
-            return False
+        return self.ws.is_empty()
 
     async def handle_chat_turn(
         self, user_text: str, *, knowledge_query: str | None = None
@@ -3483,175 +3394,129 @@ class AtlasInteractiveSession:
             if partial:
                 self.renderer.render_assistant_response(partial, label=f"ATLAS (partial, {status})")
 
-        cancelled = False
-        res: DriverTurnResult | None = None
-        if drv == "gemma":
-            if (
-                self.bootstrap_result is None
-                or not self.bootstrap_result.ready
-                or self.bootstrap_result.candidate is None
-            ):
-                if not gemma_reviews_auto(chat_cfg):
-                    why = self.bootstrap_result.reason if self.bootstrap_result else ""
-                    self.renderer.render_notice(
-                        "Local Gemma 4 is unavailable"
-                        + (f" ({why})" if why else "")
-                        + ". Nothing was sent to a cloud model. Start LM Studio and send "
-                        "your message again, or type `/handoff` to let Claude Code or agy do "
-                        "it, or `/model` to switch models.",
-                        style="yellow",
-                    )
-                    return
+        if drv == "gemma" and (
+            self.bootstrap_result is None
+            or not self.bootstrap_result.ready
+            or self.bootstrap_result.candidate is None
+        ):
+            if not gemma_reviews_auto(chat_cfg):
+                why = self.bootstrap_result.reason if self.bootstrap_result else ""
                 self.renderer.render_notice(
-                    "Local Gemma 4 unavailable -> handing off to "
-                    f"{' -> '.join(handoff_default)}."
+                    "Local Gemma 4 is unavailable"
+                    + (f" ({why})" if why else "")
+                    + ". Nothing was sent to a cloud model. Start LM Studio and send "
+                    "your message again, or type `/handoff` to let Claude Code or agy do "
+                    "it, or `/model` to switch models.",
+                    style="yellow",
                 )
-                from .handoff import run_scratch_handoff
-
-                self._working.start("Running scratch hand-off...")
-                try:
-                    hres = await run_scratch_handoff(
-                        prompt_text=turn_prompt,
-                        workspace=self.workspace,
-                        handoff_order=handoff_default,
-                        permission_mode=self.meta.permissions,
-                        approval_cb=self._diff_approval_cb,
-                    )
-                finally:
-                    self._working.stop()
-                self._record_handoff(hres)
-                self.renderer.render_assistant_response(hres.summary)
                 return
-            gemma = LocalGemmaDriver(
-                candidate=self.bootstrap_result.candidate,
-                router=self.router,
-                supervisors=sups,
-                consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
-                guidance_max_tokens=int(chat_cfg.get("guidance_max_tokens") or 2000),
-                handoff_order=handoff_default,
-                openrouter_fallback=str(chat_cfg.get("openrouter_fallback") or "ask"),
-                secrets=self.secret_registry,
+            self.renderer.render_notice(
+                "Local Gemma 4 unavailable -> handing off to "
+                f"{' -> '.join(handoff_default)}."
             )
-            self._working.start("Working...")
+            from .handoff import run_scratch_handoff
+
+            self._working.start("Running scratch hand-off...")
             try:
-                res = await gemma.run_turn(
-                    user_text=turn_prompt,
-                    history=self.history,
-                    toolkit=toolkit,
-                    notify=lambda msg: _notify_during_stream(msg, style="cyan"),
-                    on_text_delta=_on_delta,
-                    on_activity=_on_activity,
-                    diff_approval_cb=self._diff_approval_cb,
-                    opt_in_openrouter_cb=self._opt_in_openrouter_cb,
-                    switch_profile_cb=self._switch_profile_cb,
-                    cancel_event=self.cancel_event,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
+                hres = await run_scratch_handoff(
+                    prompt_text=turn_prompt,
+                    workspace=self.workspace,
+                    handoff_order=handoff_default,
+                    permission_mode=self.meta.permissions,
+                    approval_cb=self._diff_approval_cb,
                 )
-            except asyncio.CancelledError:
-                cancelled = True
-                self._working.stop()
-                _render_partial_response("cancelled")
-                raise
-            except Exception:
-                self._working.stop()
-                _render_partial_response("incomplete")
-                raise
             finally:
-                if not cancelled:
-                    self._working.stop()
-            self.pending_knowledge_context.clear()
-        elif is_harness_model(drv):
-            # The harness keeps its own session: a `/supervise` answer since its last reply
-            # isn't in it, so it comes with this message.
-            ctx_parts: list[str] = [review_note] if review_note else []
-            ctx_parts.extend(knowledge_parts)
-            if ctx_parts:
-                turn_prompt = "\n\n".join(ctx_parts) + "\n\nUSER REQUEST:\n" + user_text
+                self._working.stop()
+            self._record_handoff(hres)
+            self.renderer.render_assistant_response(hres.summary)
+            return
+
+        claude_mcp_servers: dict[str, Any] | None = None
+        acp_mcp_servers: list[dict[str, Any]] | None = None
+        direct_harness = False
+        harness_effort: str | None = None
+        agy_settings: dict[str, Any] | None = None
+        approver_factory: Any = None
+        if is_harness_model(drv):
             self._mcp_supervisor_calls_this_turn = 0
-            hdrv = HarnessChatDriver(
-                driver_name=drv,
-                router=self.router,
-                claude_live_manager=self._claude_live,
-                acp_live_manager=self._acp_live,
-            )
-            harness_extra_kw: dict[str, Any] = {"on_event": _on_harness_event}
-            if hdrv.provider == "claude_code":
+            ident = resolve_harness_model(drv)
+            if ident is not None and ident.is_claude:
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=True)
                 if mcp_srv is not None:
-                    harness_extra_kw["claude_mcp_servers"] = {
-                        mcp_srv.server_name: mcp_srv.claude_mcp_entry()
-                    }
-            elif hdrv.provider == "acp" or (
-                hdrv.provider in ("agy", "antigravity")
-                and self.router.chat_settings().acp_live_session
-                and self.router.chat_settings().agy_chat_transport == "acp"
+                    claude_mcp_servers = {mcp_srv.server_name: mcp_srv.claude_mcp_entry()}
+            elif ident is not None and (
+                ident.is_acp
+                or (
+                    ident.is_agy
+                    and self.router.chat_settings().acp_live_session
+                    and self.router.chat_settings().agy_chat_transport == "acp"
+                )
             ):
                 mcp_srv = await self._ensure_mcp_server(allow_supervisors=False)
                 if mcp_srv is not None:
-                    harness_extra_kw["acp_mcp_servers"] = [mcp_srv.acp_mcp_entry()]
-            harness_extra_kw["direct"] = await self._harness_works_in_folder()
-            if provider_uses_effort_flag(hdrv.provider) and (level := self.chat_effort()):
-                harness_extra_kw["effort"] = level
-            self._working.start(f"Running {drv}...")
-            safe_drv = drv.replace("/", "_").replace(":", "_")
-            try:
-                res = await hdrv.run_turn(
-                    user_text=turn_prompt,
-                    workspace=self.workspace,
-                    permission_mode=self.effective_permissions(),
-                    harness_session_id=self.meta.harness_sessions.get(drv),
-                    session_workspace=(
-                        self.store.session_dir(self.meta.session_id)
-                        / HARNESS_WORKSPACES_DIR
-                        / safe_drv
-                    ),
-                    diff_approval_cb=self._diff_approval_cb,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
-                    approver_factory=self._harness_approver_factory(drv),
-                    extra_dirs=[Path(d) for d in self.meta.extra_dirs],
-                    agy_settings=self._agy_settings(),
-                    on_text_delta=_on_delta,
-                    recent_history=self.history,
-                    **harness_extra_kw,
-                )
-            except HarnessError as exc:
-                prov = "claude" if hdrv.provider == "claude_code" else "agy"
-                win = parse_rate_limit_error(str(exc), provider=prov)
-                if win is not None:
-                    self._rate_limits[f"{win.provider}:{win.label}"] = win
-                raise
-            finally:
-                self._working.stop()
-        else:
-            odrv = OpenRouterChatDriver(
-                router=self.router, model=drv, secrets=self.secret_registry
-            )
-            self._working.start("Working...")
-            try:
-                res = await odrv.run_turn(
-                    user_text=turn_prompt,
-                    history=self.history,
-                    toolkit=toolkit,
-                    notify=lambda msg: _notify_during_stream(msg, style="yellow"),
-                    on_text_delta=_on_delta,
-                    on_activity=_on_activity,
-                    active_skills=list(self.meta.active_skills),
-                    skill_text=user_text,
-                )
-            except asyncio.CancelledError:
-                cancelled = True
-                self._working.stop()
-                _render_partial_response("cancelled")
-                raise
-            except Exception:
-                self._working.stop()
-                _render_partial_response("incomplete")
-                raise
-            finally:
-                if not cancelled:
-                    self._working.stop()
+                    acp_mcp_servers = [mcp_srv.acp_mcp_entry()]
+            direct_harness = await self._harness_works_in_folder()
+            harness_effort = self.chat_effort()
+            agy_settings = self._agy_settings()
+            approver_factory = self._harness_approver_factory(drv)
+
+        safe_drv = drv.replace("/", "_").replace(":", "_")
+        turn_req = ChatTurnRequest(
+            driver_name=drv,
+            turn_prompt=turn_prompt,
+            raw_user_text=user_text,
+            review_note=review_note,
+            knowledge_parts=knowledge_parts,
+            history=self.history,
+            toolkit=toolkit,
+            workspace=self.workspace,
+            permission_mode=self.effective_permissions(),
+            active_skills=list(self.meta.active_skills),
+            extra_dirs=[Path(d) for d in self.meta.extra_dirs],
+            harness_session_id=self.meta.harness_sessions.get(drv),
+            session_workspace=(
+                self.store.session_dir(self.meta.session_id)
+                / HARNESS_WORKSPACES_DIR
+                / safe_drv
+            ),
+            agy_settings=agy_settings,
+            direct=direct_harness,
+            effort=harness_effort,
+            claude_mcp_servers=claude_mcp_servers,
+            acp_mcp_servers=acp_mcp_servers,
+            approver_factory=approver_factory,
+            diff_approval_cb=self._diff_approval_cb,
+            opt_in_openrouter_cb=self._opt_in_openrouter_cb,
+            switch_profile_cb=self._switch_profile_cb,
+            cancel_event=self.cancel_event,
+            on_text_delta=_on_delta,
+            on_activity=_on_activity,
+            on_harness_event=_on_harness_event,
+            notify=lambda msg, style: _notify_during_stream(msg, style=style),
+            on_working_start=self._working.start,
+            on_working_stop=self._working.stop,
+            on_partial_response=_render_partial_response,
+            on_rate_limit=lambda win: self._rate_limits.__setitem__(
+                f"{win.provider}:{win.label}", win
+            ),
+            bootstrap_candidate=(
+                self.bootstrap_result.candidate
+                if self.bootstrap_result is not None
+                else None
+            ),
+            router=self.router,
+            supervisors=sups,
+            consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
+            guidance_max_tokens=int(chat_cfg.get("guidance_max_tokens") or 2000),
+            handoff_order=handoff_default,
+            openrouter_fallback=str(chat_cfg.get("openrouter_fallback") or "ask"),
+            secrets=self.secret_registry,
+            claude_live_manager=self._claude_live,
+            acp_live_manager=self._acp_live,
+        )
+        res = await execute_chat_turn(turn_req, driver_factory=self._driver_factory)
+        if drv == "gemma":
+            self.pending_knowledge_context.clear()
 
         assert res is not None
         if res.active_skills != self.meta.active_skills:

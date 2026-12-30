@@ -400,7 +400,10 @@ def _validate_knowledge_config(knowledge: Any) -> None:
 
 @dataclass(frozen=True)
 class ChatSettings:
-    """Typed view of the `chat:` YAML block with every default defined in one place."""
+    """Typed view of scalar/list `chat:` settings with defaults defined in one place.
+
+    Nested sub-configs (`escalation`, `local_bootstrap`) stay in their dedicated helpers.
+    """
 
     driver: str = "gemma"
     permissions: str = "ask"
@@ -469,6 +472,10 @@ class ChatSettings:
             val = cfg.get(key)
             return int(val) if val is not None else default
 
+        def _bool(key: str, default: bool) -> bool:
+            val = cfg.get(key)
+            return bool(val) if val is not None else default
+
         raw_fb = cfg.get("supervisor_fallbacks")
         sup_fb: dict[str, tuple[str, ...]] = {}
         if isinstance(raw_fb, Mapping):
@@ -506,15 +513,15 @@ class ChatSettings:
             openrouter_fallback=_str("openrouter_fallback", "ask"),
             turn_timeout_minutes=_float("turn_timeout_minutes", 120.0),
             turn_idle_minutes=_float("turn_idle_minutes", 15.0),
-            claude_live_session=bool(cfg.get("claude_live_session", True)),
-            acp_live_session=bool(cfg.get("acp_live_session", True)),
+            claude_live_session=_bool("claude_live_session", True),
+            acp_live_session=_bool("acp_live_session", True),
             agy_chat_transport=_str("agy_chat_transport", "cli").lower(),
             gemma_reviews=_str("gemma_reviews", "on_request"),
             review_model=_str("review_model", "haiku"),
-            lookups=bool(cfg.get("lookups", True)),
+            lookups=_bool("lookups", True),
             lookup_model=_str("lookup_model", "haiku"),
-            plan_review=bool(cfg.get("plan_review", True)),
-            plan_verify=bool(cfg.get("plan_verify", True)),
+            plan_review=_bool("plan_review", True),
+            plan_verify=_bool("plan_verify", True),
             plan_review_lenses=_int("plan_review_lenses", 7),
             plan_model=_opt_str("plan_model"),
             plan_escalate_model=_opt_str("plan_escalate_model"),
@@ -523,16 +530,16 @@ class ChatSettings:
             plan_skills=_int("plan_skills", 2),
             plan_skill_min_score=_float("plan_skill_min_score", 0.6),
             agy_allow_commands=allow_cmds,
-            agent_tools=bool(cfg.get("agent_tools", True)),
-            stream_markdown=bool(cfg.get("stream_markdown", False)),
-            render_diagrams=bool(cfg.get("render_diagrams", True)),
-            shell_sandbox=bool(cfg.get("shell_sandbox", False)),
+            agent_tools=_bool("agent_tools", True),
+            stream_markdown=_bool("stream_markdown", False),
+            render_diagrams=_bool("render_diagrams", True),
+            shell_sandbox=_bool("shell_sandbox", False),
             theme=theme,
-            worktree=bool(cfg.get("worktree", False)),
-            verify_on_stop=bool(cfg.get("verify_on_stop", True)),
+            worktree=_bool("worktree", False),
+            verify_on_stop=_bool("verify_on_stop", True),
             reasoning_effort=reasoning_effort,
-            ask_oracle=bool(cfg.get("ask_oracle", False)),
-            switch_llm=bool(cfg.get("switch_llm", False)),
+            ask_oracle=_bool("ask_oracle", False),
+            switch_llm=_bool("switch_llm", False),
         )
 
 

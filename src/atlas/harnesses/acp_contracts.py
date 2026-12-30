@@ -279,8 +279,18 @@ def permission_request_for_approval(params: Any) -> tuple[str, dict[str, Any]]:
         else ({"input": raw_input} if raw_input is not None else {})
     )
     locations = tool_call.get("locations")
+    if isinstance(locations, list) and locations:
+        existing_locs = data.get("locations")
+        if isinstance(existing_locs, (list, tuple)):
+            data["locations"] = [*existing_locs, *locations]
+        elif existing_locs is not None:
+            data["locations"] = [existing_locs, *locations]
+        else:
+            data["locations"] = list(locations)
     if "file_path" not in data:
-        for key in ("path", "target_file", "TargetFile", "file"):
+        from atlas.engine.tools import PATH_ARG_KEYS
+
+        for key in PATH_ARG_KEYS:
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 data["file_path"] = val.strip()

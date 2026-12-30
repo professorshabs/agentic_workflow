@@ -19,7 +19,7 @@ import os
 import re
 import shlex
 import threading
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -1569,55 +1569,134 @@ async def _approve_harness_edit(
     return ApprovalDecision(False, f"The user declined the {verb} to {label}.")
 
 
+_READ_CONTAINER_KEYS: tuple[str, ...] = (
+    "paths",
+    "file_paths",
+    "filePaths",
+    "files",
+    "targets",
+    "AbsolutePaths",
+    "absolute_paths",
+    "locations",
+    "directories",
+    "dirs",
+)
+
+
+def _extract_read_paths(data: Mapping[str, Any]) -> list[str]:
+    """Collect every candidate file/directory path from a `Read` tool request payload."""
+    from urllib.parse import unquote, urlparse
+
+    from atlas.engine.tools import PATH_ARG_KEYS
+
+    found: list[str] = []
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        text = raw.strip()
+        if not text:
+            return
+        if text.lower().startswith("file://"):
+            parsed = urlparse(text)
+            if parsed.netloc == "~":
+                text = "~" + unquote(parsed.path)
+            elif parsed.path:
+                text = unquote(parsed.path)
+        if text and text not in found:
+            found.append(text)
+
+    def _walk_container(container: Any, depth: int) -> None:
+        if depth > 4:
+            return
+        if isinstance(container, (list, tuple)):
+            for item in container:
+                if isinstance(item, str):
+                    _add(item)
+                elif isinstance(item, (list, tuple)):
+                    _walk_container(item, depth + 1)
+                elif isinstance(item, Mapping):
+                    for pkey in PATH_ARG_KEYS:
+                        _add(item.get(pkey))
+                    _add(item.get("uri"))
+
+    for key in PATH_ARG_KEYS:
+        _add(data.get(key))
+    _add(data.get("uri"))
+    for key in _READ_CONTAINER_KEYS:
+        _walk_container(data.get(key), 0)
+    return found
+
+
 def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandler:
     """Answer a Claude Code tool use with Atlas's approvals via the public `ApprovalTarget` seam."""
     from atlas.harnesses.approval_bridge import ApprovalDecision
+
+    async def _ask_read(title: str, detail: str) -> bool:
+        confirm_read = getattr(toolkit, "confirm_read", None)
+        if callable(confirm_read):
+            return bool(await confirm_read(title, detail))
+        return bool(await toolkit.confirm_action("read_file", title, detail))
 
     async def approve(request: ApprovalRequest) -> ApprovalDecision:
         tool = request.tool_name
         data = request.input
         if tool == "Read":
-            raw = str(data.get("file_path") or "").strip()
-            if not raw:
-                return ApprovalDecision(True)
-            p = Path(raw).expanduser()
-            read_target = p.resolve() if p.is_absolute() else (toolkit.workspace / p).resolve()
-            if is_protected_system_path(read_target, workspace_root=toolkit.workspace):
-                return ApprovalDecision(False, f"Atlas blocks reading protected path `{raw}`.")
+            raw_paths = _extract_read_paths(data)
+            if not raw_paths:
+                detail = json.dumps(data, ensure_ascii=False, sort_keys=True)[:500]
+                title = f"{who} wants to read a file (path not specified)"
+                if await _ask_read(title, detail):
+                    return ApprovalDecision(True)
+                return ApprovalDecision(
+                    False, "The user declined a read request with no recognized path."
+                )
             roots = [toolkit.workspace.resolve()]
             for extra in getattr(toolkit, "extra_roots", ()):
                 roots.append(Path(extra).expanduser().resolve())
-            matched_root: Path | None = None
-            for root in roots:
-                try:
-                    read_target.relative_to(root)
-                    matched_root = root
-                    break
-                except (ValueError, OSError):
+            outside_targets: list[str] = []
+            for raw in raw_paths:
+                if "\x00" in raw:
+                    return ApprovalDecision(False, "Atlas blocks reading path with null byte.")
+                p = Path(raw).expanduser()
+                read_target = (
+                    p.resolve() if p.is_absolute() else (toolkit.workspace / p).resolve()
+                )
+                if is_protected_system_path(read_target, workspace_root=toolkit.workspace):
+                    return ApprovalDecision(False, f"Atlas blocks reading protected path `{raw}`.")
+                matched_root: Path | None = None
+                for root in roots:
+                    try:
+                        read_target.relative_to(root)
+                        matched_root = root
+                        break
+                    except (ValueError, OSError):
+                        continue
+                if matched_root is not None:
+                    rel = read_target.relative_to(matched_root).as_posix()
+                    if rel and is_sensitive_relative_path(rel):
+                        return ApprovalDecision(
+                            False, f"Atlas blocks reading sensitive file `{rel}`."
+                        )
                     continue
-            if matched_root is not None:
-                rel = read_target.relative_to(matched_root).as_posix()
+                rel = read_target.as_posix().lstrip("/")
+                if rel.startswith(("private/tmp/", "private/var/")):
+                    rel = rel[len("private/") :]
                 if rel and is_sensitive_relative_path(rel):
                     return ApprovalDecision(False, f"Atlas blocks reading sensitive file `{rel}`.")
-                return ApprovalDecision(True)
-            rel = read_target.as_posix().lstrip("/")
-            if rel.startswith(("private/tmp/", "private/var/")):
-                rel = rel[len("private/") :]
-            if rel and is_sensitive_relative_path(rel):
-                return ApprovalDecision(False, f"Atlas blocks reading sensitive file `{rel}`.")
-            confirm_read = getattr(toolkit, "confirm_read", None)
-            title = f"{who} wants to read a file outside the workspace"
-            if callable(confirm_read):
-                allowed = bool(await confirm_read(title, str(read_target)))
-            else:
-                allowed = bool(
-                    await toolkit.confirm_action("read_file", title, str(read_target))
+                target_str = str(read_target)
+                if target_str not in outside_targets:
+                    outside_targets.append(target_str)
+            if outside_targets:
+                noun = "a file" if len(outside_targets) == 1 else "files"
+                title = f"{who} wants to read {noun} outside the workspace"
+                detail = ", ".join(outside_targets)
+                if await _ask_read(title, detail):
+                    return ApprovalDecision(True)
+                return ApprovalDecision(
+                    False, f"The user declined reading `{detail}` outside the workspace."
                 )
-            if allowed:
-                return ApprovalDecision(True)
-            return ApprovalDecision(
-                False, f"The user declined reading `{raw}` outside the workspace."
-            )
+            return ApprovalDecision(True)
         if tool in HARNESS_EDIT_TOOLS:
             return await _approve_harness_edit(toolkit, who, tool, data)
         if tool == "Bash":

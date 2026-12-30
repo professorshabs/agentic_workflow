@@ -79,14 +79,9 @@ from atlas.trust import TrustStore
 from atlas.verify import credential_free_env, verify_app
 from atlas.workspace_checkpoints import (
     WorkspaceCheckpointStore,
-    advance_session_worktree_base,
-    apply_session_worktree,
-    create_session_worktree,
-    diff_session_worktree,
     load_session_worktree,
     prune_old_shadow_repos,
     prune_old_worktrees,
-    remove_session_worktree,
 )
 
 from .background import (
@@ -194,6 +189,7 @@ from .ui_helpers import (
 )
 from .ui_port import SessionTerminalUI, TerminalUI
 from .usage import QuotaWindow, fetch_agy_usage, high_usage_warning, parse_rate_limit_error
+from .workspace_state import SessionWorkspaceManager
 
 
 def supervisors_banner_label(
@@ -239,17 +235,12 @@ class AtlasInteractiveSession:
         ui: TerminalUI | None = None,
     ) -> None:
         self.ui: TerminalUI = ui if ui is not None else SessionTerminalUI(self)
-        self._real_workspace = workspace.resolve()
-        self.workspace = self._real_workspace
-        self._worktree_dir: Path | None = None
-        self._worktree_base_commit: str | None = None
         self.router = router
         self.store = store
-        self.meta = meta
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
+        self.ws = SessionWorkspaceManager(
+            real_workspace=workspace,
+            store=store,
+            meta=meta,
         )
         self.brand = brand
         self.renderer = renderer
@@ -449,7 +440,6 @@ class AtlasInteractiveSession:
                         f"Worktree skipped ({exc}); using {self.workspace}", style="yellow"
                     )
         # A `/plan` sandbox build (docs/PLAN_SANDBOX_DESIGN.md), reattached on resume.
-        self._sandbox: PlanSandbox | None = None
         if self._worktree_dir is None:
             waiting = PlanSandbox.load(self.store.session_dir(self.meta.session_id))
             if waiting is not None and waiting.real == self._real_workspace:
@@ -482,10 +472,10 @@ class AtlasInteractiveSession:
 
     def _worktree_owner_id(self) -> str:
         """Session ID whose `<id>/worktree` directory and base ref back the active worktree."""
-        return self.meta.worktree_owner_session_id or self.meta.session_id
+        return self.ws.worktree_owner_id()
 
     def _worktree_target_dir(self) -> Path:
-        return self.store.session_dir(self._worktree_owner_id()) / "worktree"
+        return self.ws.worktree_target_dir()
 
     def _attach_worktree(
         self,
@@ -495,161 +485,98 @@ class AtlasInteractiveSession:
         owner_session_id: str | None = None,
     ) -> Path:
         """Bind session state, checkpoints, and persisted metadata to an active worktree."""
-        self._worktree_dir = wt_path
-        self._worktree_base_commit = base_commit
-        self.workspace = wt_path
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
+        return self.ws.attach_worktree(
+            wt_path,
+            base_commit,
+            owner_session_id=owner_session_id,
         )
-        effective_owner = (
-            owner_session_id
-            if owner_session_id and owner_session_id != self.meta.session_id
-            else None
-        )
-        if (
-            not self.meta.worktree_active
-            or self.meta.worktree_base_commit != base_commit
-            or self.meta.worktree_owner_session_id != effective_owner
-        ):
-            self.meta.worktree_active = True
-            self.meta.worktree_base_commit = base_commit
-            self.meta.worktree_owner_session_id = effective_owner
-            self.store.save_metadata(self.meta)
-        return wt_path
 
     def _resolve_worktree_transfer_target(self) -> str | None:
         """Follow `worktree_transferred_to` hops (cycle-guarded, max 64) to the final owner."""
-        target = self.meta.worktree_transferred_to
-        if not target:
-            return None
-        visited = {self.meta.session_id}
-        for _ in range(64):
-            if target in visited:
-                break
-            visited.add(target)
-            try:
-                next_meta, _ = self.store.load_session(target)
-            except Exception:
-                break
-            nxt = next_meta.worktree_transferred_to
-            if not nxt or nxt in visited:
-                break
-            target = nxt
-        return target
+        return self.ws.resolve_worktree_transfer_target()
 
     def enable_worktree(self) -> Path:
         """Create (or reattach) and switch the session into an isolated git worktree."""
-        if self._worktree_dir is not None and self._worktree_dir.is_dir():
-            return self._worktree_dir
-        wt_owner_id = self._worktree_owner_id()
-        wt_target = self._worktree_target_dir()
-        if self.meta.worktree_transferred_to:
-            if wt_target.exists():
-                target_id = self._resolve_worktree_transfer_target() or (
-                    self.meta.worktree_transferred_to
-                )
-                raise RuntimeError(
-                    f"This session's worktree was transferred to session "
-                    f"{target_id} via /clear; resume that session instead."
-                )
-            self.meta.worktree_transferred_to = None
-            self.meta.worktree_owner_session_id = None
-            self.store.save_metadata(self.meta)
-            wt_owner_id = self._worktree_owner_id()
-            wt_target = self._worktree_target_dir()
-        existing = load_session_worktree(
-            self._real_workspace,
-            wt_target,
-            session_id=wt_owner_id,
-            expected_base_commit=self.meta.worktree_base_commit,
-        )
-        if (
-            existing.status == "attached"
-            and existing.worktree_dir is not None
-            and existing.base_commit is not None
-        ):
-            return self._attach_worktree(
-                existing.worktree_dir,
-                existing.base_commit,
-                owner_session_id=self.meta.worktree_owner_session_id,
-            )
-        if existing.status in ("wrong_repo", "broken"):
-            raise RuntimeError(
-                existing.reason or f"Existing worktree at {wt_target} cannot be attached"
-            )
-        wt_path, base_commit = create_session_worktree(
-            self._real_workspace,
-            wt_target,
-            session_id=wt_owner_id,
-        )
-        return self._attach_worktree(
-            wt_path,
-            base_commit,
-            owner_session_id=self.meta.worktree_owner_session_id,
-        )
+        return self.ws.enable_worktree()
 
     def worktree_diff(self) -> str:
         """Return unified diff of changes inside the active worktree against its base."""
-        if self._worktree_dir is None or not self._worktree_base_commit:
-            return ""
-        return diff_session_worktree(self._worktree_dir, self._worktree_base_commit)
+        return self.ws.worktree_diff()
 
     def apply_worktree(self) -> tuple[bool, str]:
         """Apply uncommitted changes from the session worktree back to `_real_workspace`."""
-        if self._worktree_dir is None or not self._worktree_base_commit:
-            return False, "No active worktree."
-        ok, msg = apply_session_worktree(
-            self._real_workspace,
-            self._worktree_dir,
-            self._worktree_base_commit,
-        )
-        if ok:
-            new_base = advance_session_worktree_base(
-                self._worktree_dir,
-                self._worktree_owner_id(),
-                parent_commit=self._worktree_base_commit,
-            )
-            if new_base:
-                self._worktree_base_commit = new_base
-                self.meta.worktree_base_commit = new_base
-                self.store.save_metadata(self.meta)
-        return ok, msg
+        return self.ws.apply_worktree()
 
     def disable_worktree(self, *, remove: bool = True) -> None:
         """Switch session back to `_real_workspace` and optionally remove the worktree."""
-        wt = self._worktree_dir
-        owner_id = self._worktree_owner_id()
-        self._worktree_dir = None
-        self._worktree_base_commit = None
-        self.workspace = self._real_workspace
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
-        clear_owner = not (wt is None and self.meta.worktree_transferred_to)
-        if (
-            self.meta.worktree_active
-            or self.meta.worktree_base_commit is not None
-            or (clear_owner and self.meta.worktree_owner_session_id is not None)
-        ):
-            self.meta.worktree_active = False
-            self.meta.worktree_base_commit = None
-            if clear_owner:
-                self.meta.worktree_owner_session_id = None
-            self.store.save_metadata(self.meta)
-        if remove and wt is not None:
-            remove_session_worktree(self._real_workspace, wt, session_id=owner_id)
+        self.ws.disable_worktree(remove=remove)
 
     def folder_trusted(self) -> bool:
-        return self.trust.is_trusted(self._real_workspace)
+        return self.ws.is_trusted(self.trust)
+
+    @property
+    def meta(self) -> SessionMetadata:
+        return self.ws.meta
+
+    @meta.setter
+    def meta(self, value: SessionMetadata) -> None:
+        prev_id = self.ws.meta.session_id
+        self.ws.rebind_session(value)
+        if value.session_id != prev_id:
+            self.ws.rebuild_checkpoints()
+
+    @property
+    def _real_workspace(self) -> Path:
+        return self.ws.real_workspace
+
+    @_real_workspace.setter
+    def _real_workspace(self, value: Path) -> None:
+        self.ws.real_workspace = value
+
+    @property
+    def workspace(self) -> Path:
+        return self.ws.workspace
+
+    @workspace.setter
+    def workspace(self, value: Path) -> None:
+        self.ws.workspace = value
+
+    @property
+    def checkpoints(self) -> WorkspaceCheckpointStore:
+        return self.ws.checkpoints
+
+    @checkpoints.setter
+    def checkpoints(self, value: WorkspaceCheckpointStore) -> None:
+        self.ws.checkpoints = value
+
+    @property
+    def _worktree_dir(self) -> Path | None:
+        return self.ws.worktree_dir
+
+    @_worktree_dir.setter
+    def _worktree_dir(self, value: Path | None) -> None:
+        self.ws.worktree_dir = value
+
+    @property
+    def _worktree_base_commit(self) -> str | None:
+        return self.ws.worktree_base_commit
+
+    @_worktree_base_commit.setter
+    def _worktree_base_commit(self, value: str | None) -> None:
+        self.ws.worktree_base_commit = value
+
+    @property
+    def _sandbox(self) -> PlanSandbox | None:
+        return self.ws.sandbox
+
+    @_sandbox.setter
+    def _sandbox(self, value: PlanSandbox | None) -> None:
+        self.ws.sandbox = value
 
     @property
     def real_workspace(self) -> Path:
         """Original folder Atlas was started in (even inside a worktree or sandbox)."""
-        return self._real_workspace
+        return self.ws.real_workspace
 
     @property
     def sandbox(self) -> PlanSandbox | None:
@@ -944,32 +871,13 @@ class AtlasInteractiveSession:
         return self.meta.permissions
 
     def _use_sandbox(self, sandbox: PlanSandbox) -> None:
-        self._sandbox = sandbox
-        self.workspace = sandbox.root
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
+        self.ws.use_sandbox(sandbox)
 
     def enter_plan_sandbox(self, check: str | None) -> PlanSandbox:
-        sandbox = PlanSandbox.create(
-            self.store.session_dir(self.meta.session_id), self._real_workspace, check
-        )
-        self._use_sandbox(sandbox)
-        return sandbox
+        return self.ws.enter_plan_sandbox(check)
 
     def leave_plan_sandbox(self, *, discard: bool) -> None:
-        sandbox = self._sandbox
-        self._sandbox = None
-        self.workspace = self._real_workspace
-        self.checkpoints = WorkspaceCheckpointStore(
-            workspace=self.workspace,
-            session_id=self.meta.session_id,
-            session_dir=self.store.session_dir(self.meta.session_id),
-        )
-        if discard and sandbox is not None:
-            sandbox.discard()
+        self.ws.leave_plan_sandbox(discard=discard)
 
     def _check_minutes(self) -> float:
         return self.router.chat_settings().plan_check_minutes
@@ -1633,8 +1541,7 @@ class AtlasInteractiveSession:
     def _active_supervisors(self) -> list[str]:
         if self.meta.supervisors is not None:
             return list(self.meta.supervisors)
-        chat_cfg = self.router.chat_config()
-        return list(chat_cfg.get("supervisors") or ["sonnet", "neon-medium"])
+        return list(self.router.chat_settings().supervisors)
 
     async def _harness_model_options(self, *, collapse_effort: bool = True) -> list[PickerOption]:
         specs = await discover_available_harness_models()
@@ -2259,8 +2166,7 @@ class AtlasInteractiveSession:
             review_note,
         )
 
-        chat_cfg = self.router.chat_config() or {}
-        model = str(chat_cfg.get("review_model") or "haiku")
+        model = self.router.chat_settings().review_model
         rest = list(args)
         if rest and resolve_harness_model(rest[0]) is not None:
             model = rest.pop(0)
@@ -2784,11 +2690,7 @@ class AtlasInteractiveSession:
                     owner_session_id=carried_owner,
                 )
             else:
-                self.checkpoints = WorkspaceCheckpointStore(
-                    workspace=self.workspace,
-                    session_id=self.meta.session_id,
-                    session_dir=self.store.session_dir(self.meta.session_id),
-                )
+                self.ws.rebuild_checkpoints()
             self.renderer.render_notice(f"Started new session {self.meta.session_id}", style="cyan")
             self.renderer.render_resume_hint(self.meta.session_id)
             return "continue"
@@ -2965,8 +2867,7 @@ class AtlasInteractiveSession:
                 return "continue"
             from .handoff import run_scratch_handoff
 
-            chat_cfg = self.router.chat_config()
-            default_handoff = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
+            default_handoff = list(self.router.chat_settings().handoff)
             res = await run_scratch_handoff(
                 prompt_text=task,
                 workspace=self.workspace,
@@ -3337,10 +3238,7 @@ class AtlasInteractiveSession:
 
     def _workspace_is_empty(self) -> bool:
         """No visible files or folders (dot entries such as `.git` or `.atlas` don't count)."""
-        try:
-            return not any(not e.name.startswith(".") for e in self.workspace.iterdir())
-        except OSError:
-            return False
+        return self.ws.is_empty()
 
     async def handle_chat_turn(
         self, user_text: str, *, knowledge_query: str | None = None
@@ -3364,6 +3262,7 @@ class AtlasInteractiveSession:
                 return
 
         chat_cfg = self.router.chat_config()
+        chat_settings = self.router.chat_settings()
         pending_knowledge = self._take_pending_knowledge_context()
         with contextlib.suppress(Exception):
             await asyncio.to_thread(self._capture_checkpoint)
@@ -3387,7 +3286,7 @@ class AtlasInteractiveSession:
         drv = self.meta.driver
         sups = self._active_supervisors()
         sup_label = format_supervisors_label(sups)
-        handoff_default = list(chat_cfg.get("handoff") or ["sonnet", "neon-medium"])
+        handoff_default = list(chat_settings.handoff)
         streamed_chunks: list[str] = []
         self.renderer.begin_turn()
         use_stream_live = (
@@ -3552,10 +3451,10 @@ class AtlasInteractiveSession:
                 candidate=self.bootstrap_result.candidate,
                 router=self.router,
                 supervisors=sups,
-                consolidator_mode=str(chat_cfg.get("consolidator") or "always_neon"),
-                guidance_max_tokens=int(chat_cfg.get("guidance_max_tokens") or 2000),
+                consolidator_mode=chat_settings.consolidator,
+                guidance_max_tokens=chat_settings.guidance_max_tokens,
                 handoff_order=handoff_default,
-                openrouter_fallback=str(chat_cfg.get("openrouter_fallback") or "ask"),
+                openrouter_fallback=chat_settings.openrouter_fallback,
                 secrets=self.secret_registry,
             )
             self._working.start("Working...")
@@ -3927,6 +3826,7 @@ async def _prepare_session(
     resolved_cfg = resolve_chat_config(config_path)
     router = ModelRouter(resolved_cfg)
     chat_cfg = router.chat_config()
+    chat_settings = router.chat_settings()
     if driver_override is not None:
         driver_override = driver_override.strip()
         if driver_override.lower() == "gemma":
@@ -3934,7 +3834,7 @@ async def _prepare_session(
         problem = await _model_name_problem(driver_override)
         if problem is not None:
             raise ValueError(f"--model: {problem}")
-    config_driver = str(chat_cfg.get("driver") or "gemma").strip()
+    config_driver = chat_settings.driver
     if config_driver.lower() == "gemma":
         config_driver = "gemma"
 
@@ -3974,7 +3874,7 @@ async def _prepare_session(
         meta = store.create_session(
             cwd=workspace,
             driver=driver_override or config_driver,
-            permissions=str(chat_cfg.get("permissions") or "ask"),
+            permissions=chat_settings.permissions,
             config_path=str(router.path),
         )
 

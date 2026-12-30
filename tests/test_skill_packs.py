@@ -427,3 +427,65 @@ def test_review_regression_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
     with pytest.raises(ValueError, match="symlink"):
         remove_skill_pack("sym-pack")
     assert ext.is_dir()
+
+
+def test_export_skill_pack_skips_sensitive_files_and_suggests_private_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    src = tmp_path / "src_skills"
+    skill = src / "my-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: my-skill\n---\n# Skill\n", encoding="utf-8")
+    (skill / "notes.md").write_text("safe notes\n", encoding="utf-8")
+    (skill / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (skill / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (skill / "prod.pem").write_text("PEM KEY\n", encoding="utf-8")
+    sec_dir = skill / "secrets"
+    sec_dir.mkdir()
+    (sec_dir / "token.json").write_text('{"tok":"x"}\n', encoding="utf-8")
+    nested_sec = skill / "sub" / "secrets"
+    nested_sec.mkdir(parents=True)
+    (nested_sec / "k.json").write_text('{"k":"y"}\n', encoding="utf-8")
+    (skill / "alias.txt").symlink_to(skill / ".env")
+    (skill / "alias_dir").symlink_to(sec_dir)
+
+    out = tmp_path / "exported"
+    summary = export_skill_pack(src, out, name="safe-skills", version="0.1.0")
+    exp_dir = out / "skills" / "my-skill"
+    assert (exp_dir / "SKILL.md").is_file()
+    assert (exp_dir / "notes.md").is_file()
+    assert not (exp_dir / ".env").exists()
+    assert not (exp_dir / "id_rsa").exists()
+    assert not (exp_dir / "prod.pem").exists()
+    assert not (exp_dir / "secrets").exists()
+    assert not (exp_dir / "sub" / "secrets").exists()
+    assert not (exp_dir / "alias.txt").exists()
+    assert not (exp_dir / "alias_dir").exists()
+
+    skipped = summary["skipped_sensitive"]
+    for expected in (
+        "my-skill/.env",
+        "my-skill/id_rsa",
+        "my-skill/prod.pem",
+        "my-skill/secrets",
+        "my-skill/sub/secrets",
+        "my-skill/alias.txt",
+        "my-skill/alias_dir",
+    ):
+        assert expected in skipped, f"missing {expected} in {skipped}"
+    assert "--private" in summary["publish_hint"]
+    assert "--public" not in summary["publish_hint"]
+
+    # CLI prints excluded sensitive file notice
+    out_cli = tmp_path / "exported_cli"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["atlas", "skills", "export", str(src), "--out", str(out_cli), "--name", "safe-skills"],
+    )
+    cli_main()
+    stdout = capsys.readouterr().out
+    assert "skipped sensitive" in stdout.lower()
+    assert "--private" in stdout

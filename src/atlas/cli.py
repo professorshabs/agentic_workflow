@@ -1003,6 +1003,12 @@ def main() -> None:
                     f"Exported {len(summary['exported'])} skill(s) to {summary['out_dir']} "
                     f"(skipped external: {len(summary['skipped_external'])})."
                 )
+                skipped_sensitive = summary.get("skipped_sensitive") or []
+                if skipped_sensitive:
+                    print(
+                        f"Skipped sensitive path(s) ({len(skipped_sensitive)}): "
+                        + ", ".join(skipped_sensitive)
+                    )
                 print(f"Publish with:\n  {summary['publish_hint']}")
         elif args.cmd == "update":
             manifest = _cli_attr("update_atlas")(

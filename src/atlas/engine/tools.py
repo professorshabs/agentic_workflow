@@ -125,6 +125,9 @@ _KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "command": ("cmd", "CommandLine", "shell_command"),
     "query": ("q", "search_query", "pattern"),
 }
+PATH_ARG_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(("file_path", "path", *_KEY_ALIASES["path"], *_PATH_KEYS))
+)
 _TRUE = {"true", "1", "yes", "y", "on"}
 _FALSE = {"false", "0", "no", "n", "off", "none", "null"}
 
@@ -503,6 +506,7 @@ TERMINAL_RESOURCE = "terminal:default"
 
 __all__ = [
     "MAX_LOCAL_TOOLS",
+    "PATH_ARG_KEYS",
     "TERMINAL_RESOURCE",
     "ResourceLockManager",
     "ToolAnnotations",

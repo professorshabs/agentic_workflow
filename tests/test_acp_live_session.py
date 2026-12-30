@@ -1050,3 +1050,130 @@ async def test_session_teardown_steer_and_rate_limit_recording(
     assert "agy:rate_limit" in sess._rate_limits
     assert sess._rate_limits["agy:rate_limit"].pct == 100.0
     assert "20m" in sess._rate_limits["agy:rate_limit"].resets_at
+
+
+async def test_read_approver_checks_all_aliases_multi_file_and_missing_path(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "README.md").write_text("hi\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "notes.txt"
+    outside_file.write_text("notes\n", encoding="utf-8")
+
+    # 1. AbsolutePath alias pointing to .env -> hard-denied (no prompt)
+    target = _FakeApprovalTarget(ws)
+    target.allow_outside_reads = False
+    approver = make_harness_approver(target, who="agy")
+    dec_abs_env = await approver(
+        ApprovalRequest(tool_name="Read", input={"AbsolutePath": str(ws / ".env")})
+    )
+    assert dec_abs_env.allow is False
+    assert target.reads_asked == []
+
+    # 2. AbsolutePath alias pointing outside workspace -> prompts
+    dec_abs_out = await approver(
+        ApprovalRequest(tool_name="Read", input={"AbsolutePath": str(outside_file)})
+    )
+    assert dec_abs_out.allow is False
+    assert len(target.reads_asked) == 1
+    target.reads_asked.clear()
+
+    # 3. Multi-file Read with .env as second file -> hard-denied
+    dec_multi_env = await approver(
+        ApprovalRequest(
+            tool_name="Read",
+            input={
+                "file_path": str(ws / "README.md"),
+                "paths": [str(ws / "README.md"), str(ws / ".env")],
+            },
+        )
+    )
+    assert dec_multi_env.allow is False
+    assert target.reads_asked == []
+
+    # 4. ACP permission_request_for_approval preserves all locations -> second .env denied
+    tool, data = permission_request_for_approval(
+        {
+            "toolCall": {
+                "kind": "read",
+                "title": "read_file",
+                "rawInput": {},
+                "locations": [
+                    {"path": str(ws / "README.md")},
+                    {"path": str(ws / ".env")},
+                ],
+            }
+        }
+    )
+    assert tool == "Read"
+    dec_acp_loc = await approver(ApprovalRequest(tool_name=tool, input=data))
+    assert dec_acp_loc.allow is False
+    assert target.reads_asked == []
+
+    # 5. Multi-file with outside file -> prompts naming outside file
+    dec_multi_out = await approver(
+        ApprovalRequest(
+            tool_name="Read",
+            input={"paths": [str(ws / "README.md"), str(outside_file)]},
+        )
+    )
+    assert dec_multi_out.allow is False
+    assert len(target.reads_asked) == 1
+    assert str(outside_file.resolve()) in target.reads_asked[0][1]
+    target.reads_asked.clear()
+
+    # 6. Multi-file with outside file AND .env -> hard-denied immediately without prompting
+    dec_multi_mixed = await approver(
+        ApprovalRequest(
+            tool_name="Read",
+            input={"paths": [str(outside_file), str(ws / ".env")]},
+        )
+    )
+    assert dec_multi_mixed.allow is False
+    assert target.reads_asked == []
+
+    # 7. rawInput.locations cannot shadow toolCall.locations
+    tool_shadow, data_shadow = permission_request_for_approval(
+        {
+            "toolCall": {
+                "kind": "read",
+                "title": "read_file",
+                "rawInput": {"path": str(ws / "README.md"), "locations": []},
+                "locations": [{"path": str(ws / ".env")}],
+            }
+        }
+    )
+    dec_shadow = await approver(ApprovalRequest(tool_name=tool_shadow, input=data_shadow))
+    assert dec_shadow.allow is False
+    assert target.reads_asked == []
+
+    # 8. Case-insensitive FILE://, file://~ home, percent-encoded %2eenv, nested list, and NUL byte
+    for evil in (
+        {"uri": "FILE:///etc/shadow"},
+        {"file_path": "FILE:///etc/shadow"},
+        {"uri": "file://~/.ssh/id_rsa"},
+        {"uri": f"file://{(ws / '.env').as_posix().replace('.env', '%2eenv')}"},
+        {"file_path": str(ws / "README.md"), "paths": [[str(ws / "README.md"), str(ws / ".env")]]},
+        {"uri": f"file://{(ws / 'a').as_posix()}%00b"},
+    ):
+        dec_evil = await approver(ApprovalRequest(tool_name="Read", input=evil))
+        assert dec_evil.allow is False, f"Should have denied {evil}"
+        assert target.reads_asked == [], f"Should not have prompted for {evil}"
+
+    # 9. Empty dict or unrecognized keys -> NEVER silently allowed; prompts user
+    for payload in ({}, {"unknown_key": "x"}):
+        target.allow_outside_reads = False
+        target.reads_asked.clear()
+        denied = await approver(ApprovalRequest(tool_name="Read", input=payload))
+        assert denied.allow is False
+        assert len(target.reads_asked) == 1
+
+        target.allow_outside_reads = True
+        target.reads_asked.clear()
+        allowed = await approver(ApprovalRequest(tool_name="Read", input=payload))
+        assert allowed.allow is True
+        assert len(target.reads_asked) == 1

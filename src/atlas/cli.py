@@ -49,6 +49,14 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "update_atlas": ("atlas.installer", "update_atlas"),
     "uninstall_atlas": ("atlas.installer", "uninstall_atlas"),
     "default_atlas_home": ("atlas.installer", "default_atlas_home"),
+    "install_skill_pack": ("atlas.skill_packs", "install_skill_pack"),
+    "update_skill_pack": ("atlas.skill_packs", "update_skill_pack"),
+    "remove_skill_pack": ("atlas.skill_packs", "remove_skill_pack"),
+    "sync_skill_packs": ("atlas.skill_packs", "sync_skill_packs"),
+    "export_skill_pack": ("atlas.skill_packs", "export_skill_pack"),
+    "read_packs_manifest": ("atlas.skill_packs", "read_packs_manifest"),
+    "discover_skills": ("atlas.skills", "discover_skills"),
+    "check_skill_requires": ("atlas.skills", "check_skill_requires"),
 }
 
 
@@ -325,6 +333,44 @@ def main() -> None:
 
     sub.add_parser(
         "stop-local", help="stop or unload any local model server started by Atlas"
+    )
+
+    skills_parser = sub.add_parser(
+        "skills", help="install, sync, update, list, remove, or export portable skill packs"
+    )
+    skills_sub = skills_parser.add_subparsers(dest="skills_cmd", required=True)
+    sk_inst = skills_sub.add_parser("install", help="install a skill pack from git or local path")
+    sk_inst.add_argument("source", help="owner/repo[@ref], git URL, or local directory")
+    sk_inst.add_argument("--ref", default=None, help="git tag, branch, or commit SHA")
+    sk_inst.add_argument("--name", default=None, help="local pack name override")
+
+    sk_sync = skills_sub.add_parser("sync", help="sync pinned packs listed in skills.packs")
+    sk_sync.add_argument("--config", type=Path, default=None)
+
+    sk_list = skills_sub.add_parser("list", help="list installed packs and discovered skills")
+    sk_list.add_argument("--config", type=Path, default=None)
+    sk_list.add_argument("--json", action="store_true")
+
+    sk_upd = skills_sub.add_parser("update", help="update an installed pack to a pinned ref")
+    sk_upd.add_argument("name", help="installed pack name")
+    sk_upd_grp = sk_upd.add_mutually_exclusive_group()
+    sk_upd_grp.add_argument("--ref", default=None, help="target git tag, branch, or commit SHA")
+    sk_upd_grp.add_argument(
+        "--latest", action="store_true", help="update to the remote default branch"
+    )
+
+    sk_rm = skills_sub.add_parser("remove", help="remove an installed skill pack")
+    sk_rm.add_argument("name", help="installed pack name")
+
+    sk_exp = skills_sub.add_parser("export", help="export a skills folder as a plugin repo")
+    sk_exp.add_argument("src_dir", type=Path, help="source skills folder (left untouched)")
+    sk_exp.add_argument("--out", dest="out_dir", type=Path, required=True, help="output directory")
+    sk_exp.add_argument("--name", default="atlas-skills", help="plugin/package name")
+    sk_exp.add_argument("--version", default="0.1.0", help="plugin version string")
+    sk_exp.add_argument(
+        "--include-external",
+        action="store_true",
+        help="also bundle symlinks pointing into external plugin folders",
     )
 
     qdrant_parser = sub.add_parser(
@@ -706,6 +752,13 @@ def main() -> None:
                 if skills_info.get("configured"):
                     resolved = ", ".join(skills_info.get("resolved") or []) or "(none)"
                     print(f"Skills allowlist resolved: {resolved}")
+                    for ps in skills_info.get("packs_status") or []:
+                        if ps.get("status") != "synced":
+                            print(
+                                f"  WARNING skill pack '{ps.get('name')}': {ps.get('status')}"
+                            )
+                    for sk, miss in (skills_info.get("missing_requires") or {}).items():
+                        print(f"  WARNING skill '{sk}' missing: {', '.join(miss)}")
                 term = report.get("terminal") or {}
                 if term:
                     term_name = term.get("term_program") or term.get("term") or "unknown"
@@ -870,6 +923,87 @@ def main() -> None:
                     preview_report.suggested_slug, existing_chat_skills=chat_skills
                 )
             )
+        elif args.cmd == "skills":
+            if args.skills_cmd == "install":
+                rec = _cli_attr("install_skill_pack")(
+                    args.source, ref=args.ref, name=args.name
+                )
+                print(
+                    f"Installed skill pack '{rec['name']}' "
+                    f"(version={rec.get('version') or 'n/a'}, skills={len(rec['skills'])})"
+                )
+            elif args.skills_cmd == "sync":
+                cfg_path = _cli_attr("resolve_chat_config")(args.config)
+                router = _cli_attr("ModelRouter")(cfg_path)
+                packs_cfg = list(router.skills_config().get("packs") or [])
+                if not packs_cfg:
+                    print("No skills.packs configured.")
+                else:
+                    for row in _cli_attr("sync_skill_packs")(packs_cfg):
+                        print(f"[{row['status']}] {row['name']} (ref={row.get('ref') or 'HEAD'})")
+            elif args.skills_cmd == "list":
+                cfg_path = _cli_attr("resolve_chat_config")(args.config)
+                router = _cli_attr("ModelRouter")(cfg_path)
+                scfg = router.skills_config()
+                packs = _cli_attr("read_packs_manifest")()
+                sources = list(scfg.get("sources") or ["~/.atlas/skills"])
+                allow = list(scfg["allowlist"]) if "allowlist" in scfg else None
+                discovered = _cli_attr("discover_skills")(sources, allowlist=allow)
+                missing_req = _cli_attr("check_skill_requires")(discovered)
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "packs": packs,
+                                "skills": sorted(discovered.keys()),
+                                "missing_requires": missing_req,
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    if not packs:
+                        print("No managed skill packs installed.")
+                    for pname, prec in sorted(packs.items()):
+                        count = len(prec.get("skills", []))
+                        print(
+                            f"- {pname}: ref={prec.get('ref') or 'HEAD'} "
+                            f"ver={prec.get('version') or 'n/a'} skills={count}"
+                        )
+                    if discovered:
+                        names_str = ", ".join(sorted(discovered))
+                        print(f"Discovered skills ({len(discovered)}): {names_str}")
+                    for sk, miss in sorted(missing_req.items()):
+                        print(f"  missing for '{sk}': {', '.join(miss)}")
+            elif args.skills_cmd == "update":
+                rec = _cli_attr("update_skill_pack")(
+                    args.name, ref=args.ref, latest=args.latest
+                )
+                sha = (rec.get("commit") or "")[:8]
+                print(
+                    f"Updated skill pack '{rec['name']}' "
+                    f"(version={rec.get('version') or 'n/a'}, commit={sha})"
+                )
+            elif args.skills_cmd == "remove":
+                removed_ok = _cli_attr("remove_skill_pack")(args.name)
+                print(
+                    f"Removed skill pack '{args.name}'."
+                    if removed_ok
+                    else f"Skill pack '{args.name}' is not installed."
+                )
+            elif args.skills_cmd == "export":
+                summary = _cli_attr("export_skill_pack")(
+                    args.src_dir,
+                    args.out_dir,
+                    name=args.name,
+                    version=args.version,
+                    include_external=args.include_external,
+                )
+                print(
+                    f"Exported {len(summary['exported'])} skill(s) to {summary['out_dir']} "
+                    f"(skipped external: {len(summary['skipped_external'])})."
+                )
+                print(f"Publish with:\n  {summary['publish_hint']}")
         elif args.cmd == "update":
             manifest = _cli_attr("update_atlas")(
                 version=args.version, channel=args.channel, repo=args.repo

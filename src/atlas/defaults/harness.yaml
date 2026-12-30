@@ -73,6 +73,7 @@ skills:
   sources:
     - ~/.atlas/skills
     - .agents/skills
+  packs: []
   discovery_mode: progressive
   allowlist: []
   by_role: {}

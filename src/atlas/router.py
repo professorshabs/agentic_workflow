@@ -437,6 +437,24 @@ class ModelRouter:
                             f"skills.by_role['{role}'] references non-allowlisted skill(s): "
                             f"{disallowed}"
                         )
+            packs = skills.get("packs")
+            if packs is not None:
+                if not isinstance(packs, list):
+                    raise ValueError("skills.packs must be a list of pack mappings")
+                for idx, entry in enumerate(packs):
+                    if not isinstance(entry, dict):
+                        raise ValueError(f"skills.packs[{idx}] must be a mapping")
+                    pname = entry.get("name")
+                    psrc = entry.get("source") or entry.get("repo")
+                    pref = entry.get("ref")
+                    if not isinstance(pname, str) or not pname.strip():
+                        raise ValueError(f"skills.packs[{idx}].name must be a non-empty string")
+                    if not isinstance(psrc, str) or not psrc.strip():
+                        raise ValueError(
+                            f"skills.packs[{idx}] must define a non-empty 'source' or 'repo'"
+                        )
+                    if pref is not None and (not isinstance(pref, str) or not pref.strip()):
+                        raise ValueError(f"skills.packs[{idx}].ref must be a non-empty string")
 
         chat_cfg = self.cfg.get("chat")
         if chat_cfg is not None:

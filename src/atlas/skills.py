@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import json
 import logging
 import math
 import os
@@ -10,12 +12,13 @@ import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
 from atlas.schemas import StrictModel
+from atlas.state_paths import skills_dir
 
 logger = logging.getLogger("atlas.skills")
 
@@ -29,6 +32,144 @@ class SkillMetadata(StrictModel):
     source_root: str
     version: str | None = None
     priority: str | None = None
+    pack: str | None = None
+    paths: list[str] = []
+    requires: list[str] = []
+    scripts: list[str] = []
+    references: list[str] = []
+
+
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+
+
+def _resolve_skill_source_dir(raw_src: str | Path) -> Path:
+    """Expand `~/.atlas/skills` via `state_paths.skills_dir()` so `ATLAS_HOME` overrides apply."""
+    text = str(raw_src).strip()
+    if text in ("~/.atlas/skills", "~/.atlas/skills/"):
+        sdir = skills_dir()
+        return sdir.resolve() if sdir.exists() else sdir
+    expanded = Path(raw_src).expanduser()
+    default_home_skills = Path.home() / ".atlas" / "skills"
+    if expanded == default_home_skills:
+        sdir = skills_dir()
+        return sdir.resolve() if sdir.exists() else sdir
+    return expanded.resolve()
+
+
+def _read_plugin_meta(folder: Path) -> tuple[str | None, str | None]:
+    """Read `(name, version)` from `.claude-plugin/plugin.json` or `plugin.json`."""
+    for candidate in (folder / ".claude-plugin" / "plugin.json", folder / "plugin.json"):
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            name = str(data["name"]).strip() if data.get("name") else None
+            version = str(data["version"]).strip() if data.get("version") else None
+            return name or None, version or None
+    return None, None
+
+
+def _list_skill_assets(skill_dir: Path, subdir: str, *, limit: int = 50) -> list[str]:
+    """List sorted regular non-symlink relative paths under `<skill_dir>/<subdir>`."""
+    root = skill_dir.resolve()
+    target = root / subdir
+    if not target.is_dir() or target.is_symlink():
+        return []
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not (cur / d).is_symlink())
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                real = fpath.resolve()
+                if real != root and root not in real.parents:
+                    continue
+                found.append(fpath.relative_to(root).as_posix())
+            except (ValueError, OSError):
+                continue
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def _parse_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if item is not None and str(item).strip()]
+    return []
+
+
+def _parse_requires(frontmatter: Mapping[str, Any], meta_dict: Mapping[str, Any]) -> list[str]:
+    raw = frontmatter.get("requires")
+    if raw is None:
+        raw = meta_dict.get("requires")
+    if isinstance(raw, dict):
+        out: list[str] = []
+        for key in ("bins", "env"):
+            for item in _parse_str_list(raw.get(key)):
+                if item not in out:
+                    out.append(item)
+        return out
+    return _parse_str_list(raw)
+
+
+def _register_skill_entry(
+    entry: Path,
+    *,
+    src_dir: Path,
+    allowed: set[str] | None,
+    discovered: dict[str, SkillMetadata],
+    pack: str | None = None,
+    default_version: str | None = None,
+) -> None:
+    if not entry.is_dir() or entry.name.startswith("."):
+        return
+    skill_md = entry / "SKILL.md"
+    if not skill_md.is_file():
+        return
+    frontmatter, _ = parse_skill_markdown(skill_md)
+    skill_name = str(frontmatter.get("name") or entry.name).strip()
+    if allowed is not None and skill_name not in allowed and entry.name not in allowed:
+        return
+    canonical_key = entry.name if allowed is None or entry.name in allowed else skill_name
+    if canonical_key in discovered:
+        return
+    raw_meta = frontmatter.get("metadata")
+    meta_dict: Mapping[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    version: str | None = default_version
+    priority: str | None = None
+    raw_ver = meta_dict.get("version") or meta_dict.get("mcpmarket-version")
+    if raw_ver is not None:
+        version = str(raw_ver)
+    if meta_dict.get("priority") is not None:
+        priority = str(meta_dict["priority"])
+    raw_paths = (
+        frontmatter.get("paths")
+        if frontmatter.get("paths") is not None
+        else frontmatter.get("globs")
+    )
+    if raw_paths is None:
+        raw_paths = meta_dict.get("paths")
+    discovered[canonical_key] = SkillMetadata(
+        name=skill_name,
+        description=str(frontmatter.get("description") or "").strip(),
+        path=str(skill_md),
+        source_root=str(src_dir),
+        version=version,
+        priority=priority,
+        pack=pack,
+        paths=_parse_str_list(raw_paths),
+        requires=_parse_requires(frontmatter, meta_dict),
+        scripts=_list_skill_assets(entry, "scripts"),
+        references=_list_skill_assets(entry, "references"),
+    )
 
 
 def parse_skill_markdown(skill_md: Path) -> tuple[dict[str, Any], str]:
@@ -60,46 +201,121 @@ def discover_skills(
     *,
     allowlist: list[str] | None = None,
 ) -> dict[str, SkillMetadata]:
-    """Scan `sources` for `<skill>/SKILL.md` in priority order, filtering by `allowlist`."""
+    """Scan `sources` for flat and plugin-layout `<skill>/SKILL.md`, filtering by `allowlist`."""
     allowed = set(allowlist) if allowlist is not None else None
     discovered: dict[str, SkillMetadata] = {}
 
     for raw_src in sources:
-        src_dir = Path(raw_src).expanduser().resolve()
+        src_dir = _resolve_skill_source_dir(raw_src)
         if not src_dir.is_dir():
             continue
-        for entry in sorted(src_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir() or entry.name.startswith("."):
+        entries = sorted(src_dir.iterdir(), key=lambda p: p.name)
+        # 1. Flat layout: <src>/<skill>/SKILL.md
+        for entry in entries:
+            _register_skill_entry(entry, src_dir=src_dir, allowed=allowed, discovered=discovered)
+        # 2. Single plugin root: <src>/skills/<skill>/SKILL.md
+        root_skills_dir = src_dir / "skills"
+        if root_skills_dir.is_dir() and not root_skills_dir.is_symlink():
+            p_name, p_ver = _read_plugin_meta(src_dir)
+            for entry in sorted(root_skills_dir.iterdir(), key=lambda p: p.name):
+                _register_skill_entry(
+                    entry,
+                    src_dir=src_dir,
+                    allowed=allowed,
+                    discovered=discovered,
+                    pack=p_name or src_dir.name,
+                    default_version=p_ver,
+                )
+        # 3. Installed pack layout: <src>/<pack>/skills/<skill>/SKILL.md
+        for entry in entries:
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name == "skills":
                 continue
-            skill_md = entry / "SKILL.md"
-            if not skill_md.is_file():
+            if (entry / "SKILL.md").is_file():
                 continue
-            frontmatter, _ = parse_skill_markdown(skill_md)
-            skill_name = str(frontmatter.get("name") or entry.name).strip()
-            if allowed is not None and skill_name not in allowed and entry.name not in allowed:
-                continue
-            canonical_key = entry.name if allowed is None or entry.name in allowed else skill_name
-            if canonical_key in discovered:
-                continue
-            meta_dict = frontmatter.get("metadata")
-            version: str | None = None
-            priority: str | None = None
-            if isinstance(meta_dict, dict):
-                raw_ver = meta_dict.get("version") or meta_dict.get("mcpmarket-version")
-                if raw_ver is not None:
-                    version = str(raw_ver)
-                if meta_dict.get("priority") is not None:
-                    priority = str(meta_dict["priority"])
-            discovered[canonical_key] = SkillMetadata(
-                name=skill_name,
-                description=str(frontmatter.get("description") or "").strip(),
-                path=str(skill_md),
-                source_root=str(src_dir),
-                version=version,
-                priority=priority,
-            )
+            pack_skills = entry / "skills"
+            if pack_skills.is_dir() and not pack_skills.is_symlink():
+                p_name, p_ver = _read_plugin_meta(entry)
+                for skill_entry in sorted(pack_skills.iterdir(), key=lambda p: p.name):
+                    _register_skill_entry(
+                        skill_entry,
+                        src_dir=src_dir,
+                        allowed=allowed,
+                        discovered=discovered,
+                        pack=p_name or entry.name,
+                        default_version=p_ver,
+                    )
 
     return discovered
+
+
+class PathTriggerMatcher:
+    """Match workspace/changed relative file paths against skill `paths:` glob triggers."""
+
+    def __init__(self, skills: Sequence[SkillMetadata]) -> None:
+        self._skills = [s for s in skills if s.paths]
+
+    @staticmethod
+    def _normalize_rel(raw: str) -> str:
+        s = raw.replace("\\", "/").strip()
+        while s.startswith("./"):
+            s = s[2:]
+        return s.lstrip("/")
+
+    @classmethod
+    def _matches_pattern(cls, rel_posix: str, pattern: str) -> bool:
+        pat = cls._normalize_rel(pattern)
+        if not pat:
+            return False
+        candidates = [pat]
+        if pat.startswith("**/"):
+            candidates.append(pat[3:])
+        if "/**/" in pat:
+            candidates.append(pat.replace("/**/", "/"))
+        for cand in candidates:
+            if fnmatch.fnmatch(rel_posix, cand):
+                return True
+            try:
+                if PurePosixPath(rel_posix).match(cand):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def match(self, file_paths: Sequence[str | Path]) -> list[SkillMetadata]:
+        normalized = [self._normalize_rel(str(p)) for p in file_paths if str(p).strip()]
+        normalized = [p for p in normalized if p]
+        if not normalized:
+            return []
+        matched: list[SkillMetadata] = []
+        for meta in self._skills:
+            if any(
+                self._matches_pattern(path, pat)
+                for path in normalized
+                for pat in meta.paths
+            ):
+                matched.append(meta)
+        return matched
+
+
+def check_skill_requires(skills: Mapping[str, SkillMetadata]) -> dict[str, list[str]]:
+    """Check binary / env-var prerequisites declared in `SkillMetadata.requires`."""
+    missing: dict[str, list[str]] = {}
+    for key, meta in skills.items():
+        if not meta.requires:
+            continue
+        absent: list[str] = []
+        for req in meta.requires:
+            item = req.strip()
+            if not item:
+                continue
+            if _ENV_NAME_RE.match(item):
+                if not os.environ.get(item):
+                    absent.append(item)
+            elif shutil.which(item) is None:
+                absent.append(item)
+        if absent:
+            missing[key] = absent
+    return missing
 
 
 def resolve_role_skills(
@@ -333,6 +549,14 @@ def _format_active_skill_section(
         lines.append(
             f'Read reference files with `read_file("skill:{folder_key}/references/...")`.'
         )
+    if meta.scripts:
+        shown = ", ".join(meta.scripts[:10])
+        more = f" (+{len(meta.scripts) - 10} more)" if len(meta.scripts) > 10 else ""
+        lines.append(f"Scripts: {shown}{more}")
+    if meta.references:
+        shown = ", ".join(meta.references[:10])
+        more = f" (+{len(meta.references) - 10} more)" if len(meta.references) > 10 else ""
+        lines.append(f"References: {shown}{more}")
     lines.extend(["", body, ""])
     return "\n".join(lines)
 

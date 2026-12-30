@@ -440,6 +440,8 @@ def test_export_skill_pack_skips_sensitive_files_and_suggests_private_repo(
     (skill / "SKILL.md").write_text("---\nname: my-skill\n---\n# Skill\n", encoding="utf-8")
     (skill / "notes.md").write_text("safe notes\n", encoding="utf-8")
     (skill / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (skill / ".git-credentials").write_text("https://tok\n", encoding="utf-8")
+    (skill / "secrets.yaml").write_text("api_key: x\n", encoding="utf-8")
     (skill / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
     (skill / "prod.pem").write_text("PEM KEY\n", encoding="utf-8")
     sec_dir = skill / "secrets"
@@ -457,6 +459,8 @@ def test_export_skill_pack_skips_sensitive_files_and_suggests_private_repo(
     assert (exp_dir / "SKILL.md").is_file()
     assert (exp_dir / "notes.md").is_file()
     assert not (exp_dir / ".env").exists()
+    assert not (exp_dir / ".git-credentials").exists()
+    assert not (exp_dir / "secrets.yaml").exists()
     assert not (exp_dir / "id_rsa").exists()
     assert not (exp_dir / "prod.pem").exists()
     assert not (exp_dir / "secrets").exists()
@@ -467,6 +471,8 @@ def test_export_skill_pack_skips_sensitive_files_and_suggests_private_repo(
     skipped = summary["skipped_sensitive"]
     for expected in (
         "my-skill/.env",
+        "my-skill/.git-credentials",
+        "my-skill/secrets.yaml",
         "my-skill/id_rsa",
         "my-skill/prod.pem",
         "my-skill/secrets",

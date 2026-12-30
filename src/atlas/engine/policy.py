@@ -112,15 +112,27 @@ SENSITIVE_FILE_NAMES = frozenset(
     {
         ".env",
         ".envrc",
+        ".git-credentials",
         ".netrc",
         ".npmrc",
         ".pypirc",
         "aws_credentials",
         "credentials",
+        "credentials.db",
         "credentials.json",
+        "credentials.toml",
+        "credentials.yaml",
+        "credentials.yml",
+        "google_accounts.json",
+        "id_dsa",
+        "id_ecdsa",
         "id_ed25519",
         "id_rsa",
+        "oauth_creds.json",
         "secrets.json",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
     }
 )
 SAFE_ENV_EXAMPLE_NAMES = frozenset(
@@ -1555,36 +1567,62 @@ async def _approve_harness_edit(
 ) -> ApprovalDecision:
     from atlas.harnesses.approval_bridge import ApprovalDecision
 
-    raw = str(data.get("file_path") or "").strip()
-    if not raw:
+    raw_paths = _extract_read_paths(data)
+    if not raw_paths:
         return ApprovalDecision(False, f"{tool} needs a file_path.")
     if target_host.permission_mode == "read-only":
         return ApprovalDecision(False, "The user's session is read-only: edits are off.")
-    try:
-        root, target, label = target_host.resolve_edit_target(raw)
-    except ValueError as exc:
-        return ApprovalDecision(False, f"Atlas only allows edits inside the folder ({exc}).")
-    verdict = PolicyRailSecurityAnalyzer().analyze(
-        "write_file", {"path": str(target)}, workspace_root=root
-    )
-    if verdict.hard_deny:
-        reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
-        return ApprovalDecision(False, f"Atlas never allows this edit ({reason}).")
-    current = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-    proposed = _proposed_edit_content(tool, data, current)
+    resolved_targets: list[tuple[Path, Path, str]] = []
+    any_sensitive = False
+    for raw in raw_paths:
+        try:
+            root, target, label = target_host.resolve_edit_target(raw)
+        except ValueError as exc:
+            return ApprovalDecision(False, f"Atlas only allows edits inside the folder ({exc}).")
+        verdict = PolicyRailSecurityAnalyzer().analyze(
+            "write_file", {"path": str(target)}, workspace_root=root
+        )
+        if verdict.hard_deny:
+            reason = "; ".join(verdict.reasons) or verdict.rule_id or "policy rail"
+            return ApprovalDecision(False, f"Atlas never allows this edit ({reason}).")
+        if is_sensitive_relative_path(label):
+            any_sensitive = True
+        if not any(prev_label == label for _, _, prev_label in resolved_targets):
+            resolved_targets.append((root, target, label))
+
+    _root0, target0, label0 = resolved_targets[0]
+    labels = [lbl for _, _, lbl in resolved_targets]
+    label_summary = ", ".join(labels)
+    current = target0.read_text(encoding="utf-8", errors="replace") if target0.is_file() else ""
+    proposed = _proposed_edit_content(tool, data, current) if len(resolved_targets) == 1 else None
     preview = (
-        _edit_diff_preview(label, current, proposed)
+        _edit_diff_preview(label0, current, proposed)
         if proposed is not None
-        else f"{tool} {label}\n{json.dumps(data, ensure_ascii=False)[:4000]}"
+        else f"{tool} {label_summary}\n{json.dumps(data, ensure_ascii=False)[:4000]}"
     )
     verb = "write" if tool == "Write" else "edit"
-    action = "write_file" if tool == "Write" else "edit_file"
-    if await target_host.confirm_action(action, f"{who} wants to {verb} {label}", preview):
-        target_host.record_mutation(label)
+    # Use a distinct action name for sensitive targets so `auto-edit` always prompts.
+    action = (
+        "write_sensitive"
+        if any_sensitive
+        else ("write_file" if tool == "Write" else "edit_file")
+    )
+    if await target_host.confirm_action(action, f"{who} wants to {verb} {label_summary}", preview):
+        for lbl in labels:
+            target_host.record_mutation(lbl)
         return ApprovalDecision(True)
-    return ApprovalDecision(False, f"The user declined the {verb} to {label}.")
+    return ApprovalDecision(False, f"The user declined the {verb} to {label_summary}.")
 
 
+_READ_EXTRA_PATH_KEYS: tuple[str, ...] = (
+    "uri",
+    "src",
+    "source",
+    "dest",
+    "destination",
+    "old_path",
+    "new_path",
+)
 _READ_CONTAINER_KEYS: tuple[str, ...] = (
     "paths",
     "file_paths",
@@ -1600,11 +1638,13 @@ _READ_CONTAINER_KEYS: tuple[str, ...] = (
 
 
 def _extract_read_paths(data: Mapping[str, Any]) -> list[str]:
-    """Collect every candidate file/directory path from a `Read` tool request payload."""
+    """Collect every candidate file/directory path from a tool request payload."""
     from urllib.parse import unquote, urlparse
 
     from atlas.engine.tools import PATH_ARG_KEYS
 
+    path_keys_low = {k.lower() for k in (*PATH_ARG_KEYS, *_READ_EXTRA_PATH_KEYS)}
+    container_keys_low = {k.lower() for k in _READ_CONTAINER_KEYS}
     found: list[str] = []
 
     def _add(raw: Any) -> None:
@@ -1622,25 +1662,29 @@ def _extract_read_paths(data: Mapping[str, Any]) -> list[str]:
         if text and text not in found:
             found.append(text)
 
-    def _walk_container(container: Any, depth: int) -> None:
+    def _walk(obj: Any, depth: int, *, in_container: bool = False) -> None:
         if depth > 4:
             return
-        if isinstance(container, (list, tuple)):
-            for item in container:
-                if isinstance(item, str):
-                    _add(item)
-                elif isinstance(item, (list, tuple)):
-                    _walk_container(item, depth + 1)
-                elif isinstance(item, Mapping):
-                    for pkey in PATH_ARG_KEYS:
-                        _add(item.get(pkey))
-                    _add(item.get("uri"))
+        if isinstance(obj, str):
+            if in_container:
+                _add(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item, depth + 1, in_container=in_container)
+        elif isinstance(obj, Mapping):
+            for k, v in obj.items():
+                klow = str(k).lower()
+                if klow in path_keys_low:
+                    if isinstance(v, str):
+                        _add(v)
+                    else:
+                        _walk(v, depth + 1, in_container=True)
+                elif klow in container_keys_low:
+                    _walk(v, depth + 1, in_container=True)
+                elif isinstance(v, (Mapping, list, tuple)):
+                    _walk(v, depth + 1, in_container=False)
 
-    for key in PATH_ARG_KEYS:
-        _add(data.get(key))
-    _add(data.get("uri"))
-    for key in _READ_CONTAINER_KEYS:
-        _walk_container(data.get(key), 0)
+    _walk(data, 0)
     return found
 
 

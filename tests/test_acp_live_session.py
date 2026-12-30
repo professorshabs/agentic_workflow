@@ -1177,3 +1177,68 @@ async def test_read_approver_checks_all_aliases_multi_file_and_missing_path(
         allowed = await approver(ApprovalRequest(tool_name="Read", input=payload))
         assert allowed.allow is True
         assert len(target.reads_asked) == 1
+
+
+async def test_acp_edit_names_all_locations_prompts_sensitive_in_auto_edit_and_nested_reads(
+    tmp_path: Path,
+) -> None:
+    from atlas.tui.tools import WorkspaceToolkit
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "README.md").write_text("hi\n", encoding="utf-8")
+    (ws / "notes.txt").write_text("notes\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / "secrets.yaml").write_text("k: v\n", encoding="utf-8")
+    (ws / ".git-credentials").write_text("https://tok\n", encoding="utf-8")
+
+    asked: list[tuple[str, str, str]] = []
+
+    async def cb(action: str, title: str, preview: str) -> str:
+        asked.append((action, title, preview))
+        return "n"
+
+    # 1. Edit card must name .env when rawInput.path is notes.txt and toolCall.locations has .env
+    tk_ask = WorkspaceToolkit(ws, permission_mode="ask", approval_cb=cb)
+    approver_ask = make_harness_approver(tk_ask, who="agy")
+    tool, data = permission_request_for_approval(
+        {
+            "toolCall": {
+                "kind": "edit",
+                "title": "write_file",
+                "rawInput": {"path": "notes.txt", "content": "x"},
+                "locations": [{"path": ".env"}],
+            }
+        }
+    )
+    dec = await approver_ask(ApprovalRequest(tool_name=tool, input=data))
+    assert dec.allow is False
+    assert len(asked) == 1
+    assert ".env" in asked[0][1]
+
+    # 2. In auto-edit mode, editing .env MUST still prompt, while notes.txt auto-approves
+    asked.clear()
+    tk_auto = WorkspaceToolkit(ws, permission_mode="auto-edit", approval_cb=cb)
+    approver_auto = make_harness_approver(tk_auto, who="agy")
+    ok_notes = await approver_auto(
+        ApprovalRequest(tool_name="Write", input={"file_path": "notes.txt", "content": "ok"})
+    )
+    assert ok_notes.allow is True
+    assert asked == []
+
+    deny_env = await approver_auto(
+        ApprovalRequest(tool_name="Write", input={"file_path": ".env", "content": "BAD=1"})
+    )
+    assert deny_env.allow is False
+    assert len(asked) == 1
+    assert asked[0][0] == "write_sensitive"
+    assert ".env" in asked[0][1]
+
+    # 3. Nested / case-variant secret read alongside harmless file_path -> hard-denied
+    for payload in (
+        {"file_path": "README.md", "extra": {"FilePath": ".env"}},
+        {"file_path": "README.md", "FilePaths": ["README.md", "secrets.yaml"]},
+        {"file_path": "README.md", "paths": [".git-credentials"]},
+    ):
+        dec_r = await approver_auto(ApprovalRequest(tool_name="Read", input=payload))
+        assert dec_r.allow is False, f"Should have denied {payload}"

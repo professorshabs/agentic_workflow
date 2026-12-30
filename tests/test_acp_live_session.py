@@ -383,12 +383,22 @@ def test_parse_semver_and_negotiate_capabilities() -> None:
 # ---------------------------------------------------------------------------
 
 class _FakeApprovalTarget:
-    def __init__(self, workspace: Path, permission_mode: str = "ask") -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        permission_mode: str = "ask",
+        *,
+        extra_roots: list[Path] | None = None,
+        allow_outside_reads: bool = True,
+    ) -> None:
         self.workspace = workspace
         self.permission_mode = permission_mode
+        self.extra_roots: list[Path] = list(extra_roots or [])
+        self.allow_outside_reads = allow_outside_reads
         self.commands_run: list[str] = []
         self.actions: list[tuple[str, str]] = []
         self.webs: list[tuple[str, str]] = []
+        self.reads_asked: list[tuple[str, str]] = []
         self.mutated: list[str] = []
 
     def resolve_edit_target(self, raw_path: str) -> tuple[Path, Path, str]:
@@ -410,6 +420,10 @@ class _FakeApprovalTarget:
     async def confirm_web(self, title: str, target: str) -> bool:
         self.webs.append((title, target))
         return True
+
+    async def confirm_read(self, title: str, target: str) -> bool:
+        self.reads_asked.append((title, target))
+        return self.allow_outside_reads
 
     def record_mutation(self, label: str) -> None:
         self.mutated.append(label)
@@ -470,30 +484,73 @@ async def test_permission_request_for_approval_and_fail_closed(tmp_path: Path) -
     )
     assert t_spoof == "Bash"
 
-    # make_harness_approver handles Read: allows normal, denies .env, denies outside sensitive
+    # make_harness_approver handles Read: allows workspace & extra_roots, denies sensitive/home,
+    # and asks before any non-sensitive read outside workspace & extra_roots.
+    from atlas.tui.tools import WorkspaceToolkit
+
     (tmp_path / "ok.py").write_text("print(1)\n", encoding="utf-8")
     (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    approver = make_harness_approver(_FakeApprovalTarget(tmp_path), who="agy")
+    extra_dir = tmp_path / "added_dir"
+    extra_dir.mkdir()
+    extra_file = extra_dir / "ref.txt"
+    extra_file.write_text("ok\n", encoding="utf-8")
+
+    fake_target = _FakeApprovalTarget(tmp_path, extra_roots=[extra_dir])
+    approver = make_harness_approver(fake_target, who="agy")
     ok_dec = await approver(ApprovalRequest(tool_name="Read", input={"file_path": "ok.py"}))
-    env_dec = await approver(ApprovalRequest(tool_name="Read", input={"file_path": ".env"}))
-    ext_env = await approver(
-        ApprovalRequest(tool_name="Read", input={"file_path": "/other/repo/.env"})
+    extra_dec = await approver(
+        ApprovalRequest(tool_name="Read", input={"file_path": str(extra_file)})
     )
-    ssh_dec = await approver(
-        ApprovalRequest(tool_name="Read", input={"file_path": "~/.ssh/id_rsa"})
-    )
+    assert ok_dec.allow is True
+    assert extra_dec.allow is True
+    assert fake_target.reads_asked == []
+
+    # Sensitive & home credential/history paths (requires ~ expansion)
+    denied_paths = [
+        ".env",
+        "/other/repo/.env",
+        "/private/tmp/.env",
+        "~/.ssh/id_rsa",
+        "~/Library/Keychains/login.keychain-db",
+        "~/.kube/config",
+        "~/.docker/config.json",
+        "~/.config/gh/hosts.yml",
+        "~/.git-credentials",
+        "~/.gemini/oauth_creds.json",
+        "~/.azure/msal_token_cache.json",
+        "~/.config/op/config",
+        "~/.claude.json",
+        "~/.zsh_history",
+        "~/.bash_history",
+    ]
+    for bad_path in denied_paths:
+        dec = await approver(ApprovalRequest(tool_name="Read", input={"file_path": bad_path}))
+        assert dec.allow is False, f"Expected Read to deny {bad_path}"
+    assert fake_target.reads_asked == []
+
+    # Non-sensitive read outside workspace & extra_roots asks the user
     priv_tmp_ok = await approver(
         ApprovalRequest(tool_name="Read", input={"file_path": "/private/tmp/notes.txt"})
     )
-    priv_tmp_env = await approver(
-        ApprovalRequest(tool_name="Read", input={"file_path": "/private/tmp/.env"})
-    )
-    assert ok_dec.allow is True
-    assert env_dec.allow is False
-    assert ext_env.allow is False
-    assert ssh_dec.allow is False
     assert priv_tmp_ok.allow is True
-    assert priv_tmp_env.allow is False
+    assert len(fake_target.reads_asked) == 1
+
+    deny_target = _FakeApprovalTarget(tmp_path, allow_outside_reads=False)
+    deny_approver = make_harness_approver(deny_target, who="agy")
+    declined = await deny_approver(
+        ApprovalRequest(tool_name="Read", input={"file_path": "/private/tmp/notes.txt"})
+    )
+    assert declined.allow is False
+    assert len(deny_target.reads_asked) == 1
+
+    # Real WorkspaceToolkit with approval_cb=None fails closed in every permission mode
+    for mode in ("ask", "auto-edit", "read-only"):
+        tk = WorkspaceToolkit(tmp_path, permission_mode=mode, approval_cb=None)
+        res = await make_harness_approver(tk, who="agy")(
+            ApprovalRequest(tool_name="Read", input={"file_path": "/private/tmp/notes.txt"})
+        )
+        assert res.allow is False, f"Expected fail-closed outside read in mode={mode}"
+
     assert (await approver(ApprovalRequest(tool_name="Read", input={}))).allow is True
 
     # Unknown tool stays fail-closed
@@ -711,13 +768,13 @@ async def test_acp_live_permissions_stray_deny_and_sensitive_reads(tmp_path: Pat
             await asyncio.sleep(0.25)  # longer than idle timeout below
             return ApprovalDecision(True)
 
-        # Open approval card must NOT trigger idle timeout
+        # Open approval card must NOT count against idle OR total turn timeout
         t_perm, _, _ = await mgr.run_turn(
             cfg,
             "PERM_FLOW",
             approver=approve,
             idle_timeout_seconds=0.1,
-            timeout_seconds=5.0,
+            timeout_seconds=0.18,
         )
         assert t_perm == "perm=allow"
         assert seen and seen[0].tool_name == "Bash"

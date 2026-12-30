@@ -812,6 +812,19 @@ class WorkspaceToolkit:
             return True
         return decision in ("y", "yes")
 
+    async def confirm_read(self, title: str, target: str) -> bool:
+        """Approve reading a non-sensitive file outside the workspace and `/add-dir` roots.
+
+        Reading changes nothing so it works in every permission mode, never auto-approves,
+        and fails closed when no interactive approval callback is wired.
+        """
+        if self.approval_cb is None:
+            return False
+        decision = str(
+            await self._wait_outside_model(self.approval_cb("read_file", title, target))
+        ).strip().lower()
+        return decision in ("y", "yes")
+
     async def _confirm_command(self, cmd: str, *, title: str | None = None) -> bool:
         """Approve a shell command: session approvals first, then the user.
 

@@ -152,3 +152,42 @@ async def test_session_resume_rebuilds_checkpoints(tmp_path: Path) -> None:
     await sess.handle_slash("resume", [s2.session_id], s2.session_id)
     assert sess.meta.session_id == s2.session_id
     assert sess.checkpoints.session_id == s2.session_id
+
+
+async def test_fork_keeps_workspace_manager_and_checkpoints_in_sync(tmp_path: Path) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from atlas.router import ModelRouter
+    from atlas.tui.app import AtlasInteractiveSession
+    from atlas.tui.branding import load_branding
+    from atlas.tui.renderer import TUIRenderer
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "roles:\n  builder: [openrouter/openai/gpt-4o]\n"
+        "limits:\n  max_tokens: 1000\n  max_parallel_calls: 1\n  timeout_seconds: 30\n"
+        "  attempts_per_model: 1\n  repair_attempts: 0\n  max_cost_usd: 1.0\n",
+        encoding="utf-8",
+    )
+    store = SessionStore(tmp_path / "sessions")
+    s1 = store.create_session(cwd=repo, driver="gemma", permissions="ask", config_path=str(cfg))
+    brand = load_branding()
+    sess = AtlasInteractiveSession(
+        workspace=repo,
+        router=ModelRouter(cfg),
+        store=store,
+        meta=s1,
+        brand=brand,
+        renderer=TUIRenderer(brand, console=Console(file=StringIO(), force_terminal=False)),
+    )
+    assert sess.meta is sess.ws.meta
+    await sess.ergonomics.fork([], "my fork")
+    assert sess.meta.session_id != s1.session_id
+    assert sess.meta is sess.ws.meta
+    assert sess.ws.meta.session_id == sess.meta.session_id
+    assert sess.checkpoints.session_id == sess.meta.session_id

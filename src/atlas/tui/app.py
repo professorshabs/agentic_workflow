@@ -361,10 +361,13 @@ class AtlasInteractiveSession:
         if self.meta.worktree_transferred_to:
             if wt_target.exists():
                 transferred_active = True
+                target_id = self._resolve_worktree_transfer_target() or (
+                    self.meta.worktree_transferred_to
+                )
                 self.renderer.render_notice(
                     f"This session's worktree was transferred to session "
-                    f"{self.meta.worktree_transferred_to} via `/clear`; leaving it untouched "
-                    f"and using {self.workspace}. Resume {self.meta.worktree_transferred_to} "
+                    f"{target_id} via `/clear`; leaving it untouched "
+                    f"and using {self.workspace}. Resume {target_id} "
                     "to use that worktree.",
                     style="yellow",
                 )
@@ -517,6 +520,26 @@ class AtlasInteractiveSession:
             self.store.save_metadata(self.meta)
         return wt_path
 
+    def _resolve_worktree_transfer_target(self) -> str | None:
+        """Follow `worktree_transferred_to` hops (cycle-guarded, max 64) to the final owner."""
+        target = self.meta.worktree_transferred_to
+        if not target:
+            return None
+        visited = {self.meta.session_id}
+        for _ in range(64):
+            if target in visited:
+                break
+            visited.add(target)
+            try:
+                next_meta, _ = self.store.load_session(target)
+            except Exception:
+                break
+            nxt = next_meta.worktree_transferred_to
+            if not nxt or nxt in visited:
+                break
+            target = nxt
+        return target
+
     def enable_worktree(self) -> Path:
         """Create (or reattach) and switch the session into an isolated git worktree."""
         if self._worktree_dir is not None and self._worktree_dir.is_dir():
@@ -525,9 +548,12 @@ class AtlasInteractiveSession:
         wt_target = self._worktree_target_dir()
         if self.meta.worktree_transferred_to:
             if wt_target.exists():
+                target_id = self._resolve_worktree_transfer_target() or (
+                    self.meta.worktree_transferred_to
+                )
                 raise RuntimeError(
                     f"This session's worktree was transferred to session "
-                    f"{self.meta.worktree_transferred_to} via /clear; resume that session instead."
+                    f"{target_id} via /clear; resume that session instead."
                 )
             self.meta.worktree_transferred_to = None
             self.meta.worktree_owner_session_id = None

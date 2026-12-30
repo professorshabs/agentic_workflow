@@ -495,6 +495,15 @@ async def test_double_clear_preserves_transfer_guard_on_intermediate_session(
     assert s2_reloaded.worktree_owner_session_id == s1_id
     assert s2_reloaded.worktree_transferred_to == s3_id
 
+    # Resuming original S1 must chase S1 -> S2 -> S3 and name S3 directly.
+    s1_meta, _ = store.load_session(s1_id)
+    assert s1_meta.worktree_transferred_to == s2_id
+    sess_s1, buf_s1 = _make_session(repo, store, s1_meta, cfg, use_worktree=False)
+    assert sess_s1.worktree_dir is None
+    assert s3_id in buf_s1.getvalue()
+    with pytest.raises(RuntimeError, match=s3_id):
+        sess_s1.enable_worktree()
+
     # S3 still owns and can remove the worktree; afterwards S2 clears both stale fields.
     s3_meta, _ = store.load_session(s3_id)
     sess_s3, _ = _make_session(repo, store, s3_meta, cfg, use_worktree=False)
@@ -508,6 +517,24 @@ async def test_double_clear_preserves_transfer_guard_on_intermediate_session(
     s2_clean, _ = store.load_session(s2_id)
     assert s2_clean.worktree_transferred_to is None
     assert s2_clean.worktree_owner_session_id is None
+
+
+def test_worktree_transfer_chain_handles_cycle_safely(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(_CFG, encoding="utf-8")
+    store = SessionStore(root=tmp_path / "sessions")
+    s1 = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    s2 = store.create_session(cwd=repo, driver="gemma", permissions="ask")
+    s1.worktree_transferred_to = s2.session_id
+    s2.worktree_transferred_to = s1.session_id
+    store.save_metadata(s1)
+    store.save_metadata(s2)
+    (store.session_dir(s1.session_id) / "worktree").mkdir(parents=True)
+
+    sess_s1, buf_s1 = _make_session(repo, store, s1, cfg, use_worktree=False)
+    assert sess_s1._resolve_worktree_transfer_target() == s2.session_id
+    assert s2.session_id in buf_s1.getvalue()
 
 
 def test_missing_base_ref_falls_back_to_head_with_warning_notice(tmp_path: Path) -> None:

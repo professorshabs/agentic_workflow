@@ -888,6 +888,93 @@ async def test_conftest_blocks_real_acp_live_spawn(tmp_path: Path) -> None:
         )
 
 
+async def test_conftest_blocks_unmarked_test_even_when_acp_contract_env_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_ACP_CONTRACT", "1")
+    with pytest.raises(RuntimeError, match="real `agy acp`"):
+        await acp_live._spawn_acp_live_process(
+            ["agy", "acp"], cwd=tmp_path, env={}, registry_path=tmp_path / "pids.jsonl"
+        )
+
+
+async def test_acp_client_uses_native_sandbox_for_agy_and_outer_seatbelt_for_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.harnesses import acp as acp_mod
+
+    script = _write_server(tmp_path)
+    wrap_calls: list[list[str]] = []
+    spawned: list[list[str]] = []
+    fake_temp = tmp_path / "fake-sbx"
+    fake_temp.mkdir()
+
+    def fake_wrap(argv: list[str], *, cfg: Any, env: dict[str, str]) -> Any:
+        del cfg
+        wrap_calls.append(list(argv))
+        return list(argv), dict(env), fake_temp, True
+
+    monkeypatch.setattr(acp_mod, "wrap_argv_with_sandbox", fake_wrap)
+    orig_which = acp_mod.shutil.which
+    monkeypatch.setattr(
+        acp_mod.shutil,
+        "which",
+        lambda exe, path=None: "/usr/bin/agy" if exe == "agy" else orig_which(exe, path=path),
+    )
+    real_spawn = _make_spawn_fn(script, spawned=spawned)
+
+    # agy without --sandbox appends it once and skips outer Seatbelt
+    c_agy = acp_mod.ACPClient(
+        ["agy", "acp"],
+        cwd=tmp_path,
+        env={},
+        allow_writes=False,
+        sandbox=True,
+        preset_name="agy",
+        spawn_fn=real_spawn,
+        terminate_fn=_terminate_proc,
+        wrap_sandbox_with_spawn_fn=True,
+    )
+    async with c_agy:
+        assert c_agy.sandboxed is True
+    assert wrap_calls == []
+    assert spawned[-1] == ["agy", "acp", "--sandbox"]
+
+    # agy with --sandbox already present does not duplicate it
+    c_agy2 = acp_mod.ACPClient(
+        ["agy", "acp", "--sandbox"],
+        cwd=tmp_path,
+        env={},
+        allow_writes=False,
+        sandbox=True,
+        preset_name="agy",
+        spawn_fn=real_spawn,
+        terminate_fn=_terminate_proc,
+        wrap_sandbox_with_spawn_fn=True,
+    )
+    async with c_agy2:
+        assert c_agy2.sandboxed is True
+    assert wrap_calls == []
+    assert spawned[-1] == ["agy", "acp", "--sandbox"]
+
+    # Non-agy presets still wrap with outer Seatbelt
+    c_claude = acp_mod.ACPClient(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env={},
+        allow_writes=False,
+        sandbox=True,
+        preset_name="claude",
+        spawn_fn=real_spawn,
+        terminate_fn=_terminate_proc,
+        wrap_sandbox_with_spawn_fn=True,
+    )
+    async with c_claude:
+        assert c_claude.sandboxed is True
+    assert len(wrap_calls) == 1
+    assert wrap_calls[0] == [sys.executable, str(script)]
+
+
 async def test_harness_chat_driver_acp_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

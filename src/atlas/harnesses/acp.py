@@ -911,27 +911,35 @@ class ACPClient:
                 f"Could not start ACP agent {self.command}: `{exe}` not found."
             )
         if self.sandbox:
-            cfg = _acp_sandbox_config(
-                self.cwd,
-                allow_writes=self.allow_writes,
-                preset_name=self.preset_name,
-                allow_network=self.allow_network,
-                command=self.command,
-                env=self.env,
-                add_dirs=self.add_dirs,
-            )
-            spawn_argv, spawn_env, temp_dir, sandboxed = wrap_argv_with_sandbox(
-                self.command, cfg=cfg, env=self.env
-            )
-            if not sandboxed:
-                cleanup_sandbox_temp(temp_dir)
-                raise HarnessUnavailableError(
-                    f"ACP sandbox requested for {self.command[0]!r} (sandbox=True), "
-                    "but Seatbelt is unavailable or refused the profile. "
-                    "Pass sandbox=False to run unsandboxed."
+            if self.preset_name == "agy":
+                # `agy acp` needs `~/.gemini/antigravity-cli` and macOS Keychain for its language
+                # server + OAuth login, and macOS Seatbelt does not nest with `agy acp --sandbox`.
+                # Use `agy`'s own `--sandbox` flag while keeping outer Seatbelt for other presets.
+                if "--sandbox" not in spawn_argv:
+                    spawn_argv.append("--sandbox")
+                self.sandboxed = True
+            else:
+                cfg = _acp_sandbox_config(
+                    self.cwd,
+                    allow_writes=self.allow_writes,
+                    preset_name=self.preset_name,
+                    allow_network=self.allow_network,
+                    command=self.command,
+                    env=self.env,
+                    add_dirs=self.add_dirs,
                 )
-            self._sandbox_temp_dir = temp_dir
-            self.sandboxed = True
+                spawn_argv, spawn_env, temp_dir, sandboxed = wrap_argv_with_sandbox(
+                    self.command, cfg=cfg, env=self.env
+                )
+                if not sandboxed:
+                    cleanup_sandbox_temp(temp_dir)
+                    raise HarnessUnavailableError(
+                        f"ACP sandbox requested for {self.command[0]!r} (sandbox=True), "
+                        "but Seatbelt is unavailable or refused the profile. "
+                        "Pass sandbox=False to run unsandboxed."
+                    )
+                self._sandbox_temp_dir = temp_dir
+                self.sandboxed = True
         registry = default_pid_registry_path()
         try:
             if self._spawn_fn is not None:

@@ -782,12 +782,14 @@ async def test_live_acp_agy_multi_turn_session(tmp_path):
     """Opt-in live contract check for `ACPLiveSessionManager` against `agy acp`."""
     from atlas.harnesses.acp_live import ACPLiveConfig, ACPLiveSessionManager
 
+    ws = tmp_path / "ws"
+    ws.mkdir()
     mgr = ACPLiveSessionManager()
     try:
         cfg = ACPLiveConfig(
             preset="agy",
             command=("agy", "acp"),
-            cwd=tmp_path,
+            cwd=ws,
             owner="live-contract",
         )
         t1, sid1, _ = await mgr.run_turn(cfg, "Remember the word ZEBRA. Reply only OK.")
@@ -798,3 +800,6 @@ async def test_live_acp_agy_multi_turn_session(tmp_path):
         assert t1 and "ZEBRA" in t2.upper()
     finally:
         await mgr.close()
+
+
+setattr(test_live_acp_agy_multi_turn_session, "_allow_live_acp_spawn", True)  # noqa: B010

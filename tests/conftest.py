@@ -85,8 +85,14 @@ def _no_real_claude_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_real_acp_live_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A test never starts the real `agy acp` through the live ACP session."""
+def _no_real_acp_live_process(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A test never starts the real `agy acp` through the live ACP session unless opted in."""
+    if os.getenv("ATLAS_ACP_CONTRACT") == "1" and getattr(
+        request.function, "_allow_live_acp_spawn", False
+    ):
+        return
     from atlas.harnesses import acp_live
 
     async def refuse(*_args: object, **_kwargs: object) -> object:

@@ -411,6 +411,86 @@ atlas generate-skill ./docs --sections 2,4-6 --yes
 atlas generate-skill llm-evals --from-run runs/skill-20261201-214738-llm-evals
 ```
 
+### `atlas skills`: install, sync, and export portable skill packs
+
+Manage version-pinned plugin-layout skill packs under `~/.atlas/skills/<pack>/` (overridable via `ATLAS_HOME`), tracked in `~/.atlas/skills/manifest.json`. See [PORTABLE_SKILLS_DESIGN.md](PORTABLE_SKILLS_DESIGN.md).
+
+| Subcommand | Purpose & options |
+| :--- | :--- |
+| `atlas skills install SOURCE [--ref REF] [--name NAME]` | Install a pack from `owner/repo[@ref]`, git URL (`https://`, `http://`, `ssh://`, `git@`, `file://`), or a local directory. |
+| `atlas skills sync [--config PATH]` | Ensure every pack declared in `skills.packs` is installed at its declared `ref`. |
+| `atlas skills list [--config PATH] [--json]` | List installed packs and discovered skills. |
+| `atlas skills update NAME [--ref REF \| --latest]` | Update an installed pack to a target tag/branch/commit SHA or the remote default branch. |
+| `atlas skills remove NAME` | Remove an installed pack and update `manifest.json`. |
+| `atlas skills export SRC_DIR --out OUT_DIR [--name NAME] [--version VERSION] [--include-external]` | Export a local skills folder into a clean plugin repository layout (`plugin.json` + `.claude-plugin/plugin.json` + `skills/`). |
+
+**Source formats for `install`:**
+- GitHub shorthand **without** a `github:` prefix: `owner/repo` or `owner/repo@ref` (e.g. `professorshabs/skills@main`).
+- Full HTTPS or SSH git URL: `https://github.com/owner/repo.git` or `git@github.com:owner/repo.git --ref main` (recommended for private repos so SSH auth is used).
+- Local directory path: `./my-skills-pack`.
+
+**Install, inspect, update, and remove:**
+
+```bash
+# Public repo (or HTTPS with stored git credentials)
+atlas skills install professorshabs/skills@main --name skills && atlas skills list
+
+# Private repo over SSH
+atlas skills install git@github.com:professorshabs/skills.git --ref main --name skills
+
+# Pin / upgrade / remove
+atlas skills update skills --ref v0.2.0
+atlas skills update skills --latest
+atlas skills remove skills
+```
+
+**Declarative sync via `skills.packs`** (in `~/.atlas/config.yaml` or `config/harness.yaml`):
+
+```yaml
+skills:
+  sources:
+    - ~/.atlas/skills
+    - ~/Documents/skills
+    - .agents/skills
+  packs:
+    - name: skills
+      source: professorshabs/skills
+      ref: main
+    - name: obsidian-skills
+      source: obsidianmd/obsidian-skills
+      ref: main
+```
+
+Run `atlas skills sync` to install or reconcile all declared packs. `atlas doctor` reports non-fatal pack sync drift and missing skill prerequisites.
+
+**Export a local skills folder into a plugin repository:**
+
+`atlas skills export` leaves the source folder untouched, automatically excludes sensitive files (`.env`, private keys, credentials), and skips symlinks pointing into external plugin folders unless `--include-external` is passed.
+
+```bash
+# 1. Stage and inspect locally (no git push yet)
+atlas skills export ~/Documents/skills \
+  --out /tmp/skills-export \
+  --name skills \
+  --version 0.1.0
+ls -la /tmp/skills-export/skills
+cat /tmp/skills-export/plugin.json
+
+# 2. Push to a GitHub repo (create it privately first if it does not exist yet)
+cd /tmp/skills-export
+git init -b main
+git add .
+git commit -m "init skills pack v0.1.0"
+gh repo create professorshabs/skills --private --source=. --push
+# Or, if the empty repo already exists:
+# git remote add origin https://github.com/professorshabs/skills.git && git push -u origin main
+
+# 3. Verify round-trip install into Atlas
+atlas skills install professorshabs/skills@main --name skills && atlas skills list
+```
+
+Safety notes: packs install atomically into `~/.atlas/skills/<pack>/` (`manifest.json` written `0o600`), symlink escapes are rejected, and sensitive files are filtered during export.
+
 ### Inside chat
 
 #### Typing
@@ -554,7 +634,7 @@ Design: [SUPERVISE_SESSION_DESIGN.md](SUPERVISE_SESSION_DESIGN.md).
 
 #### Chat skills
 
-Skills come from the folders in `skills.sources` (`~/Documents/skills`, then `.agents/skills` in the current folder). Only the ones listed in `skills.allowlist` and `skills.by_role.chat` in `config/harness.yaml` are offered to the chat model:
+Skills come from the folders in `skills.sources` (`~/.atlas/skills`, `~/Documents/skills`, then `.agents/skills` in the current folder). Both flat skill folders (`<dir>/<name>/SKILL.md`) and plugin-layout packs (`~/.atlas/skills/<pack>/skills/<name>/SKILL.md`, installed via [`atlas skills`](#atlas-skills-install-sync-and-export-portable-skill-packs)) are discovered automatically. Only the ones listed in `skills.allowlist` and `skills.by_role.chat` in `config/harness.yaml` are offered to the chat model:
 
 - study and notes: `book-study`, `paper-study`, `docs-study`, `obsidian-markdown`, `json-canvas`, `obsidian-bases`, `obsidian-cli`, `obsidian-headless`, `defuddle`, `knap`, `fode`, `llm-evals`;
 - coding: `understanding-codebases`, `implementing-features`, `debugging-code`, `designing-frontend`, `setting-up-agentic-projects`.

@@ -46,8 +46,8 @@ ALLOWED_READONLY_TOOLS = {"Read", "Grep", "Glob"}
 # `run_structured` may also search the web (Gemma's `web_search`, docs/GEMMA_LOOKUP_DESIGN.md).
 STRUCTURED_WEB_TOOLS = {"WebSearch"}
 ALLOWED_WORKSPACE_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
-# Tools that need the user's live approval (`--permission-prompt-tool`): commands and the web.
-APPROVED_TOOLS = ("Bash", "WebFetch", "WebSearch")
+# Tools that need the user's live approval (`--permission-prompt-tool`): commands, web, questions.
+APPROVED_TOOLS = ("Bash", "WebFetch", "WebSearch", "AskUserQuestion")
 ALLOWED_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 _AUTH_ERROR_MARKERS = (

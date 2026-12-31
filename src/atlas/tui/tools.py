@@ -581,6 +581,9 @@ class WorkspaceToolkit:
         auto_run_commands: bool = False,
         allow_web: bool = False,
         extra_roots: Iterable[Path | str] | None = None,
+        ask_questions_cb: (
+            Callable[[str, list[dict[str, Any]]], Awaitable[dict[str, str] | None]] | None
+        ) = None,
     ) -> None:
         self.workspace = workspace.resolve()
         # Folders added with `/add-dir`: reached by absolute path, same approvals as the
@@ -625,6 +628,7 @@ class WorkspaceToolkit:
         # Session approval for web pages (`web_fetch`, Claude's WebFetch / WebSearch).
         self.allow_web = allow_web
         self.consult_cb = consult_cb
+        self.ask_questions_cb = ask_questions_cb
         # Gemma's `web_search` / `ask_cloud` (`tui/lookup.py`): set by its driver per message.
         self.lookup_cb: Callable[[str, str, str], Awaitable[str]] | None = None
         self.knowledge_cfg = knowledge_cfg or KnowledgeConfig.from_dict(None)
@@ -773,6 +777,14 @@ class WorkspaceToolkit:
     async def confirm_action(self, action: str, title: str, preview: str) -> bool:
         """Public action confirmation hook for the `ApprovalTarget` seam."""
         return await self._confirm(action, title, preview)
+
+    async def ask_user_questions(
+        self, who: str, questions: list[dict[str, Any]]
+    ) -> dict[str, str] | None:
+        """Present structured `AskUserQuestion` prompts to the user via `ask_questions_cb`."""
+        if self.ask_questions_cb is None:
+            return None
+        return await self.ask_questions_cb(who, questions)
 
     async def confirm_command(self, cmd: str, *, title: str | None = None) -> bool:
         """Public shell-command confirmation hook for the `ApprovalTarget` seam."""

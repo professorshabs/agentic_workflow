@@ -48,6 +48,7 @@ class ApprovalDecision:
 
     allow: bool
     message: str = ""
+    updated_input: dict[str, Any] | None = None
 
 
 ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalDecision]]
@@ -195,6 +196,8 @@ class ApprovalBridge:
                 decision = await self._decide(request)
                 if decision.allow:
                     answer = {"behavior": "allow"}
+                    if isinstance(decision.updated_input, dict):
+                        answer["updatedInput"] = decision.updated_input
                 else:
                     self.denied.append(request)
                     answer = {

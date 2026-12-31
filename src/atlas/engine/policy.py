@@ -952,10 +952,13 @@ def _collapse_high_priority_overflow(
     return surviving
 
 
+DEFAULT_AGY_MAX_RULES = 1000
+
+
 def agy_sensitive_read_deny_rules(
     workspace: Path | None,
     *,
-    max_rules: int = 200,
+    max_rules: int = DEFAULT_AGY_MAX_RULES,
     deny_vendor_dirs: bool = False,
     on_warning: Callable[[str], None] | None = None,
 ) -> list[str]:
@@ -1460,7 +1463,7 @@ class SessionPolicy:
             tools = (
                 ["Read", "Grep", "Glob"]
                 + ([] if read_only else ["Edit", "Write", "Bash"])
-                + ["WebFetch", "WebSearch"]
+                + ["WebFetch", "WebSearch", "AskUserQuestion"]
             )
             perm = "default"
         else:
@@ -1688,6 +1691,62 @@ def _extract_read_paths(data: Mapping[str, Any]) -> list[str]:
     return found
 
 
+def _normalize_ask_user_questions(raw: Any) -> list[dict[str, Any]] | None:
+    """Validate and normalize Claude Code's `AskUserQuestion` input `questions` list."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    normalized: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        raw_q = item.get("question")
+        if not isinstance(raw_q, str):
+            return None
+        q_text = raw_q.strip()
+        if not q_text or q_text in seen_questions:
+            return None
+        seen_questions.add(q_text)
+        raw_header = item.get("header")
+        if raw_header is not None and not isinstance(raw_header, str):
+            return None
+        raw_multi = item.get("multiSelect")
+        if raw_multi is not None and not isinstance(raw_multi, bool):
+            return None
+        raw_opts = item.get("options")
+        opts: list[dict[str, str]] = []
+        if raw_opts is not None:
+            if not isinstance(raw_opts, list):
+                return None
+            for opt in raw_opts:
+                if not isinstance(opt, dict):
+                    return None
+                raw_label = opt.get("label")
+                if not isinstance(raw_label, str):
+                    return None
+                label = raw_label.strip()
+                if not label:
+                    return None
+                raw_desc = opt.get("description")
+                if raw_desc is not None and not isinstance(raw_desc, str):
+                    return None
+                opts.append(
+                    {
+                        "label": label,
+                        "description": (raw_desc or "").strip(),
+                    }
+                )
+        normalized.append(
+            {
+                "question": q_text,
+                "header": (raw_header or "").strip(),
+                "options": opts,
+                "multiSelect": bool(raw_multi) if raw_multi is not None else False,
+            }
+        )
+    return normalized
+
+
 def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandler:
     """Answer a Claude Code tool use with Atlas's approvals via the public `ApprovalTarget` seam."""
     from atlas.harnesses.approval_bridge import ApprovalDecision
@@ -1780,6 +1839,23 @@ def make_harness_approver(toolkit: ApprovalTarget, *, who: str) -> ApprovalHandl
                 toolkit.commands_run.append(cmd)
                 return ApprovalDecision(True)
             return ApprovalDecision(False, f"The user declined the command `{cmd}`.")
+        if tool == "AskUserQuestion":
+            questions = _normalize_ask_user_questions(data.get("questions"))
+            if questions is None:
+                return ApprovalDecision(
+                    False, "AskUserQuestion requires a non-empty questions list."
+                )
+            ask_fn = getattr(toolkit, "ask_user_questions", None)
+            if not callable(ask_fn):
+                return ApprovalDecision(
+                    False, "Atlas cannot display interactive questions in this mode."
+                )
+            answers = await ask_fn(who, questions)
+            if not isinstance(answers, dict):
+                return ApprovalDecision(False, "The user cancelled the question prompt.")
+            return ApprovalDecision(
+                True, updated_input={**data, "questions": questions, "answers": answers}
+            )
         if tool in ("WebFetch", "WebSearch"):
             if tool == "WebFetch":
                 target = str(data.get("url") or "")
@@ -1939,6 +2015,7 @@ __all__ = [
     "AGY_HIGH_RISK_PREFIXES",
     "AGY_READ_ONLY_COMMANDS",
     "CLAUDE_SENSITIVE_READ_RULES",
+    "DEFAULT_AGY_MAX_RULES",
     "HARNESS_EDIT_TOOLS",
     "READ_ONLY_TOOLS",
     "SAFE_ENV_EXAMPLE_NAMES",

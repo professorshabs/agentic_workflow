@@ -443,7 +443,9 @@ async def handle_utility_slash_command(
             sess.renderer.render_error(str(exc))
             return "continue"
         sess.renderer.render_notice(
-            f"Theme set to '{applied.name}' (code={applied.code_theme}).", style="green"
+            f"Theme set to '{applied.name}' "
+            f"(code={applied.code_theme}, depth={sess.renderer.color_depth}).",
+            style="green",
         )
         return "continue"
     if name == "multiline":

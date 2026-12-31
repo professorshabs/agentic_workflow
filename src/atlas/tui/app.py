@@ -1508,6 +1508,7 @@ class AtlasInteractiveSession:
                     interactive=self._use_interactive_picker(),
                     allow_filter=allow_filter,
                     allow_hotkeys=allow_hotkeys,
+                    theme=self.renderer.theme,
                     **extra,
                 )
         finally:
@@ -1531,6 +1532,7 @@ class AtlasInteractiveSession:
                     initial_values=initial_values,
                     ask_fn=self._ask,
                     interactive=self._use_interactive_picker(),
+                    theme=self.renderer.theme,
                 )
         finally:
             if self._busy is not None:
@@ -1720,6 +1722,64 @@ class AtlasInteractiveSession:
         async with self._approval_lock:
             return await self._approval_prompt(action, title, preview)
 
+    async def _ask_user_questions_cb(
+        self, who: str, questions: list[dict[str, Any]]
+    ) -> dict[str, str] | None:
+        """Answer Claude Code's structured `AskUserQuestion` prompts via `TerminalUI`."""
+        if self._headless_pipe or not self.ui.interactive:
+            return None
+        async with self._approval_lock:
+            with self._quiet_screen():
+                answers: dict[str, str] = {}
+                for item in questions:
+                    q_text = str(item.get("question") or "").strip()
+                    header = str(item.get("header") or "").strip()
+                    title = f"{who} · {header}: {q_text}" if header else f"{who}: {q_text}"
+                    raw_opts = item.get("options") or []
+                    picker_opts = [
+                        PickerOption(
+                            str(opt.get("label") or ""),
+                            str(opt.get("label") or ""),
+                            str(opt.get("description") or ""),
+                        )
+                        for opt in raw_opts
+                        if isinstance(opt, dict) and str(opt.get("label") or "").strip()
+                    ]
+                    if item.get("multiSelect") and picker_opts:
+                        picked_list = await self.ui.pick_multiple_options(title, picker_opts)
+                        if picked_list is None:
+                            return None
+                        if picked_list:
+                            ans = ", ".join(o.label for o in picked_list)
+                        else:
+                            ans = (
+                                await self.ui.ask(f"{q_text} (custom answer, blank to cancel): ")
+                            ).strip()
+                            if not ans:
+                                return None
+                    elif picker_opts:
+                        used_values = {o.value for o in picker_opts}
+                        other_value = "__atlas_other__"
+                        while other_value in used_values:
+                            other_value = f"_{other_value}"
+                        other_opt = PickerOption(other_value, "Other", "Type a custom answer")
+                        options_with_other = [*picker_opts, other_opt]
+                        picked = await self.ui.pick_option(title, options_with_other)
+                        if picked is None:
+                            return None
+                        if picked is other_opt or picked.value == other_value:
+                            ans = (await self.ui.ask(f"{q_text}: ")).strip()
+                            if not ans:
+                                return None
+                        else:
+                            ans = picked.label
+                    else:
+                        ans = (await self.ui.ask(f"{title}: ")).strip()
+                        if not ans:
+                            return None
+                    answers[q_text] = ans
+                return answers
+
     async def _approval_prompt(self, action: str, title: str, preview: str) -> str:
         is_edit = action in ("write_file", "edit_file")
         is_command = action == "run_command"
@@ -1891,6 +1951,7 @@ class AtlasInteractiveSession:
             auto_run_commands=self.meta.auto_run_commands,
             allow_web=self.meta.allow_web,
             extra_roots=self.meta.extra_dirs,
+            ask_questions_cb=self._ask_user_questions_cb,
         )
 
     _MAX_MCP_SUPERVISOR_CALLS_PER_TURN = 2

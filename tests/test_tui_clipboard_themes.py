@@ -171,6 +171,9 @@ def test_themes_aliases_os_detection_and_renderer_apply(monkeypatch):
     assert detect_os_appearance() == "dark"
     assert resolve_theme("auto").name == "lungisi-dark"
 
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
     con = Console(record=True, width=80, force_terminal=True, color_system="truecolor")
     ren = TUIRenderer(BrandIdentity(), con)
     assert ren.theme.name == "lungisi-dark"

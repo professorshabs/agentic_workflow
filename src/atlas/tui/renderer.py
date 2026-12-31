@@ -20,7 +20,14 @@ from rich.theme import Theme
 
 from atlas import __version__
 
-from .branding import BrandIdentity, TUITheme, resolve_theme
+from .branding import (
+    BrandIdentity,
+    ColorDepth,
+    TUITheme,
+    detect_color_depth,
+    quantize_rich_markup,
+    resolve_theme,
+)
 from .diagrams import CAPTION as DIAGRAM_CAPTION
 from .diagrams import CAPTION_ASCII as DIAGRAM_CAPTION_ASCII
 from .diagrams import INSTALL_HINT as DIAGRAM_INSTALL_HINT
@@ -327,14 +334,35 @@ class TUIRenderer:
         # docs/MERMAID_DIAGRAMS_DESIGN.md).
         self.render_diagrams = True
         self._diagram_install_hint_shown = False
+        self.color_depth: ColorDepth = "none"
         self.theme_name = "lungisi-dark"
-        self.theme: TUITheme = resolve_theme("lungisi-dark", brand)
+        self.theme: TUITheme = resolve_theme("lungisi-dark", brand, color_depth="none")
         self._pushed_theme = False
         self.apply_theme("lungisi-dark")
 
+    def _effective_color_depth(self) -> ColorDepth:
+        if self._is_plain():
+            return "none"
+        detected = detect_color_depth()
+        if detected == "none":
+            return "none"
+        order: dict[ColorDepth, int] = {"none": 0, "16": 1, "256": 2, "truecolor": 3}
+        console_sys = getattr(self.console, "color_system", None)
+        sys_map: dict[str, ColorDepth] = {
+            "standard": "16",
+            "256": "256",
+            "truecolor": "truecolor",
+        }
+        if isinstance(console_sys, str) and console_sys in sys_map:
+            cap = sys_map[console_sys]
+            if order[cap] < order[detected]:
+                return cap
+        return detected
+
     def apply_theme(self, name: str) -> TUITheme:
         """Apply a built-in theme (`lungisi-dark`, `lungisi-light`, `terminal`, `auto`)."""
-        resolved = resolve_theme(name, self.brand)
+        self.color_depth = self._effective_color_depth()
+        resolved = resolve_theme(name, self.brand, color_depth=self.color_depth)
         self.theme_name = resolved.name
         self.theme = resolved
         if self._pushed_theme:
@@ -414,7 +442,7 @@ class TUIRenderer:
         head_line = Text()
         head_line.append(
             self.brand.product_name,
-            style="none" if plain else f"bold {self.brand.accent_primary}",
+            style="none" if plain else f"bold {self.theme.accent_primary}",
         )
         head_line.append(f" v{__version__}", style="none" if plain else "dim")
 
@@ -449,11 +477,11 @@ class TUIRenderer:
             count = max(len(logo_rows), len(info_lines))
             for idx in range(count):
                 left = (
-                    Text.from_markup(logo_rows[idx])
+                    Text.from_markup(quantize_rich_markup(logo_rows[idx], self.color_depth))
                     if use_rich_logo and idx < len(logo_rows)
                     else Text(
                         logo_rows[idx] if idx < len(logo_rows) else "",
-                        style="none" if plain else self.brand.accent_secondary,
+                        style="none" if plain else self.theme.accent_secondary,
                     )
                 )
                 right = info_lines[idx] if idx < len(info_lines) else Text("")
@@ -502,7 +530,7 @@ class TUIRenderer:
         self.console.print()
         self.render_prompt_divider()
         line = Text()
-        line.append(marker, style="none" if plain else f"bold {self.brand.accent_prompt}")
+        line.append(marker, style="none" if plain else f"bold {self.theme.accent_prompt}")
         line.append(text)
         self.console.print(line, overflow="fold")
         self.render_prompt_divider()
@@ -585,9 +613,9 @@ class TUIRenderer:
         )
         self.console.print()
         self.console.print(
-            Text("Shortcuts", style="none" if plain else f"bold {self.brand.accent_primary}")
+            Text("Shortcuts", style="none" if plain else f"bold {self.theme.accent_primary}")
         )
-        key_style = "none" if plain else f"bold {self.brand.accent_secondary}"
+        key_style = "none" if plain else f"bold {self.theme.accent_secondary}"
         for key, desc in rows:
             line = Text("  ")
             line.append(f"{key:<24}", style=key_style)
@@ -622,7 +650,7 @@ class TUIRenderer:
 
         width = max(int(self.console.width or 80), 40)
         style_muted = "none" if plain else "dim"
-        style_label = "none" if plain else self.brand.accent_prompt
+        style_label = "none" if plain else self.theme.accent_prompt
 
         if width >= 72 and len(label) <= 22:
             row = Text()
@@ -688,7 +716,7 @@ class TUIRenderer:
             detail_idx = len(self.expandable_details)
 
         ok = status in ("ok", "passed", "success")
-        dot_style = "none" if plain else (self.brand.accent_primary if ok else "red")
+        dot_style = "none" if plain else (self.theme.accent_primary if ok else "red")
         header = Text()
         header.append(f"{bullet} ", style=dot_style)
         header.append(f"{title} ", style="none" if plain else "bold")
@@ -824,7 +852,7 @@ class TUIRenderer:
         plain = self._is_plain()
         bullet = "*" if not self._use_unicode() else "●"
         out = Text()
-        out.append(f"{bullet} ", style="none" if plain else self.brand.accent_secondary)
+        out.append(f"{bullet} ", style="none" if plain else self.theme.accent_secondary)
         out.append(f"{summary_line} ")
         out.append("(ctrl+o to expand)", style="none" if plain else "dim")
         self.console.print(out, overflow="fold")
@@ -853,7 +881,7 @@ class TUIRenderer:
             Panel(
                 Text(detail.strip() or "(empty)"),
                 title=f"#{pos + 1} · {title}",
-                border_style="none" if self._is_plain() else self.brand.accent_supervisor,
+                border_style="none" if self._is_plain() else self.theme.accent_supervisor,
             )
         )
 
@@ -997,7 +1025,7 @@ class TUIRenderer:
         self.console.print(
             Text(
                 "Provider Quota Windows",
-                style="none" if plain else f"bold {self.brand.accent_primary}",
+                style="none" if plain else f"bold {self.theme.accent_primary}",
             )
         )
         for win in windows:
@@ -1024,7 +1052,7 @@ class TUIRenderer:
         bullet_style = (
             "none"
             if plain
-            else (self.brand.accent_supervisor if etype == "subagent" else "cyan")
+            else (self.theme.accent_supervisor if etype == "subagent" else "cyan")
         )
         row.append(f"{bullet} ", style=bullet_style)
         row.append(name, style="none" if plain else "bold")
@@ -1043,7 +1071,7 @@ class TUIRenderer:
             if uni
             else {"done": "x", "in_progress": ">", "failed": "!", "skipped": "-", "pending": " "}
         )
-        styles = {"done": "green", "in_progress": f"bold {self.brand.accent_prompt}",
+        styles = {"done": "green", "in_progress": f"bold {self.theme.accent_prompt}",
                   "failed": "red", "skipped": "dim", "pending": "dim"}
         done = sum(1 for s in steps if s.get("status") == "done")
         self.console.print(
@@ -1066,7 +1094,7 @@ class TUIRenderer:
         plain = self._is_plain()
         arrow = "→" if self._use_unicode() else "->"
         row = Text()
-        row.append(f"  {arrow} ", style="none" if plain else self.brand.accent_prompt)
+        row.append(f"  {arrow} ", style="none" if plain else self.theme.accent_prompt)
         row.append(focus.strip(), style="none" if plain else "italic")
         self.console.print(row, overflow="fold")
 

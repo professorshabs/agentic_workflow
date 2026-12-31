@@ -17,7 +17,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from rich.console import Console
 from rich.text import Text
 
-from .branding import TUITheme
+from .branding import TUITheme, rich_color_to_ptk
 
 
 def picker_accent_style(theme: TUITheme | None) -> str:
@@ -26,7 +26,8 @@ def picker_accent_style(theme: TUITheme | None) -> str:
         return "bold ansigreen"
     if theme.name == "terminal":
         return "bold reverse"
-    return f"bold {theme.accent_primary}"
+    ptk = rich_color_to_ptk(theme.accent_primary)
+    return f"bold {ptk}" if ptk else "bold"
 
 AskFn = Callable[[str], Awaitable[str]]
 
@@ -433,7 +434,11 @@ def _render_multi_picker_fragments(
         pointer = "▸ " if focused else "  "
         box = "[✓]" if checked else "[ ]"
         focused_style = accent_style or "bold ansigreen"
-        checked_style = focused_style.removeprefix("bold ").strip() or "ansigreen"
+        checked_style = (
+            ""
+            if focused_style == "bold"
+            else (focused_style.removeprefix("bold ").strip() or "ansigreen")
+        )
         row_style = focused_style if focused else (checked_style if checked else "")
         out.append((row_style, f"  {pointer}{box} {opt.label}"))
         if opt.description:

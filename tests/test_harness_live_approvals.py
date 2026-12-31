@@ -264,7 +264,7 @@ async def test_driver_gives_claude_commands_and_web_with_live_approvals(tmp_path
     assert call["permission_mode"] == "default"
     assert call["allowed_tools"] == ["Read", "Grep", "Glob", "Edit", "Write"]
     assert set(call["tools"]) == {
-        "Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebFetch", "WebSearch"
+        "Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebFetch", "WebSearch", "AskUserQuestion"
     }
     assert copies == [Path(call["cwd"])]
     assert (workspace / "out.txt").read_text() == "tests ran\n"
@@ -296,7 +296,9 @@ async def test_driver_read_only_offers_web_but_no_commands_or_edits(tmp_path):
         approver_factory=factory,
     )
     call = claude.calls[0]
-    assert set(call["tools"]) == {"Read", "Grep", "Glob", "WebFetch", "WebSearch"}
+    assert set(call["tools"]) == {
+        "Read", "Grep", "Glob", "WebFetch", "WebSearch", "AskUserQuestion"
+    }
     assert call["allowed_tools"] == ["Read", "Grep", "Glob"]
 
 

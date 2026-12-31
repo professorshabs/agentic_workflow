@@ -418,6 +418,7 @@ async def test_agy_trusted_folder_truncation_emits_tui_notice_event_and_renders(
 
     from rich.console import Console
 
+    from atlas.engine.policy import DEFAULT_AGY_MAX_RULES
     from atlas.router import ModelRouter
     from atlas.tui import app as app_mod
     from atlas.tui.branding import BrandIdentity
@@ -427,7 +428,7 @@ async def test_agy_trusted_folder_truncation_emits_tui_notice_event_and_renders(
 
     ws = tmp_path / "proj"
     ws.mkdir()
-    for i in range(205):
+    for i in range(DEFAULT_AGY_MAX_RULES + 5):
         (ws / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
     (ws / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
     cfg = tmp_path / "cfg.yaml"
@@ -461,7 +462,7 @@ async def test_agy_trusted_folder_truncation_emits_tui_notice_event_and_renders(
     )
     notice_events = [ev for ev in seen_events if ev.get("type") == "notice"]
     assert len(notice_events) == 1
-    assert "max_rules=200" in str(notice_events[0].get("message"))
+    assert f"max_rules={DEFAULT_AGY_MAX_RULES}" in str(notice_events[0].get("message"))
     assert "pub_" in str(notice_events[0].get("message"))
 
     # Hop 2: AtlasInteractiveSession._on_harness_event renders `type == "notice"` via renderer.
@@ -507,7 +508,9 @@ async def test_readonly_agy_supervisor_routes_overflow_warning_to_notices_not_st
 
     ws = tmp_path / "sup_ws"
     ws.mkdir()
-    for i in range(205):
+    from atlas.engine.policy import DEFAULT_AGY_MAX_RULES
+
+    for i in range(DEFAULT_AGY_MAX_RULES + 5):
         (ws / f"pub_{i:03d}.crt").write_text("CERT\n", encoding="utf-8")
     (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
@@ -565,7 +568,7 @@ async def test_readonly_agy_supervisor_routes_overflow_warning_to_notices_not_st
     # the overflow notice surfaced cleanly once in run.notices and never hit stderr logging.
     assert settings_calls == 2
     assert policy_scan_calls == 1
-    cap_notices = [n for n in run.notices if "max_rules=200" in n]
+    cap_notices = [n for n in run.notices if f"max_rules={DEFAULT_AGY_MAX_RULES}" in n]
     assert len(cap_notices) == 1
     assert not caplog.records
 

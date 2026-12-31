@@ -19,7 +19,7 @@ from rich.text import Text
 
 from atlas.local_models import LocalModelCandidate
 
-from .branding import BrandIdentity, TUITheme
+from .branding import BrandIdentity, TUITheme, rich_color_to_ptk
 from .completers import SLASH_COMMANDS
 from .drivers import invocation_to_call_dict
 from .pickers import PickerOption
@@ -222,9 +222,14 @@ def build_prompt_spec(
     (plan, multiline). Plain terminals have no toolbar, so the mode stays on the line.
     """
     if interactive_color:
-        warn_color = theme.accent_warn if theme is not None else brand.accent_warn
-        prompt_color = theme.accent_prompt if theme is not None else brand.accent_prompt
-        prompt_style = f"bold {warn_color if plan_next else prompt_color}"
+        warn_color = rich_color_to_ptk(
+            theme.accent_warn if theme is not None else brand.accent_warn
+        )
+        prompt_color = rich_color_to_ptk(
+            theme.accent_prompt if theme is not None else brand.accent_prompt
+        )
+        chosen = warn_color if plan_next else prompt_color
+        prompt_style = f"bold {chosen}" if chosen else "bold"
         msg = FormattedText([("class:prompt", "❯ ")])
         style = Style.from_dict(
             {
@@ -308,7 +313,7 @@ class _WorkingStatus:
         self._status = self.renderer.console.status(
             _WorkingLine(self),
             spinner="dots",
-            spinner_style=self.renderer.brand.accent_prompt,
+            spinner_style=self.renderer.theme.accent_prompt,
         )
         self._status.start()
 

@@ -1129,16 +1129,33 @@ class HarnessChatDriver:
             direct=direct, has_approver=approver_factory is not None
         )
         _agy_in_folder, agy_mode = turn_policy.agy_turn_policy(direct=direct)
+        if self.provider == "acp" and self.model == "agy" and permission_mode == "read-only":
+            raise HarnessError(
+                "`acp:agy` is not available in read-only mode (`agy acp` does not accept "
+                "`--settings` deny rules and cannot run under outer Seatbelt). Use an `agy` "
+                "CLI model (`neon-medium`, `chat.agy_chat_transport: cli`) or switch permissions "
+                "(`/permissions ask`)."
+            )
         use_agy_acp = (
             direct
+            and permission_mode != "read-only"
             and self.provider in ("agy", "antigravity")
             and settings.agy_chat_transport == "acp"
             and self.acp_live is not None
             and settings.acp_live_session
         )
         effective_provider = "acp" if use_agy_acp else self.provider
+        acp_preset = (
+            "agy"
+            if effective_provider == "acp"
+            and (self.provider in ("agy", "antigravity") or self.model == "agy")
+            else self.model
+        )
         in_folder = turn_policy.turn_works_in_folder(
-            effective_provider, direct=direct, has_approver=approver_factory is not None
+            effective_provider,
+            direct=direct,
+            has_approver=approver_factory is not None,
+            preset=acp_preset,
         )
         # Where the harness runs: the folder itself (trusted) or this turn's copy.
         work_ws = resolved_ws if in_folder else resolved_session_ws

@@ -36,7 +36,12 @@ Previously `HarnessChatDriver` spawned a fresh `ACPAdapter` process per turn in 
   - `chat.agy_chat_transport: cli` (`cli` keeps `neon-*`/`carbon-*` on `agy -p` until verified live on the Mac; `acp` routes them through `ACPLiveSessionManager` with `select_model=True`).
 - **Test safety (`tests/conftest.py`)**:
   - Autouse `_no_real_acp_live_process` blocks accidental default spawns of `agy acp` (only opted-in tests with `_allow_live_acp_spawn = True` and `ATLAS_ACP_CONTRACT=1` bypass it).
-- **Live Mac finding (2026-12-31, `agy 1.5.15`):**
-  - Outer macOS Seatbelt (`sandbox-exec -f profile.sb` with `restrict_reads=True`) blocked `~/.gemini/antigravity-cli/installation_id` and macOS Keychain OAuth lookup (`/usr/bin/security` → `login.keychain-db`), causing `Authentication required`, and macOS Seatbelt cannot nest with `agy acp --sandbox`.
-  - `ACPClient.__aenter__` now uses `agy`'s native `--sandbox` flag for `preset_name == "agy"` (appending `--sandbox` if missing and setting `self.sandboxed = True`) while keeping outer Seatbelt for all other ACP presets (`claude`, `codex`, `opencode`, custom commands) and preserving all ACP permission/read/write guards.
+- **Live Mac finding (2026-12-31, `agy 1.5.15`, updated after PR #25 review):**
+  - Outer macOS Seatbelt (`sandbox-exec -f profile.sb` with `restrict_reads=True`) blocked `~/.gemini/antigravity-cli/installation_id` and macOS Keychain OAuth lookup (`/usr/bin/security` → `login.keychain-db`, causing `Authentication required`), and macOS Seatbelt cannot nest with `agy acp --sandbox`.
+  - `agy acp` 1.5.15 does **not** accept `--settings`, and its native `--sandbox` covers terminal commands only — **not** `agy`'s built-in file tools or network isolation (unlike `agy -p`, which receives Atlas's `--settings` deny rules, and unlike non-`agy` ACP presets, which keep outer macOS Seatbelt `restrict_reads=True`).
+  - Therefore:
+    - `ACPClient.__aenter__` uses `agy`'s native `--sandbox` flag for `preset_name == "agy"`, and **fails closed** (`HarnessUnavailableError`) when `sandbox=True` and either `allow_network=False` or (`in_folder=True` and `allow_writes=False`).
+    - `ACPAdapter.run_structured` treats `preset == "agy"` as having no outer Seatbelt (requiring a complete rollback snapshot including ignored files before running).
+    - `HarnessChatDriver` refuses `acp:agy` in `read-only` chat mode (`HarnessError`), and falls back to `agy -p` (with read-only `--settings`) when `chat.agy_chat_transport: acp` in `read-only` mode. `SessionPolicy.turn_works_in_folder("acp", ..., preset="agy")` returns `False` in `read-only` mode.
+    - Non-`agy` ACP presets (`claude`, `codex`, `opencode`, custom commands) keep outer Seatbelt unchanged, and `chat.agy_chat_transport: cli` stays the default.
   - Verified live on `agy 1.5.15` with `ATLAS_ACP_CONTRACT=1`.

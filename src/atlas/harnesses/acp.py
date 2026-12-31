@@ -913,8 +913,22 @@ class ACPClient:
         if self.sandbox:
             if self.preset_name == "agy":
                 # `agy acp` needs `~/.gemini/antigravity-cli` and macOS Keychain for its language
-                # server + OAuth login, and macOS Seatbelt does not nest with `agy acp --sandbox`.
-                # Use `agy`'s own `--sandbox` flag while keeping outer Seatbelt for other presets.
+                # server + OAuth login, does not accept `--settings`, and macOS Seatbelt does not
+                # nest with `agy acp --sandbox`. Native `--sandbox` covers terminal commands only
+                # (not built-in file tools or network isolation), so fail closed when callers
+                # require `allow_network=False` or read-only in-folder execution.
+                if not self.allow_network:
+                    raise HarnessUnavailableError(
+                        "ACP preset 'agy' uses native `agy --sandbox`, which cannot enforce "
+                        "allow_network=False. Pass allow_network=True (or sandbox=False)."
+                    )
+                if self.in_folder and not self.allow_writes:
+                    raise HarnessUnavailableError(
+                        "ACP preset 'agy' cannot run read-only directly in your folder "
+                        "(`agy acp` does not accept `--settings` deny rules and cannot run "
+                        "under outer Seatbelt). Use an `agy` CLI model "
+                        "(`chat.agy_chat_transport: cli`) or switch out of read-only mode."
+                    )
                 if "--sandbox" not in spawn_argv:
                     spawn_argv.append("--sandbox")
                 self.sandboxed = True
@@ -1489,7 +1503,8 @@ class ACPAdapter(HarnessAdapter):
             prefix="atlas-acp-bak-"
         ) as bak_tmp:
             work = (cwd or Path(tmp)).resolve()
-            include_ignored = not sandbox
+            outer_seatbelt = sandbox and self.preset != "agy"
+            include_ignored = not outer_seatbelt
             before = snapshot_file_hashes(
                 work,
                 skip_escaping_symlinks=True,
@@ -1504,11 +1519,16 @@ class ACPAdapter(HarnessAdapter):
                 entries_complete=entries_complete,
                 include_ignored=include_ignored,
             )
-            if not sandbox and not snapshot.complete:
+            if not outer_seatbelt and not snapshot.complete:
+                label = (
+                    "read-only ACP call ({role}) without outer Seatbelt"
+                    if sandbox
+                    else "unsandboxed read-only ACP call ({role})"
+                ).format(role=role)
                 raise HarnessError(
-                    f"Cannot safely run unsandboxed read-only ACP call ({role}) in '{work}': "
-                    "workspace contains unsupported paths, external links, unreadable entries, "
-                    "or exceeds rollback snapshot limits."
+                    f"Cannot safely run {label} in '{work}': workspace contains unsupported "
+                    "paths, external links, unreadable entries, or exceeds rollback snapshot "
+                    "limits."
                 )
 
             async def guard(client: ACPClient) -> None:

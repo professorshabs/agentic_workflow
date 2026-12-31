@@ -35,4 +35,8 @@ Previously `HarnessChatDriver` spawned a fresh `ACPAdapter` process per turn in 
   - `chat.acp_live_session: true` (`false` reverts to one-shot `ACPAdapter` per turn).
   - `chat.agy_chat_transport: cli` (`cli` keeps `neon-*`/`carbon-*` on `agy -p` until verified live on the Mac; `acp` routes them through `ACPLiveSessionManager` with `select_model=True`).
 - **Test safety (`tests/conftest.py`)**:
-  - Autouse `_no_real_acp_live_process` blocks accidental default spawns of `agy acp`.
+  - Autouse `_no_real_acp_live_process` blocks accidental default spawns of `agy acp` (only opted-in tests with `_allow_live_acp_spawn = True` and `ATLAS_ACP_CONTRACT=1` bypass it).
+- **Live Mac finding (2026-12-31, `agy 1.5.15`):**
+  - Outer macOS Seatbelt (`sandbox-exec -f profile.sb` with `restrict_reads=True`) blocked `~/.gemini/antigravity-cli/installation_id` and macOS Keychain OAuth lookup (`/usr/bin/security` → `login.keychain-db`), causing `Authentication required`, and macOS Seatbelt cannot nest with `agy acp --sandbox`.
+  - `ACPClient.__aenter__` now uses `agy`'s native `--sandbox` flag for `preset_name == "agy"` (appending `--sandbox` if missing and setting `self.sandboxed = True`) while keeping outer Seatbelt for all other ACP presets (`claude`, `codex`, `opencode`, custom commands) and preserving all ACP permission/read/write guards.
+  - Verified live on `agy 1.5.15` with `ATLAS_ACP_CONTRACT=1`.

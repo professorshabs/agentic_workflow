@@ -1486,7 +1486,12 @@ class SessionPolicy:
         return in_folder, mode
 
     def turn_works_in_folder(
-        self, provider: str, *, direct: bool, has_approver: bool = False
+        self,
+        provider: str,
+        *,
+        direct: bool,
+        has_approver: bool = False,
+        preset: str = "",
     ) -> bool:
         """Whether a chat turn on `provider` edits the user's folder directly."""
         if provider == "claude_code":
@@ -1495,6 +1500,8 @@ class SessionPolicy:
             in_folder, _ = self.agy_turn_policy(direct=direct)
             return in_folder
         if provider == "acp":
+            if preset == "agy" and self.permission_mode == "read-only":
+                return False
             return direct and (has_approver or self.permission_mode != "ask")
         return False
 

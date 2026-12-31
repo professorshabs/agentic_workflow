@@ -930,6 +930,7 @@ async def test_acp_client_uses_native_sandbox_for_agy_and_outer_seatbelt_for_oth
         env={},
         allow_writes=False,
         sandbox=True,
+        allow_network=True,
         preset_name="agy",
         spawn_fn=real_spawn,
         terminate_fn=_terminate_proc,
@@ -947,6 +948,7 @@ async def test_acp_client_uses_native_sandbox_for_agy_and_outer_seatbelt_for_oth
         env={},
         allow_writes=False,
         sandbox=True,
+        allow_network=True,
         preset_name="agy",
         spawn_fn=real_spawn,
         terminate_fn=_terminate_proc,
@@ -956,6 +958,42 @@ async def test_acp_client_uses_native_sandbox_for_agy_and_outer_seatbelt_for_oth
         assert c_agy2.sandboxed is True
     assert wrap_calls == []
     assert spawned[-1] == ["agy", "acp", "--sandbox"]
+
+    # agy fails closed on allow_network=False with sandbox=True (cannot enforce)
+    c_agy_nonet = acp_mod.ACPClient(
+        ["agy", "acp"],
+        cwd=tmp_path,
+        env={},
+        allow_writes=True,
+        sandbox=True,
+        allow_network=False,
+        preset_name="agy",
+        spawn_fn=real_spawn,
+        terminate_fn=_terminate_proc,
+        wrap_sandbox_with_spawn_fn=True,
+    )
+    before_spawns = len(spawned)
+    with pytest.raises(acp_mod.HarnessUnavailableError, match="allow_network"):
+        await c_agy_nonet.__aenter__()
+    assert len(spawned) == before_spawns
+
+    # agy fails closed on read-only in-folder mode with sandbox=True
+    c_agy_ro = acp_mod.ACPClient(
+        ["agy", "acp"],
+        cwd=tmp_path,
+        env={},
+        allow_writes=False,
+        in_folder=True,
+        sandbox=True,
+        allow_network=True,
+        preset_name="agy",
+        spawn_fn=real_spawn,
+        terminate_fn=_terminate_proc,
+        wrap_sandbox_with_spawn_fn=True,
+    )
+    with pytest.raises(acp_mod.HarnessUnavailableError, match="read-only"):
+        await c_agy_ro.__aenter__()
+    assert len(spawned) == before_spawns
 
     # Non-agy presets still wrap with outer Seatbelt
     c_claude = acp_mod.ACPClient(
@@ -973,6 +1011,144 @@ async def test_acp_client_uses_native_sandbox_for_agy_and_outer_seatbelt_for_oth
         assert c_claude.sandboxed is True
     assert len(wrap_calls) == 1
     assert wrap_calls[0] == [sys.executable, str(script)]
+
+
+async def test_acp_agy_refused_in_read_only_and_transport_falls_back_to_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.engine.policy import SessionPolicy
+    from atlas.harnesses import acp as acp_mod
+    from atlas.harnesses.antigravity import AntigravityCLIAdapter
+    from atlas.harnesses.base import HarnessError, HarnessInvocationResult
+    from atlas.router import ModelRouter
+    from atlas.tui.drivers import HarnessChatDriver
+
+    assert (
+        SessionPolicy(permission_mode="read-only").turn_works_in_folder(
+            "acp", direct=True, has_approver=True, preset="agy"
+        )
+        is False
+    )
+    assert (
+        SessionPolicy(permission_mode="auto-edit").turn_works_in_folder(
+            "acp", direct=True, has_approver=True, preset="agy"
+        )
+        is True
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    app_py = repo / "app.py"
+    app_py.write_text("SAFE = 1\n", encoding="utf-8")
+    sess_ws = tmp_path / "sess" / "harness-workspaces" / "acp_agy"
+    calls: list[str] = []
+
+    class _FailIfCalledACPLive:
+        async def run_turn(self, *_a: Any, **_kw: Any) -> Any:
+            calls.append("acp_live")
+            raise AssertionError("acp_live must not run for agy in read-only mode")
+
+    async def fail_oneshot(self: Any, **_kw: Any) -> Any:
+        calls.append("acp_oneshot")
+        raise AssertionError("ACPAdapter must not run for acp:agy in read-only mode")
+
+    monkeypatch.setattr(acp_mod.ACPAdapter, "run_workspace_task", fail_oneshot)
+
+    cfg = tmp_path / "cfg_cli.yaml"
+    cfg.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
+        "chat:\n  acp_live_session: true\n  agy_chat_transport: cli\n",
+        encoding="utf-8",
+    )
+    drv = HarnessChatDriver(
+        driver_name="acp:agy",
+        router=ModelRouter(cfg),
+        acp_live_manager=_FailIfCalledACPLive(),  # type: ignore[arg-type]
+    )
+    for direct in (True, False):
+        with pytest.raises(HarnessError, match="read-only"):
+            await drv.run_turn(
+                user_text="inspect",
+                workspace=repo,
+                permission_mode="read-only",
+                session_workspace=sess_ws,
+                direct=direct,
+            )
+    assert calls == []
+    assert app_py.read_text(encoding="utf-8") == "SAFE = 1\n"
+
+    # With agy_chat_transport: acp, read-only mode falls back to agy -p with read-only settings
+    captured_settings: list[dict[str, Any]] = []
+
+    async def fake_agy_cli(self: Any, **kw: Any) -> tuple[str, str, HarnessInvocationResult]:
+        calls.append("agy_cli")
+        spath = kw.get("settings_path")
+        captured_settings.append(
+            json.loads(Path(spath).read_text(encoding="utf-8")) if spath else {}
+        )
+        return (
+            "cli-ro-ok",
+            "conv-ro",
+            HarnessInvocationResult(
+                text="cli-ro-ok", used_model="gemini-4-neon-medium", harness="agy"
+            ),
+        )
+
+    monkeypatch.setattr(AntigravityCLIAdapter, "run_chat_turn", fake_agy_cli)
+    cfg_acp = tmp_path / "cfg_acp.yaml"
+    cfg_acp.write_text(
+        "roles:\n  parser: [m]\n  builder: [m]\n"
+        "limits:\n  max_parallel_calls: 1\n  max_tokens: 100\n  timeout_seconds: 10\n"
+        "chat:\n  acp_live_session: true\n  agy_chat_transport: acp\n",
+        encoding="utf-8",
+    )
+    drv_cli = HarnessChatDriver(
+        driver_name="neon-medium",
+        router=ModelRouter(cfg_acp),
+        acp_live_manager=_FailIfCalledACPLive(),  # type: ignore[arg-type]
+    )
+    res = await drv_cli.run_turn(
+        user_text="inspect",
+        workspace=repo,
+        permission_mode="read-only",
+        session_workspace=tmp_path / "sess" / "harness-workspaces" / "agy",
+        direct=True,
+        agy_settings={"permissions": {"deny": ["write_file(*)"]}},
+    )
+    assert calls == ["agy_cli"]
+    assert res.text == "cli-ro-ok"
+    assert "write_file(*)" in captured_settings[0]["permissions"]["deny"]
+
+
+async def test_acp_adapter_agy_run_structured_requires_complete_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.harnesses import acp as acp_mod
+    from atlas.harnesses.base import HarnessError
+
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    (work / "escape_link").symlink_to(outside)
+
+    async def should_not_run(self: Any, **_kw: Any) -> Any:
+        raise AssertionError("agy run_structured must fail before spawning on incomplete snapshot")
+
+    monkeypatch.setattr(acp_mod.ACPAdapter, "_run", should_not_run)
+    adapter = acp_mod.ACPAdapter(
+        command=["agy", "acp"], name="agy", preset="agy", allow_network=True
+    )
+    with pytest.raises(HarnessError, match="without outer Seatbelt"):
+        await adapter.run_structured(
+            role="review",
+            model="agy",
+            system="s",
+            user="u",
+            cwd=work,
+            sandbox=True,
+        )
 
 
 async def test_harness_chat_driver_acp_routing(
